@@ -28,6 +28,17 @@ enum ScreenRoleMapChecks {
         let movedPrimary = ScreenRoleMap.assign(explicit: ["R": .primary], displays: [main, right])
         precondition(movedPrimary == ["R": .primary, "M": .secondary], "\(movedPrimary)")
 
+        // The laptop chosen as secondary beside a home primary leads a setup
+        // without that primary: the display to its right becomes secondary.
+        let home: [String: ScreenRole] = ["H": .primary, "M": .secondary]
+        let homeScreen = AttachedDisplay(uuid: "H", name: "Dell", frame: CGRect(x: -3840, y: 0, width: 3840, height: 2160), isMain: false)
+        let atHome = ScreenRoleMap.assign(explicit: home, displays: [homeScreen, main])
+        precondition(atHome == ["H": .primary, "M": .secondary], "\(atHome)")
+        let away = ScreenRoleMap.assign(explicit: home, displays: [main, right])
+        precondition(away == ["M": .primary, "R": .secondary], "\(away)")
+        let alone = ScreenRoleMap.assign(explicit: home, displays: [main])
+        precondition(alone == ["M": .primary], "\(alone)")
+
         // A stale explicit entry for a detached display changes nothing.
         precondition(ScreenRoleMap.assign(explicit: ["gone": .secondary], displays: [main, right]) == ["M": .primary, "R": .secondary])
 

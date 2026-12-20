@@ -158,7 +158,10 @@ left tertiary, displays above or below auxiliary — and remembered per
 display (by its hardware UUID) once you choose otherwise: type `screen` in
 the launcher to see every attached display with its role and pick "make
 Secondary" or any other; the choice is kept in the daemon's defaults, and a
-role is never held by two displays.
+role is never held by two displays. Picks made alongside a primary you
+chose hold only while that primary is attached: without it the main display
+leads, so a laptop kept as secondary beside a desk screen is primary on its
+own or with a travel screen, and the travel screen takes its side's role.
 
 **Permissions, audited from the inside.** The menubar dropdown's
 *Permissions* section shows what the daemon itself sees: Accessibility,

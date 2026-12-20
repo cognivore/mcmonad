@@ -45,14 +45,18 @@ enum ScreenRoleMap {
     static func assign(explicit: [String: ScreenRole], displays: [AttachedDisplay]) -> [String: ScreenRole] {
         var result: [String: ScreenRole] = [:]
         var free = ScreenRole.allCases
+        let main = displays.first { $0.isMain } ?? displays.first
+        // A setup without the display chosen as primary is led by the main
+        // display, whatever role was chosen for it alongside that primary.
+        let primaryAttached = displays.contains { explicit[$0.uuid] == .primary }
+        let honoured = primaryAttached ? explicit : explicit.filter { $0.key != main?.uuid }
         // Explicit first, one display per role: a role named twice goes to
         // the display whose uuid sorts first, so the outcome is stable.
         for d in displays.sorted(by: { $0.uuid < $1.uuid }) {
-            guard let role = explicit[d.uuid], free.contains(role) else { continue }
+            guard let role = honoured[d.uuid], free.contains(role) else { continue }
             result[d.uuid] = role
             free.removeAll { $0 == role }
         }
-        let main = displays.first { $0.isMain } ?? displays.first
         let anchor = main.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } ?? .zero
         let unmapped = displays
             .filter { result[$0.uuid] == nil }

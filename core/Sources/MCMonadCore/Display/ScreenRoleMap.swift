@@ -41,6 +41,7 @@ enum ScreenRoleMap {
     /// display is primary, the nearest display to its right is secondary,
     /// the nearest to its left tertiary, displays above or below it are
     /// auxiliary, and anything still unplaced takes the first free role.
+    /// A side role left free then goes to the nearest guessed auxiliary.
     /// No role is given to two displays.
     static func assign(explicit: [String: ScreenRole], displays: [AttachedDisplay]) -> [String: ScreenRole] {
         var result: [String: ScreenRole] = [:]
@@ -79,7 +80,19 @@ enum ScreenRoleMap {
             result[d.uuid] = role
             free.removeAll { $0 == role }
         }
+        // A side role nobody beside the main display took goes to the
+        // nearest display guessed above or below it.
+        for side in [ScreenRole.secondary, .tertiary] where free.contains(side) {
+            guard let d = unmapped.first(where: { result[$0.uuid].map(isAuxiliary) ?? false }) else { break }
+            free.append(result[d.uuid]!)
+            result[d.uuid] = side
+            free.removeAll { $0 == side }
+        }
         return result
+    }
+
+    private static func isAuxiliary(_ role: ScreenRole) -> Bool {
+        role == .auxPrimary || role == .auxSecondary || role == .auxTertiary
     }
 
     /// The explicit map with `uuid` given `role`, taken away from any other

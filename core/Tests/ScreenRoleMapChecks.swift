@@ -39,6 +39,16 @@ enum ScreenRoleMapChecks {
         let alone = ScreenRoleMap.assign(explicit: home, displays: [main])
         precondition(alone == ["M": .primary], "\(alone)")
 
+        // A lone display above or below the main one takes the free side
+        // roles before any auxiliary one; with a side display beside it, it
+        // keeps the role it would have had.
+        let below = AttachedDisplay(uuid: "B", name: "MSI", frame: CGRect(x: -94, y: 1117, width: 1920, height: 1080), isMain: false)
+        precondition(ScreenRoleMap.assign(explicit: [:], displays: [main, below]) == ["M": .primary, "B": .secondary])
+        let stacked = ScreenRoleMap.assign(explicit: [:], displays: [main, above, below])
+        precondition(stacked["M"] == .primary && Set([stacked["A"], stacked["B"]]) == Set([.secondary, .tertiary]), "\(stacked)")
+        precondition(ScreenRoleMap.assign(explicit: [:], displays: [main, right, below]) == ["M": .primary, "R": .secondary, "B": .tertiary])
+        precondition(ScreenRoleMap.assign(explicit: ["B": .auxPrimary], displays: [main, below]) == ["M": .primary, "B": .auxPrimary])
+
         // A stale explicit entry for a detached display changes nothing.
         precondition(ScreenRoleMap.assign(explicit: ["gone": .secondary], displays: [main, right]) == ["M": .primary, "R": .secondary])
 

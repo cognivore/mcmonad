@@ -154,7 +154,9 @@ behaviour instead.
 
 Roles are assigned by mcmonad-core from the arrangement — the main display
 is primary, the nearest display to its right secondary, the nearest to its
-left tertiary, displays above or below auxiliary — and remembered per
+left tertiary, displays above or below auxiliary, except that the nearest
+of those takes secondary or tertiary while no display beside it does — and
+remembered per
 display (by its hardware UUID) once you choose otherwise: type `screen` in
 the launcher to see every attached display with its role and pick "make
 Secondary" or any other; the choice is kept in the daemon's defaults, and a

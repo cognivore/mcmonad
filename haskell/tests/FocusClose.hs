@@ -12,11 +12,12 @@ import Replay
 main :: IO ()
 main = replayMain "focus/close" replay
 
-data Effect = Focus Int | Workspace Text | Cmd Text deriving (Show, Eq)
+data Effect = Focus Int | Reveal (Maybe Int) | Workspace Text | Cmd Text deriving (Show, Eq)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> o .: "cmd" >>= \case
         "focus-window" -> Focus <$> o .: "windowId"
+        "reveal" -> Reveal <$> o .:? "windowId"
         "set-workspace-indicator" -> Workspace <$> o .: "tag"
         cmd -> pure (Cmd cmd)
 
@@ -39,8 +40,9 @@ replay brain = do
                 fail ("An unsolicited focus change produced " ++ show effects)
     void $ startEmpty brain
     create 11 101 >> wait overlay
+    -- Nothing is there to focus, but the user asked to see it.
     ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
-    wait (Workspace "r1") >> wait overlay
+    wait (Workspace "r1") >> wait overlay >> wait (Reveal Nothing)
     create 12 101 >> wait overlay
     create 13 102 >> wait (Focus 13) >> wait overlay
     threadDelay 750000
@@ -52,6 +54,9 @@ replay brain = do
     threadDelay 80000
     destroy 13
     effects <- before overlay
+    -- The user closed nothing here, so no Space is left for it.
+    unless (null [() | Reveal _ <- effects]) $
+        fail ("A window that closed by itself revealed another: " ++ show effects)
     unless (Focus 12 `elem` effects && Workspace "r1" `elem` effects &&
             Focus 11 `notElem` effects && Workspace "1" `notElem` effects) $
         fail ("Closing 13 should focus survivor 12 on r1. Observed " ++ show effects)
@@ -66,7 +71,7 @@ replay brain = do
     wait query >> answer
     wait (Focus 11) >> wait (Workspace "1") >> wait overlay
     ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
-    wait (Focus 12) >> wait (Workspace "r1") >> wait overlay
+    wait (Focus 12) >> wait (Workspace "r1") >> wait overlay >> wait (Reveal (Just 12))
 
     destroy 12
     wait (Workspace "r1") >> wait overlay

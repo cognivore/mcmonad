@@ -39,6 +39,7 @@ final class CommandExecutor {
     /// `set-ocr-index` command). Wired in Main to ScreenIndex.setEnabled.
     var onSetOcrIndex: ((Bool) -> Void)?
 
+    private let spaceReveal = SpaceReveal()
     private let encoder = JSONEncoder()
 
     init(
@@ -69,6 +70,8 @@ final class CommandExecutor {
             executeRegisterHotkeys(hotkeys)
         case .closeWindow(let windowId, let pid):
             executeCloseWindow(windowId: windowId, pid: pid)
+        case .reveal(let window):
+            spaceReveal.reveal(window)
         case .hideWindows(let windowIds):
             executeHideWindows(windowIds)
         case .showWindows(let windowIds):

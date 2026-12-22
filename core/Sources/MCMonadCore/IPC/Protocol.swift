@@ -465,6 +465,9 @@ enum IPCEvent: Encodable, Sendable {
 enum IPCCommand: Decodable, Sendable {
     case setFrames(frames: [FrameAssignment])
     case focusWindow(windowId: UInt32, pid: Int32)
+    /// The user asked to see this window or, with none, an empty workspace:
+    /// go to the macOS Space that shows it.
+    case reveal(window: (windowId: UInt32, pid: Int32)?)
     case hideWindows(windowIds: [UInt32])
     case showWindows(windowIds: [UInt32])
     case queryWindows
@@ -490,6 +493,7 @@ enum IPCCommand: Decodable, Sendable {
     private enum CmdType: String, Decodable {
         case setFrames = "set-frames"
         case focusWindow = "focus-window"
+        case reveal
         case hideWindows = "hide-windows"
         case showWindows = "show-windows"
         case queryWindows = "query-windows"
@@ -519,6 +523,12 @@ enum IPCCommand: Decodable, Sendable {
             let windowId = try container.decode(UInt32.self, forKey: .windowId)
             let pid = try container.decode(Int32.self, forKey: .pid)
             self = .focusWindow(windowId: windowId, pid: pid)
+        case .reveal:
+            if let windowId = try container.decodeIfPresent(UInt32.self, forKey: .windowId) {
+                self = .reveal(window: (windowId, try container.decode(Int32.self, forKey: .pid)))
+            } else {
+                self = .reveal(window: nil)
+            }
         case .hideWindows:
             let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
             self = .hideWindows(windowIds: windowIds)

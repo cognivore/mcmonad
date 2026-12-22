@@ -60,6 +60,16 @@ enum WindowFocus {
     static func focusWindow(pid: pid_t, windowId: UInt32) {
         let tHash = TitleHash.hash(windowId: windowId, pid: pid)
 
+        // Bringing its application to the front would not show a window on
+        // another Space. It would only give the keyboard to something out
+        // of sight, and stop 'SpaceReveal' from going there.
+        let shown = SkyLight.shared.shownSpaces()
+        guard spaceStep(shown: shown, target: SkyLight.shared.spaceInfos(of: windowId)) == .none else {
+            FocusLog.emit(source: .cmdFocusSLPS, windowId: windowId, pid: pid,
+                          tHash: tHash, result: "other-space", extra: "shown=\(shown.map(\.id))")
+            return
+        }
+
         // Step 1: Set front process with private API
         var psn = ProcessSerialNumber()
         let psnStatus = getProcessForPID(pid, &psn)

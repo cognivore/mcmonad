@@ -97,6 +97,11 @@
                 -o .build/screen-role-map-checks
               .build/screen-role-map-checks
               /usr/bin/swiftc -swift-version 6 \
+                Sources/MCMonadCore/Display/SpaceStep.swift \
+                Tests/SpaceStepChecks.swift \
+                -o .build/space-step-checks
+              .build/space-step-checks
+              /usr/bin/swiftc -swift-version 6 \
                 Sources/MCMonadCore/Later/LaterModel.swift \
                 Sources/MCMonadCore/Later/LaterInbox.swift \
                 Tests/LaterChecks.swift \

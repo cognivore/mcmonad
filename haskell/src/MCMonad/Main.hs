@@ -759,7 +759,7 @@ handleEvent debug cfg hotkeyIdMap evt = do
 
         HotkeyPressed hid ->
             case Map.lookup hid hotkeyIdMap of
-                Just action -> action
+                Just action -> revealing action
                 Nothing     -> return ()
 
         -- Menubar actions. The dropdown's "Debug frame overlays" item,
@@ -769,7 +769,7 @@ handleEvent debug cfg hotkeyIdMap evt = do
         MenuFocusWindow wid pid -> do
             ws <- gets windowset
             let wr = WindowRef wid pid
-            when (W.member wr ws) $ focusWindowAnywhere wr
+            when (W.member wr ws) $ revealing $ focusWindowAnywhere wr
 
         MenuViewWorkspace tag -> do
             ws <- gets windowset
@@ -777,7 +777,7 @@ handleEvent debug cfg hotkeyIdMap evt = do
             let allTags = map W.tag (W.workspace (W.current ws)
                                      : map W.workspace (W.visible ws)
                                      ++ W.hidden ws)
-            when (tag `elem` allTags) $ viewWorkspace tag
+            when (tag `elem` allTags) $ revealing $ viewWorkspace tag
 
         -- Timers. The brain owns timer state; mcmonad-core renders + clocks
         -- it. State mutations funnel through 'syncTimers' (push to the daemon
@@ -826,7 +826,7 @@ handleEvent debug cfg hotkeyIdMap evt = do
                                      : map W.workspace (W.visible ws)
                                      ++ W.hidden ws)
             journalJumped label workspace
-            when (workspace `elem` allTags) $ viewWorkspace workspace
+            when (workspace `elem` allTags) $ revealing $ viewWorkspace workspace
 
         IgnoredAttributionQuery frame facts -> do
             -- The per-screen query asked where the ignored windows are.
@@ -1091,6 +1091,18 @@ confirmedFocusTarget focused ws
 
 -- ---------------------------------------------------------------------------
 -- Helpers
+
+-- | Run something the user asked for and, if it changed the workspace or
+-- the window in focus, have the daemon go to the macOS Space that shows the
+-- result (see 'Reveal').
+revealing :: M () -> M ()
+revealing action = do
+    let place ws = (W.currentTag ws, W.peek ws)
+    before <- gets (place . windowset)
+    action
+    after <- gets (place . windowset)
+    when (after /= before) $ withConnection $ \conn -> io $
+        sendCommand conn (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> snd after))
 
 -- | Find a WindowRef by its CGWindowID in a list.
 findByWindowId :: Word32 -> [WindowRef] -> Maybe WindowRef

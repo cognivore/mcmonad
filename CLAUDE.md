@@ -248,6 +248,13 @@ xmonad xmonad.
   reports the screens when the active Space changes, and the brain answers
   with every frame and every park. Parking again because a hidden window
   reported a frame is bounded (`parkRetry`).
+- **Going to a Space.** Workspaces share one desktop Space; a native
+  fullscreen window has its own. After something the user did (a hotkey, a
+  menu or launcher pick) moves the workspace or the focus, the brain sends
+  `reveal` with the focused window, or with none for an empty workspace, and
+  the core goes to the Space that shows it (`Focus/SpaceReveal.swift`). It
+  is never sent for a change the user did not make, and `focus-window` does
+  nothing for a window on a Space that is not showing.
 - **Raising.** Only AXRaise brings another application's window forward
   (a SkyLight order transaction on one is accepted and does nothing). The
   brain's `show-windows` is the one place windows are raised, and it is

@@ -69,6 +69,8 @@ final class SkyLight: @unchecked Sendable {
     private typealias ReenableUpdateFunc = @convention(c) (Int32) -> Void
     private typealias MoveWindowFunc = @convention(c) (Int32, UInt32, UnsafePointer<CGPoint>) -> CGError
     private typealias GetWindowBoundsFunc = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> CGError
+    private typealias CopyManagedDisplaySpacesFunc = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    private typealias SpaceGetTypeFunc = @convention(c) (Int32, UInt64) -> Int32
     private typealias CopySpacesForWindowsFunc = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
 
     typealias ConnectionNotifyCallback = @convention(c) (
@@ -147,6 +149,9 @@ final class SkyLight: @unchecked Sendable {
 
     // Spaces — required (can't tell a window that moved from one that died)
     private let _copySpacesForWindows: CopySpacesForWindowsFunc
+    // ... nor tell whether a window is on a Space that is showing.
+    private let _copyManagedDisplaySpaces: CopyManagedDisplaySpacesFunc
+    private let _spaceGetType: SpaceGetTypeFunc
 
     // Notifications — required (can't observe events without them)
     private let _registerConnectionNotifyProc: RegisterConnectionNotifyProcFunc
@@ -235,6 +240,8 @@ final class SkyLight: @unchecked Sendable {
 
         // Spaces — required
         let r26 = required("SLSCopySpacesForWindows", as: CopySpacesForWindowsFunc.self)
+        let r27 = required("SLSCopyManagedDisplaySpaces", as: CopyManagedDisplaySpacesFunc.self)
+        let r28 = required("SLSSpaceGetType", as: SpaceGetTypeFunc.self)
 
         if !missing.isEmpty {
             fatalError("SkyLight missing required symbols: \(missing.joined(separator: ", "))")
@@ -244,7 +251,7 @@ final class SkyLight: @unchecked Sendable {
               let r06, let r07, let r08, let r09, let r10,
               let r11, let r12, let r13, let r14, let r15, let r16, let r17,
               let r18, let r19, let r20,
-              let r21, let r22, let r23, let r24, let r25, let r26
+              let r21, let r22, let r23, let r24, let r25, let r26, let r27, let r28
         else { fatalError("SkyLight symbol resolution failed") }
 
         _mainConnectionID = r01;  _windowQueryWindows = r02
@@ -264,6 +271,7 @@ final class SkyLight: @unchecked Sendable {
         _requestNotificationsForWindows = r23
         _registerNotifyProc = r24;  _unregisterNotifyProc = r25
         _copySpacesForWindows = r26
+        _copyManagedDisplaySpaces = r27;  _spaceGetType = r28
     }
 
     // MARK: - Public API
@@ -379,6 +387,29 @@ final class SkyLight: @unchecked Sendable {
             .takeRetainedValue() as? [NSNumber]
         else { return [] }
         return spaces.map(\.uint64Value)
+    }
+
+    /// The Space each display is showing. (One for all of them unless
+    /// "Displays have separate Spaces" is on.)
+    func shownSpaces() -> [SpaceInfo] {
+        guard let displays = _copyManagedDisplaySpaces(getMainConnectionID())?
+            .takeRetainedValue() as? [[String: Any]]
+        else { return [] }
+        return displays.compactMap { display in
+            guard let current = display["Current Space"] as? [String: Any],
+                  let id = current["id64"] as? NSNumber
+            else { return nil }
+            return spaceInfo(id.uint64Value)
+        }
+    }
+
+    func spaceInfos(of windowId: UInt32) -> [SpaceInfo] {
+        spaces(of: windowId).map(spaceInfo)
+    }
+
+    private func spaceInfo(_ id: UInt64) -> SpaceInfo {
+        let fullscreen: Int32 = 4
+        return SpaceInfo(id: id, isFullscreen: _spaceGetType(getMainConnectionID(), id) == fullscreen)
     }
 
     // MARK: Display updates

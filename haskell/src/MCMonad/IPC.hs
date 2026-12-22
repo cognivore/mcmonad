@@ -67,7 +67,7 @@ import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), Timer(..
 -- guard prevents the crash-loop that happens when a Mod-q-compiled
 -- binary lingers across an mcmonad upgrade and speaks the old protocol.
 protocolVersion :: Int
-protocolVersion = 16
+protocolVersion = 17
 
 -- ---------------------------------------------------------------------------
 -- Commands (Haskell -> Swift)
@@ -76,6 +76,13 @@ protocolVersion = 16
 data Command
     = SetFrames [FrameAssignment]
     | FocusWindow !Word32 !Int32
+    | Reveal !(Maybe (Word32, Int32))
+      -- ^ The user asked to see this window or, with 'Nothing', an empty
+      -- workspace: go to the macOS Space that shows it. A native
+      -- fullscreen window has a Space of its own, which neither
+      -- 'FocusWindow' nor 'ShowWindows' enters or leaves. Only ever sent
+      -- for something the user did ('MCMonad.Main.revealing'): a window
+      -- that opens or closes by itself must not take them out of a game.
     | HideWindows [Word32]
     | ShowWindows [Word32]
     | QueryWindows
@@ -252,6 +259,9 @@ instance Aeson.ToJSON Command where
         , "windowId" .= wid
         , "pid"      .= pid
         ]
+    toJSON (Reveal target) = Aeson.object $
+        ("cmd" .= ("reveal" :: Text))
+        : concat [ ["windowId" .= wid, "pid" .= pid] | Just (wid, pid) <- [target] ]
     toJSON (HideWindows wids) = Aeson.object
         [ "cmd"       .= ("hide-windows" :: Text)
         , "windowIds" .= wids

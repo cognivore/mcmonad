@@ -49,19 +49,14 @@ func isAlreadyParked(_ frame: CGRect, screens: [ScreenInfo]) -> Bool {
 ///   4. the own bottom-right corner.
 /// Computed fresh on every call: displays come and go.
 func parkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], windowSize: CGSize) -> CGPoint {
-    func corners(_ s: CGRect) -> [CGPoint] {
-        [CGPoint(x: s.maxX - 1, y: s.maxY - 1),
-         CGPoint(x: s.minX - (windowSize.width - 1), y: s.maxY - 1)]
-    }
     func target(_ origin: CGPoint) -> CGRect { CGRect(origin: origin, size: windowSize) }
+    func corners(_ s: CGRect) -> [CGPoint] { bottomCorners(of: s, windowSize: windowSize) }
     func showsOnlyOn(_ home: CGRect, _ origin: CGPoint) -> Bool {
         isAlreadyParked(target(origin), screens: allScreens)
             && !allScreens.contains { $0.frame != home && $0.frame.intersects(target(origin)) }
     }
     func nothingBeside(_ origin: CGPoint) -> Bool {
-        let t = target(origin)
-        return !allScreens.contains { $0.frame != screen && $0.frame.maxX > t.minX && $0.frame.minX < t.maxX
-            && !($0.frame.minX >= screen.minX && $0.frame.maxX <= screen.maxX) }
+        hangsFree(target(origin), off: screen, among: allScreens)
     }
     let own = corners(screen)
     if let free = own.first(where: { nothingBeside($0) && showsOnlyOn(screen, $0) }) { return free }
@@ -74,4 +69,31 @@ func parkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], windowSize: 
         if let clean = corners(other).first(where: { showsOnlyOn(other, $0) }) { return clean }
     }
     return own[0]
+}
+
+/// Where to put a window that did not stay at its `parkOrigin`: the nearest
+/// bottom corner of any display with nothing beside it, so that being pulled
+/// up brings only a sliver into view. A screen with a display on each side
+/// has no such corner of its own. Nil when no display has one.
+func fallbackParkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], windowSize: CGSize) -> CGPoint? {
+    allScreens.map(\.frame).sorted {
+        hypot($0.midX - screen.midX, $0.midY - screen.midY) < hypot($1.midX - screen.midX, $1.midY - screen.midY)
+    }.lazy.flatMap { home in
+        bottomCorners(of: home, windowSize: windowSize).filter {
+            let target = CGRect(origin: $0, size: windowSize)
+            return hangsFree(target, off: home, among: allScreens) && isAlreadyParked(target, screens: allScreens)
+        }
+    }.first
+}
+
+private func bottomCorners(of s: CGRect, windowSize: CGSize) -> [CGPoint] {
+    [CGPoint(x: s.maxX - 1, y: s.maxY - 1),
+     CGPoint(x: s.minX - (windowSize.width - 1), y: s.maxY - 1)]
+}
+
+/// No display lies in the columns a window hanging off `home` covers, apart
+/// from those above or below `home` itself.
+private func hangsFree(_ t: CGRect, off home: CGRect, among allScreens: [ScreenInfo]) -> Bool {
+    !allScreens.contains { $0.frame != home && $0.frame.maxX > t.minX && $0.frame.minX < t.maxX
+        && !($0.frame.minX >= home.minX && $0.frame.maxX <= home.maxX) }
 }

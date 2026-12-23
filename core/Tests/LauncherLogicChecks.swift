@@ -882,6 +882,14 @@ enum LauncherLogicChecks {
         precondition(parkOrigin(for: left, among: row, windowSize: size) == CGPoint(x: -399, y: 799))
         precondition(parkOrigin(for: third, among: row, windowSize: size) == CGPoint(x: 2999, y: 799))
         let mid = parkOrigin(for: right, among: row, windowSize: size)
+        // A window pulled up from the middle one's corner would cover a
+        // neighbour; from the fallback it shows a sliver however far it goes.
+        for s in row {
+            let free = fallbackParkOrigin(for: s.frame, among: row, windowSize: size)!
+            for y in stride(from: 0, through: free.y, by: 50) {
+                precondition(parked(CGPoint(x: free.x, y: y), row), "\(s.screenId) at \(y)")
+            }
+        }
         precondition(mid == CGPoint(x: 1999, y: 799), "\(mid)")
         precondition(parked(mid, row))
         precondition(homeScreen(for: CGRect(origin: mid, size: size), among: row)?.screenId == 1,

@@ -113,6 +113,7 @@ final class CommandExecutor {
         // analysis tools still grep cleanly. Detailed per-assignment
         // events come through FrameLog below.
         logStderr("CMD: set-frames count=\(frames.count)\n")
+        hidden.subtract(frames.map(\.windowId))
         FrameLog.emit(source: .cmdSetFramesBegin, extra: "count=\(frames.count)")
         let skylight = SkyLight.shared
 
@@ -475,10 +476,43 @@ final class CommandExecutor {
         _ = AXWindowService.closeWindow(windowId: windowId, pid: pid)
     }
 
+    /// Windows the brain last asked to hide, and has not placed or shown since.
+    private var hidden: Set<UInt32> = []
+    /// Windows that came back on screen by themselves after being parked.
+    private var strays: Set<UInt32> = []
+
+    /// Look again at windows just parked, and move those that came back to
+    /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
+    /// a window hanging below its display up onto the one beside it some time
+    /// after accepting the park, and reports no move when it does.
+    private func watchParked(_ windowIds: [UInt32]) {
+        guard !windowIds.isEmpty else { return }
+        Task { @MainActor in
+            for wait: UInt64 in [150, 350, 1000] {
+                try? await Task.sleep(nanoseconds: wait * 1_000_000)
+                let screens = displayManager.currentScreens()
+                let back = windowIds.filter { wid in
+                    hidden.contains(wid) && SkyLight.shared.getWindowBounds(wid)
+                        .map { !isAlreadyParked($0, screens: screens) } ?? false
+                }
+                guard !back.isEmpty else { continue }
+                strays.formUnion(back)
+                park(back)
+            }
+        }
+    }
+
     private func executeHideWindows(_ windowIds: [UInt32]) {
         logStderr("CMD: hide-windows ids=\(windowIds)\n")
-        guard !windowIds.isEmpty else { return }
+        hidden.formUnion(windowIds)
+        watchParked(park(windowIds))
+    }
 
+    /// Park the windows that are not parked yet. Returns those it moved.
+    @discardableResult
+    private func park(_ windowIds: [UInt32]) -> [UInt32] {
+        guard !windowIds.isEmpty else { return [] }
+        var moved: [UInt32] = []
         let allScreens = displayManager.currentScreens()
 
         // Park each window with one point of a bottom corner on screen and
@@ -508,8 +542,10 @@ final class CommandExecutor {
                               result: "no-screen")
                 continue
             }
-            let corner = parkOrigin(for: screen.frame, among: allScreens,
-                                    windowSize: snap.frame.size)
+            let stray = strays.contains(wid)
+            let corner = (stray ? fallbackParkOrigin(for: screen.frame, among: allScreens,
+                                                     windowSize: snap.frame.size) : nil)
+                ?? parkOrigin(for: screen.frame, among: allScreens, windowSize: snap.frame.size)
             // Already parked: skip the AX write — this makes hide
             // re-assertion idempotent-cheap, and the brain leans on that by
             // re-sending the full park list on every front-app change /
@@ -537,14 +573,16 @@ final class CommandExecutor {
                           windowId: wid, pid: snap.pid, rect: target,
                           tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
                           result: wrote.rawValue,
-                          extra: "corner from=(\(fmtCoord(snap.frame.origin.x)),"
+                          extra: (stray ? "stray " : "") + "corner from=(\(fmtCoord(snap.frame.origin.x)),"
                                + "\(fmtCoord(snap.frame.origin.y))) "
                                + "screen=(\(fmtCoord(screen.frame.origin.x)),"
                                + "\(fmtCoord(screen.frame.origin.y)),"
                                + "\(fmtCoord(screen.frame.width)),"
                                + "\(fmtCoord(screen.frame.height)))")
+            if wrote == .ok { moved.append(wid) }
         }
         SkyLight.shared.reenableUpdate()
+        return moved
     }
 
     /// Bring windows to the front, in the order given (the last ends up
@@ -557,6 +595,7 @@ final class CommandExecutor {
     /// on macOS 26: the window list order is unchanged afterwards).
     private func executeShowWindows(_ windowIds: [UInt32]) {
         logStderr("CMD: show-windows ids=\(windowIds)\n")
+        hidden.subtract(windowIds)
         for wid in windowIds {
             guard let snap = SkyLightQuery.queryWindow(wid) else {
                 FrameLog.emit(source: .cmdShowRaise, windowId: wid, result: "no-snap")

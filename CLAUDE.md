@@ -235,7 +235,9 @@ xmonad xmonad.
   `IPC/ParkGeometry.swift`) and `frameIsParked` (Haskell,
   `MCMonad.Operations`) state this rule identically and must change
   together. The core picks the corner (`parkOrigin`); it never resizes a
-  window to park it, and only uses bottom corners.
+  window to park it, and only uses bottom corners. A window that comes back
+  by itself within two seconds of being parked goes to a corner with no
+  display beside it (`fallbackParkOrigin`), then and from then on.
 - **One frame each.** A `set-frames` names a window at most once. A
   native float (`doFloatNative`) is one only while it floats
   (`stillNative`); tiled, its frame is the layout's and nothing else's.

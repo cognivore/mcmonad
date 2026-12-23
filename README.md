@@ -412,8 +412,8 @@ dictation's "awake 2 hours" works too. Before you press Return the launcher
 shows what awake will do ("2:00 · 64% · floor 20%") or why it will not; while
 a session runs, `awake` offers *Stop*. A session locks the screen with
 macOS's own Lock Screen (a
-password is needed at once, whatever your screen-saver delay) and turns the
-display off. The Mac then stays awake, even with the lid closed and on
+password is needed at once, whatever your screen-saver delay) and turns
+every display off. The Mac then stays awake, even with the lid closed and on
 battery, until time is up, the battery reaches 20% (`awake 60 --floor 30`
 for another floor) or macOS reports serious thermal pressure; then it goes
 to sleep. A session whose lock does not take within five seconds does not

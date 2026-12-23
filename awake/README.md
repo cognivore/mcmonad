@@ -24,14 +24,15 @@ awake stop            # end the running session; the Mac is not put to sleep
 ```
 
 A session locks the screen with macOS's own Lock Screen (a password is
-needed at once, whatever the screen-saver delay) and turns the display off.
+needed at once, whatever the screen-saver delay) and turns every display
+off: the built-in one and any you have attached, Sidecar included.
 A session whose lock does not take within five seconds does not start.
 While it runs, every five seconds:
 
 - time up, battery at the floor (on battery), or the Mac running hot
   (thermal pressure serious or worse) ends it and puts the Mac to sleep;
-- with the lid closed, the screen is locked again and the display turned
-  off again if either changed;
+- with the lid closed, the screen is locked again if it came unlocked, and
+  the displays are turned off again if any one of them came back on;
 - with the lid open, nothing is forced: you are at the Mac.
 
 Ctrl-C, `awake stop`, *Stop* in the menu, or mcmonad going away ends it

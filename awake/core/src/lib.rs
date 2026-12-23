@@ -55,7 +55,9 @@ pub struct Observation {
     pub on_ac: bool,
     pub thermal: Thermal,
     pub lid_closed: bool,
-    pub display_asleep: bool,
+    /// Online displays that are not asleep: the built-in one and every
+    /// attached or virtual one alike. Zero means the Mac is dark.
+    pub displays_on: u32,
     pub locked: bool,
 }
 
@@ -208,8 +210,9 @@ pub enum Tick {
 /// The session's rule, applied every few seconds.
 ///
 /// Safety first: time, battery and heat end it whatever else is true.
-/// Otherwise, with the lid closed the Mac must be locked and dark; with the
-/// lid open the person is at it, and nothing is forced on them.
+/// Otherwise, with the lid closed the Mac must be locked and dark, which
+/// means no display at all is on; with the lid open the person is at it, and
+/// nothing is forced on them.
 pub fn tick(s: &Session, o: &Observation) -> Tick {
     if o.now >= s.until {
         return Tick::End(EndReason::TimeUp);
@@ -224,7 +227,7 @@ pub fn tick(s: &Session, o: &Observation) -> Tick {
     }
     Tick::Continue {
         lock: o.lid_closed && !o.locked,
-        display_off: o.lid_closed && !o.display_asleep,
+        display_off: o.lid_closed && o.displays_on > 0,
     }
 }
 
@@ -505,7 +508,7 @@ mod tests {
             on_ac: false,
             thermal: Thermal::Nominal,
             lid_closed: true,
-            display_asleep: true,
+            displays_on: 0,
             locked: true,
         }
     }
@@ -550,11 +553,15 @@ mod tests {
     #[test]
     fn closed_lid_means_locked_and_dark_open_lid_is_left_alone() {
         let s = session();
-        let woke = Observation { display_asleep: false, ..obs() };
-        assert_eq!(tick(&s, &woke), Tick::Continue { lock: false, display_off: true });
-        let unlocked = Observation { locked: false, display_asleep: false, ..obs() };
+        // One display on is enough, whichever it is: the others being asleep
+        // does not make the Mac dark.
+        for on in [1, 3] {
+            let woke = Observation { displays_on: on, ..obs() };
+            assert_eq!(tick(&s, &woke), Tick::Continue { lock: false, display_off: true }, "{on} on");
+        }
+        let unlocked = Observation { locked: false, displays_on: 1, ..obs() };
         assert_eq!(tick(&s, &unlocked), Tick::Continue { lock: true, display_off: true });
-        let at_desk = Observation { lid_closed: false, ..unlocked };
+        let at_desk = Observation { lid_closed: false, displays_on: 3, ..unlocked };
         assert_eq!(tick(&s, &at_desk), Tick::Continue { lock: false, display_off: false });
     }
 

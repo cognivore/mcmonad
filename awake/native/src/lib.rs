@@ -5,7 +5,7 @@
 //!
 //! [`run_session`] carries out what `awake_core` decides, through a [`Host`]:
 //! [`Native`] on a Mac, a fake in the tests. The session writes the lease the
-//! root guard reads, locks the screen and turns the display off, then looks
+//! root guard reads, locks the screen and turns every display off, then looks
 //! at the Mac every few seconds until time, the battery floor or the heat
 //! ends it, or it is told to stop. Every reading is a mechanical one (`pmset`,
 //! `ioreg`, CoreGraphics, the thermal-pressure notification); every decision
@@ -33,7 +33,8 @@ pub struct MacState {
     pub on_ac: bool,
     pub thermal: Thermal,
     pub lid_closed: bool,
-    pub display_asleep: bool,
+    /// Online displays that are not asleep; zero means the Mac is dark.
+    pub displays_on: u32,
     pub locked: bool,
 }
 
@@ -51,6 +52,7 @@ pub trait Host {
     fn now(&self) -> u64;
     fn observe(&self) -> Result<MacState, String>;
     fn lock(&self) -> Result<(), String>;
+    /// Turn every display off.
     fn display_off(&self) -> Result<(), String>;
     /// Write the lease, or remove it with `None`.
     fn lease(&self, lease: Option<Lease>) -> Result<(), String>;
@@ -213,12 +215,16 @@ pub fn check(host: &impl Host, length: &str, floor: u8) -> Check {
     };
     let o = observation(host.now(), &m);
     let seen = Some(format!(
-        "battery {}{}, heat {:?}, lid {}, display {}, screen {}",
+        "battery {}{}, heat {:?}, lid {}, {}, screen {}",
         m.battery.map_or_else(|| String::from("none"), |b| format!("{b}%")),
         if m.on_ac { " on power" } else { " on battery" },
         m.thermal,
         if m.lid_closed { "closed" } else { "open" },
-        if m.display_asleep { "asleep" } else { "on" },
+        match m.displays_on {
+            0 => String::from("no display on"),
+            1 => String::from("1 display on"),
+            n => format!("{n} displays on"),
+        },
         if m.locked { "locked" } else { "unlocked" },
     ));
     if let Some(pid) = host.other_session() {
@@ -304,7 +310,7 @@ fn observation(now: u64, m: &MacState) -> Observation {
         on_ac: m.on_ac,
         thermal: m.thermal,
         lid_closed: m.lid_closed,
-        display_asleep: m.display_asleep,
+        displays_on: m.displays_on,
         locked: m.locked,
     }
 }
@@ -382,7 +388,7 @@ impl Host for Native {
             on_ac,
             thermal: Thermal::from_pressure_level(thermal_pressure_level()?),
             lid_closed,
-            display_asleep: display_asleep(),
+            displays_on: displays_on()?,
             locked: screen_locked()?,
         })
     }
@@ -523,7 +529,7 @@ pub fn pid_path(pid: u32) -> Option<PathBuf> {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGMainDisplayID() -> u32;
+    fn CGGetOnlineDisplayList(max_displays: u32, online_displays: *mut u32, display_count: *mut u32) -> i32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
     fn CGSessionCopyCurrentDictionary() -> *const c_void;
 }
@@ -548,9 +554,38 @@ unsafe extern "C" {
 
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
-fn display_asleep() -> bool {
-    // SAFETY: plain CoreGraphics queries without arguments to keep alive.
-    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+/// How many online displays are not asleep: the built-in one, every attached
+/// one and any virtual one (Sidecar, AirPlay) alike. `pmset displaysleepnow`
+/// puts them all to sleep together, so a single one still on means the Mac
+/// is not dark, whichever of them is the main display.
+fn displays_on() -> Result<u32, String> {
+    let failed = |doing: &str, code: i32| {
+        format!("CoreGraphics could not {doing} the online displays (CGGetOnlineDisplayList error {code}), so awake cannot tell whether every display is dark")
+    };
+    let mut online: u32 = 0;
+    // SAFETY: without an array the call only writes how many displays are online.
+    let code = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &raw mut online) };
+    if code != 0 {
+        return Err(failed("count", code));
+    }
+    if online == 0 {
+        return Ok(0);
+    }
+    let mut ids = vec![0u32; online as usize];
+    let mut listed: u32 = 0;
+    // SAFETY: `ids` is valid for `online` entries, the most the call writes.
+    let code = unsafe { CGGetOnlineDisplayList(online, ids.as_mut_ptr(), &raw mut listed) };
+    if code != 0 {
+        return Err(failed("list", code));
+    }
+    let mut on: u32 = 0;
+    for &id in ids.iter().take(listed as usize) {
+        // SAFETY: a plain query about a display CoreGraphics has just listed.
+        if unsafe { CGDisplayIsAsleep(id) } == 0 {
+            on += 1;
+        }
+    }
+    Ok(on)
 }
 
 /// `CGSSessionScreenIsLocked` in the login session's dictionary; false when
@@ -633,6 +668,7 @@ mod tests {
         leases: Mutex<Vec<Option<Lease>>>,
         reports: Mutex<Vec<Report>>,
         locks: Mutex<u32>,
+        darkens: Mutex<u32>,
         guard: AtomicBool,
         guard_takes_sleep: bool,
         lock_takes: bool,
@@ -646,7 +682,7 @@ mod tests {
             on_ac: false,
             thermal: Thermal::Nominal,
             lid_closed: true,
-            display_asleep: true,
+            displays_on: 0,
             locked: false,
         }
     }
@@ -660,6 +696,7 @@ mod tests {
             leases: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             locks: Mutex::new(0),
+            darkens: Mutex::new(0),
             guard: AtomicBool::new(true),
             guard_takes_sleep: true,
             lock_takes: true,
@@ -683,7 +720,8 @@ mod tests {
             Ok(())
         }
         fn display_off(&self) -> Result<(), String> {
-            self.mac.lock().unwrap().display_asleep = true;
+            *self.darkens.lock().unwrap() += 1;
+            self.mac.lock().unwrap().displays_on = 0;
             Ok(())
         }
         fn lease(&self, lease: Option<Lease>) -> Result<(), String> {
@@ -800,7 +838,10 @@ mod tests {
         let f = fake();
         let c = check(&f, "1h30m", 20);
         assert_eq!((c.report.phase, c.report.line.as_str()), (Phase::Ready, "1:30 · 80% · floor 20%"));
-        assert!(c.seen.is_some_and(|s| s.contains("lid closed")));
+        assert!(c.seen.is_some_and(|s| s.contains("lid closed, no display on")));
+        *f.mac.lock().unwrap() = MacState { displays_on: 3, ..mac() };
+        assert!(check(&f, "30", 20).seen.is_some_and(|s| s.contains("3 displays on")));
+        assert_eq!(*f.darkens.lock().unwrap(), 0, "a check turns no display off");
         let bad = check(&f, "2x", 20);
         assert_eq!(bad.report.phase, Phase::Refused);
         assert!(bad.report.line.contains("not a length of time"), "{:?}", bad.report);
@@ -808,6 +849,19 @@ mod tests {
         let busy = Fake { other: Some(4242), ..fake() };
         assert!(check(&busy, "30", 20).report.line.contains("4242"));
         assert!(f.leases().is_empty() && *f.locks.lock().unwrap() == 0, "a check writes no lease and locks nothing");
+    }
+
+    #[test]
+    fn a_display_that_comes_back_on_under_a_closed_lid_is_turned_off_again() {
+        // Any display counts, not only the main one: the count is of them all.
+        let f = fake();
+        f.script.lock().unwrap().push((4, MacState { displays_on: 1, locked: true, ..mac() }));
+        assert_eq!(run_session(&f, NATIVE_PACE, 1, 20), Outcome::Ended);
+        assert_eq!(*f.darkens.lock().unwrap(), 2, "at the start, then once for the display that came back");
+        let open = fake();
+        open.script.lock().unwrap().push((4, MacState { lid_closed: false, displays_on: 3, locked: true, ..mac() }));
+        assert_eq!(run_session(&open, NATIVE_PACE, 1, 20), Outcome::Ended);
+        assert_eq!(*open.darkens.lock().unwrap(), 1, "with the lid open nothing is forced after the start");
     }
 
     #[test]

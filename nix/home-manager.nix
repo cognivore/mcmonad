@@ -29,6 +29,20 @@ let
   awakeCommand = pkgs.writeShellScriptBin "awake" ''
     exec ${lib.escapeShellArg "${coreBundlePath}/Contents/Helpers/awake"} "$@"
   '';
+  # `open` for terminals: links go to mcmonad's helper while the caller is
+  # still there to be traced to its workspace (macOS's own `open` has often
+  # exited by the time the link arrives). Anything else is macOS's `open`.
+  openCommand = pkgs.writeShellScriptBin "open" ''
+    links=${lib.escapeShellArg "${coreBundlePath}/Contents/Helpers/MCMonadLinks.app/Contents/MacOS/mcmonad-links"}
+    [ $# -gt 0 ] && [ -x "$links" ] || exec /usr/bin/open "$@"
+    for arg in "$@"; do
+      case $arg in
+        http://?*|https://?*) ;;
+        *) exec /usr/bin/open "$@" ;;
+      esac
+    done
+    exec "$links" open "$@"
+  '';
   configIsDir = cfg.config != null && builtins.readFileType cfg.config == "directory";
   # mcmonad.hs itself: inline text, a single file, or the root of a directory
   # (the directory as a whole is handled separately, below).
@@ -132,6 +146,18 @@ in
       '';
     };
 
+    openCommand = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Put an `open` on PATH ahead of macOS's that passes `open <link>` to
+        mcmonad together with the terminal it was typed in, for a config
+        that sets `linkBrowser`. Without it, a link opened from a terminal
+        is traced to its workspace only when macOS's `open` lives long
+        enough. Every other use of `open` runs /usr/bin/open unchanged.
+      '';
+    };
+
     later = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
@@ -159,7 +185,7 @@ in
       }
     ];
 
-    home.packages = [ awakeCommand ] ++ lib.optional (cfg.later != null) cfg.later;
+    home.packages = [ awakeCommand ] ++ lib.optional cfg.openCommand openCommand ++ lib.optional (cfg.later != null) cfg.later;
 
     home.file.".config/mcmonad/mcmonad.hs" = lib.mkIf (mcmonadHsFile != null) mcmonadHsFile;
     home.file.".config/mcmonad" = lib.mkIf configIsDir {
@@ -234,7 +260,8 @@ in
                 "$mcmonad_stage/MCMonad.app/Contents/MacOS/mcmonad" \
                 "$mcmonad_stage/MCMonadCore.app/Contents/Helpers/later" \
                 "$mcmonad_stage/MCMonadCore.app/Contents/Helpers/awake" \
-                "$mcmonad_stage/MCMonadCore.app/Contents/Helpers/awake-guard"; do
+                "$mcmonad_stage/MCMonadCore.app/Contents/Helpers/awake-guard" \
+                "$mcmonad_stage/MCMonadCore.app/Contents/Helpers/MCMonadLinks.app"; do
                 [ -e "$f" ] || continue
                 mcmonad_sign "$f"
             done

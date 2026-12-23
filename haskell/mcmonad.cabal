@@ -15,6 +15,7 @@ library
     MCMonad.Debug
     MCMonad.Layout
     MCMonad.Layout.I3Tree
+    MCMonad.Links
     MCMonad.ManageHook
     MCMonad.Operations
     MCMonad.Persistence
@@ -89,6 +90,16 @@ test-suite native-floats
   ghc-options: -Wall -threaded
   build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
                  directory, filepath, text
+
+test-suite links
+  type: exitcode-stdio-1.0
+  main-is: Links.hs
+  other-modules: Replay
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad, xmonad, aeson, bytestring, containers, network,
+                 process, unix, directory, filepath, text
 
 test-suite park-retry
   type: exitcode-stdio-1.0

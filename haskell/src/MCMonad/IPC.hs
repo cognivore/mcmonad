@@ -52,7 +52,8 @@ import System.Directory (getHomeDirectory)
 import System.FilePath ((</>))
 import System.IO (hSetBuffering, BufferMode(..), hFlush, hReady, IOMode(..))
 
-import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), Timer(..), ScreenRole, parseRole, logTS)
+import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), WindowRef(..), Timer(..), ScreenRole, parseRole, logTS)
+import MCMonad.Links (LinkNotice(..), LinkPlan(..))
 
 -- ---------------------------------------------------------------------------
 -- Protocol version
@@ -67,7 +68,7 @@ import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), Timer(..
 -- guard prevents the crash-loop that happens when a Mod-q-compiled
 -- binary lingers across an mcmonad upgrade and speaks the old protocol.
 protocolVersion :: Int
-protocolVersion = 17
+protocolVersion = 18
 
 -- ---------------------------------------------------------------------------
 -- Commands (Haskell -> Swift)
@@ -118,6 +119,11 @@ data Command
       -- ^ Turn the daemon's in-memory OCR index of displayed windows on or
       -- off ('MCMonad.Config.ocrIndex'). Sent once at startup; the text
       -- it gathers never comes back over this socket.
+    | SetLinkBrowser !(Maybe String)
+      -- ^ 'MCMonad.Config.linkBrowser', by bundle identifier. Sent once at
+      -- startup.
+    | OpenLink !Int !LinkPlan
+      -- ^ Answer to 'LinkOpened': what to do with the link of that number.
     | IgnoredAttributionReply !Rectangle [Word32]
       -- ^ Answer to 'IgnoredAttributionQuery': the ignored windows whose
       -- home screen is the screen nearest the echoed frame. Matched on
@@ -320,6 +326,18 @@ instance Aeson.ToJSON Command where
         [ "cmd" .= ("set-ocr-index" :: Text)
         , "on"  .= on
         ]
+    toJSON (SetLinkBrowser browser) = Aeson.object
+        [ "cmd"      .= ("set-link-browser" :: Text)
+        , "bundleId" .= browser
+        ]
+    toJSON (OpenLink ident plan) = Aeson.object $
+        [ "cmd" .= ("open-link" :: Text), "id" .= ident ]
+        ++ case plan of
+            ShowIn target -> ("quiet" .= False) : window target
+            QuietlyIn target (LinkNotice from to) ->
+                [ "quiet" .= True, "from" .= from, "workspace" .= to ] ++ window target
+      where
+        window target = concat [ ["windowId" .= wrWindowId w, "pid" .= wrPid w] | Just w <- [target] ]
     toJSON (IgnoredAttributionReply frame wids) = Aeson.object
         [ "cmd"         .= ("ignored-attribution-reply" :: Text)
         , "screenFrame" .= frame
@@ -364,6 +382,12 @@ data Event
     | HotkeyPressed !Int
     | MouseEnteredWindow !Word32 !Int32
     | WindowDragCompleted !Word32 !Int32 !Rectangle
+    | LinkOpened !Int [Int32] !(Maybe WindowRef) !Bool
+      -- ^ A program opened a link: a number to answer with ('OpenLink'), the
+      -- program's process and its ancestors nearest first (none when it had
+      -- already exited), the browser window last used, and whether another
+      -- can be picked without disturbing the user. The link stays in the
+      -- daemon.
     | UserMouseDown
       -- ^ A global mouse-down event fired somewhere on the system.
       -- Surfaced by 'MouseDownMonitor' in mcmonad-core. Used by the
@@ -444,6 +468,7 @@ eventLogSummary event = case event of
     TimerCancelAll               -> "TimerCancelAll"
     TimerDismiss _ _             -> "TimerDismiss [label/workspace withheld]"
     TimerJump _ _                -> "TimerJump [label/workspace withheld]"
+    LinkOpened ident pids _ retarget -> "LinkOpened " ++ show (ident, pids, retarget)
     IgnoredAttributionQuery frame facts -> "IgnoredAttributionQuery " ++ show frame ++ " count=" ++ show (length facts)
     Ready                        -> "Ready"
     QueryWindowsResponse windows -> "QueryWindowsResponse count=" ++ show (length windows)
@@ -532,6 +557,9 @@ instance Aeson.FromJSON Event where
                 "mouse-entered-window" -> MouseEnteredWindow <$> v .: "windowId" <*> v .: "pid"
                 "window-drag-completed" -> WindowDragCompleted <$> v .: "windowId" <*> v .: "pid" <*> v .: "frame"
                 "user-mouse-down"      -> pure UserMouseDown
+                "link-opened"          -> LinkOpened <$> v .: "id" <*> v .: "senderPids"
+                    <*> (v .:? "windowId" >>= traverse (\w -> WindowRef w <$> v .: "pid"))
+                    <*> v .: "retarget"
                 "menu-toggle-debug"    -> pure MenuToggleDebug
                 "menu-focus-window"    -> MenuFocusWindow <$> v .: "windowId" <*> v .: "pid"
                 "menu-view-workspace"  -> MenuViewWorkspace <$> v .: "tag"

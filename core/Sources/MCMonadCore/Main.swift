@@ -10,6 +10,7 @@ final class EventBridge: SkyLightEventDelegate {
     let socketServer: SocketServer
     let focusTracker: AXFocusTracker
     let displayManager: DisplayManager
+    let linkRouter: LinkRouter
     /// Window IDs we have reported as created but not yet destroyed.
     private var managedWindowIds: Set<UInt32> = []
     /// Reverse map for destroy/close events (which only carry wid).
@@ -69,7 +70,8 @@ final class EventBridge: SkyLightEventDelegate {
         "com.apple.notificationcenterui",
     ]
 
-    init(socketServer: SocketServer, focusTracker: AXFocusTracker, displayManager: DisplayManager) {
+    init(socketServer: SocketServer, focusTracker: AXFocusTracker, displayManager: DisplayManager, linkRouter: LinkRouter) {
+        self.linkRouter = linkRouter
         self.socketServer = socketServer
         self.focusTracker = focusTracker
         self.displayManager = displayManager
@@ -420,7 +422,7 @@ final class EventBridge: SkyLightEventDelegate {
             // window it last focused, and re-issues FocusWindow to push
             // focus back to that window. That steals key from the panel and
             // dismisses it ("blink then disappear"). Suppress at the source.
-            guard pid != getpid() else { break }
+            guard pid != getpid(), !linkRouter.isEcho(of: pid) else { break }
             FocusLog.emit(source: .emitFrontAppChanged, pid: pid,
                           extra: "via=skylightBridge")
             socketServer.send(.frontAppChanged(pid: pid))
@@ -601,7 +603,6 @@ struct MCMonadCoreApp {
         // Create SocketServer + CommandExecutor
         let socketServer = SocketServer()
         let queryServer = QueryServer(snapshotBox: overlayManager.snapshotBox, socketServer: socketServer)
-        queryServer.start()
         let executor = CommandExecutor(
             hotkeyManager: hotkeyManager,
             displayManager: displayManager,
@@ -609,6 +610,15 @@ struct MCMonadCoreApp {
             statusBarController: statusBar,
             overlayManager: overlayManager
         )
+
+        // Links other programs open, passed to the browser window the brain
+        // picks. Off unless the brain's config names a browser.
+        let linkRouter = LinkRouter(send: { [weak socketServer] in socketServer?.send($0) })
+        executor.linkRouter = linkRouter
+        queryServer.onOpenLink = { [weak linkRouter] link, senderPids in
+            linkRouter?.receive(link, senderPids: senderPids) ?? false
+        }
+        queryServer.start()
 
         // In-memory OCR index of displayed windows. Idle until the brain's
         // config says on (the default); its text never leaves this process.
@@ -815,7 +825,10 @@ struct MCMonadCoreApp {
         // first window of this PID" when the user clicks any of them.
         let focusTracker = AXFocusTracker()
         AXFocusTracker.shared = focusTracker
-        focusTracker.onFocusedWindowChanged = { [weak socketServer, weak spotlight] windowId, pid in
+        focusTracker.onFocusedWindowChanged = { [weak socketServer, weak spotlight, weak linkRouter] windowId, pid in
+            linkRouter?.noteFocus()
+            // Not the user's doing: a link was passed on without them.
+            if linkRouter?.isEcho(of: pid) == true { return }
             FocusLog.emit(source: .emitFocusedWindowChanged,
                           windowId: windowId, pid: pid,
                           extra: "via=axFocusedWindowChanged")
@@ -827,7 +840,8 @@ struct MCMonadCoreApp {
         }
 
         // Wire SkyLightEventObserver (singleton, delegate-based) to socket
-        let eventBridge = EventBridge(socketServer: socketServer, focusTracker: focusTracker, displayManager: displayManager)
+        let eventBridge = EventBridge(socketServer: socketServer, focusTracker: focusTracker, displayManager: displayManager,
+                                      linkRouter: linkRouter)
         let eventObserver = SkyLightEventObserver.shared
         eventObserver.delegate = eventBridge
 
@@ -878,6 +892,8 @@ struct MCMonadCoreApp {
             // would otherwise be dismissed by the focus push-back).
             guard pid != getpid() else { return }
             Task { @MainActor in
+                linkRouter.noteFocus()
+                if linkRouter.isEcho(of: pid) { return }
                 FocusLog.emit(source: .emitFrontAppChanged, pid: pid,
                               extra: "via=nsWorkspaceActivation")
                 socketServer.send(.frontAppChanged(pid: pid))
@@ -937,7 +953,7 @@ struct MCMonadCoreApp {
         _keepAlive = (statusBar, hotkeyManager, displayManager, overlayManager,
                       socketServer, queryServer, executor, eventBridge, dragHandler,
                       mouseDownMonitor, spotlight, timerController, screenIndex,
-                      whatsUpCache, terminationWatch, later, awake)
+                      whatsUpCache, terminationWatch, later, awake, linkRouter)
     }
 
     // Static storage to prevent ARC from deallocating services

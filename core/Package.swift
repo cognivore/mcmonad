@@ -12,9 +12,17 @@ let package = Package(
             name: "MCObjCGuard",
             path: "Sources/MCObjCGuard"
         ),
+        // What mcmonad-core and its link helper say to each other.
+        .target(name: "MCLinkWire", path: "Sources/MCLinkWire",
+                swiftSettings: [.swiftLanguageMode(.v6)]),
+        // The default browser while `linkBrowser` is set; the app bundle puts
+        // it in MCMonadCore.app/Contents/Helpers/MCMonadLinks.app.
+        .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire"],
+                          path: "Sources/MCMonadLinks",
+                          swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(
             name: "mcmonad-core",
-            dependencies: ["MCObjCGuard"],
+            dependencies: ["MCObjCGuard", "MCLinkWire"],
             path: "Sources/MCMonadCore",
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [

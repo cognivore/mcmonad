@@ -331,6 +331,9 @@ enum IPCEvent: Encodable, Sendable {
     case mouseEnteredWindow(windowId: UInt32, pid: Int32)
     case windowDragCompleted(windowId: UInt32, pid: Int32, frame: CGRect)
     case userMouseDown
+    /// A program opened a link. The brain answers with `openLink` and the
+    /// same id; the link itself stays here.
+    case linkOpened(id: Int, senderPids: [Int32], lastUsed: (windowId: UInt32, pid: Int32)?, retarget: Bool)
     case menuToggleDebug
     case menuFocusWindow(windowId: UInt32, pid: Int32)
     case menuViewWorkspace(tag: String)
@@ -410,6 +413,15 @@ enum IPCEvent: Encodable, Sendable {
             try container.encode(FlatRect(frame), forKey: .frame)
         case .userMouseDown:
             try container.encode("user-mouse-down", forKey: .event)
+        case .linkOpened(let id, let senderPids, let lastUsed, let retarget):
+            try container.encode("link-opened", forKey: .event)
+            try container.encode(id, forKey: .id)
+            try container.encode(senderPids, forKey: .senderPids)
+            try container.encode(retarget, forKey: .retarget)
+            if let lastUsed {
+                try container.encode(lastUsed.windowId, forKey: .windowId)
+                try container.encode(lastUsed.pid, forKey: .pid)
+            }
         case .menuToggleDebug:
             try container.encode("menu-toggle-debug", forKey: .event)
         case .menuFocusWindow(let windowId, let pid):
@@ -486,6 +498,12 @@ enum IPCCommand: Decodable, Sendable {
     /// (`MCMonad.Config.ocrIndex`). Recognised text never crosses this socket;
     /// separately authorised Claude features may send excerpts to the provider.
     case setOcrIndex(on: Bool)
+    /// The browser links are routed to (`MCMonad.Config.linkBrowser`), by
+    /// bundle identifier; nil when they are not.
+    case setLinkBrowser(bundleId: String?)
+    /// The brain's answer to `linkOpened`: the window to open it in, whether
+    /// to leave the user's view alone, and the workspaces to name if so.
+    case openLink(id: Int, window: (windowId: UInt32, pid: Int32)?, quiet: Bool, from: String?, workspace: String?)
     /// The brain's answer to an `ignoredAttributionQuery`: the ignored windows
     /// whose home screen is the one nearest `screenFrame`.
     case ignoredAttributionReply(screenFrame: CGRect, windowIds: [UInt32])
@@ -509,6 +527,8 @@ enum IPCCommand: Decodable, Sendable {
         case showSpotlight = "show-spotlight"
         case setTimers = "set-timers"
         case setOcrIndex = "set-ocr-index"
+        case setLinkBrowser = "set-link-browser"
+        case openLink = "open-link"
         case ignoredAttributionReply = "ignored-attribution-reply"
     }
 
@@ -572,6 +592,16 @@ enum IPCCommand: Decodable, Sendable {
         case .setOcrIndex:
             let on = try container.decode(Bool.self, forKey: .on)
             self = .setOcrIndex(on: on)
+        case .setLinkBrowser:
+            self = .setLinkBrowser(bundleId: try container.decodeIfPresent(String.self, forKey: .bundleId))
+        case .openLink:
+            let window: (UInt32, Int32)? = try container.decodeIfPresent(UInt32.self, forKey: .windowId).map {
+                ($0, try container.decode(Int32.self, forKey: .pid))
+            }
+            self = .openLink(id: try container.decode(Int.self, forKey: .id), window: window,
+                             quiet: try container.decode(Bool.self, forKey: .quiet),
+                             from: try container.decodeIfPresent(String.self, forKey: .from),
+                             workspace: try container.decodeIfPresent(String.self, forKey: .workspace))
         case .ignoredAttributionReply:
             let frame = try container.decode(FlatRect.self, forKey: .screenFrame).cgRect
             let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
@@ -633,4 +663,8 @@ private struct DynamicCodingKey: CodingKey {
     static let timers = DynamicCodingKey(stringValue: "timers")!
     static let screenFrame = DynamicCodingKey(stringValue: "screenFrame")!
     static let windows = DynamicCodingKey(stringValue: "windows")!
+    static let senderPids = DynamicCodingKey(stringValue: "senderPids")!
+    static let retarget = DynamicCodingKey(stringValue: "retarget")!
+    static let quiet = DynamicCodingKey(stringValue: "quiet")!
+    static let from = DynamicCodingKey(stringValue: "from")!
 }

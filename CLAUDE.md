@@ -264,6 +264,17 @@ xmonad xmonad.
   workspace lands on its role's screen. A bare AX focus event for a
   hidden window is followed only after macOS confirms that window is
   focused.
+- **Links.** With `linkBrowser` set, the default browser is mcmonad's own
+  background helper (`MCMonadLinks.app`), which traces the sender and gives
+  the link to the core on `query.sock`. The core keeps the link in memory
+  and sends the brain only a number, the sender's process ancestry and the
+  browser window last used (`link-opened`); the brain picks the window
+  (`MCMonad.Links.planLink`) and answers `open-link` once. A link is never
+  logged and never sent to the brain. A link from a hidden workspace is
+  opened quietly: the core borrows the focus and gives it back, reports none
+  of that to the brain (`isDeliveryEcho`), and shows a notice. If the core or
+  the brain does not answer, the link still opens, in whatever window the
+  browser picks.
 - **Focus queries.** The core answers every `query-focused-window`
   exactly once (a window, or `focused-window-query-empty`); the brain
   pairs answers with callers in order.

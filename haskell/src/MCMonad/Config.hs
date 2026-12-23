@@ -103,6 +103,14 @@ data MConfig l = MConfig
       -- socket. Confirmed Claude searches and separately opted-in What's up
       -- monitoring can send excerpts to the provider. This flag does not
       -- enable cloud monitoring.
+    , linkBrowser        :: !(Maybe String)
+      -- ^ Bundle identifier of the browser whose windows links open in, e.g.
+      -- @Just "net.librewolf.librewolf"@. mcmonad then becomes the default
+      -- browser (macOS asks once) and passes every link on to the window of
+      -- that browser nearest to where the link was opened; see
+      -- "MCMonad.Links". A link opened on a hidden workspace opens without
+      -- changing the view, with a notification. Default 'Nothing': links are
+      -- none of mcmonad's business.
     , logHook            :: !(M ())
       -- ^ Action run after every state change (e.g. update a status bar).
     , startupHook        :: !(M ())
@@ -135,6 +143,7 @@ defaultConfig = MConfig
     , affinity           = defaultAffinity
     , viewMode           = Affine
     , ocrIndex           = True
+    , linkBrowser        = Nothing
     , logHook            = return ()
     , startupHook        = return ()
     }

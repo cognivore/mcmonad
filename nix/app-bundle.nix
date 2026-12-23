@@ -73,6 +73,52 @@ pkgs.stdenv.mkDerivation {
     cp ${awake}/bin/awake ${awake}/bin/awake-guard "$CORE_APP/Helpers/"
     chmod +x "$CORE_APP/Helpers/awake" "$CORE_APP/Helpers/awake-guard"
     cp ${awakeGuardPlist} "$CORE_APP/Library/LaunchDaemons/com.mcmonad.core.awake-guard.plist"
+    # The default browser while the config names a linkBrowser. A bundle of its
+    # own, because macOS hands links only to one that declares the schemes,
+    # and background-only, so receiving a link never brings it to the front.
+    LINKS_APP="$CORE_APP/Helpers/MCMonadLinks.app/Contents"
+    mkdir -p "$LINKS_APP/MacOS"
+    cp ${mcmonad-core}/bin/mcmonad-links "$LINKS_APP/MacOS/mcmonad-links"
+    chmod +x "$LINKS_APP/MacOS/mcmonad-links"
+    cat > "$LINKS_APP/Info.plist" <<'LINKSPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.mcmonad.links</string>
+    <key>CFBundleName</key>
+    <string>MCMonad Links</string>
+    <key>CFBundleExecutable</key>
+    <string>mcmonad-links</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSBackgroundOnly</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>Web link</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>http</string>
+                <string>https</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>
+LINKSPLIST
     ${pkgs.lib.optionalString (later != null) ''
       cp ${pkgs.lib.getExe later} "$CORE_APP/Helpers/later"
       chmod +x "$CORE_APP/Helpers/later"
@@ -476,7 +522,8 @@ GHCWRAPPER
     echo "Verifying no remaining /nix/store references in binaries..."
     REMAINING=0
     ALL_BINARIES=("$APP/MacOS/mcmonad" "MCMonadCore.app/Contents/MacOS/mcmonad-core"
-                  "MCMonadCore.app/Contents/Helpers/awake" "MCMonadCore.app/Contents/Helpers/awake-guard")
+                  "MCMonadCore.app/Contents/Helpers/awake" "MCMonadCore.app/Contents/Helpers/awake-guard"
+                  "MCMonadCore.app/Contents/Helpers/MCMonadLinks.app/Contents/MacOS/mcmonad-links")
     [ -e "MCMonadCore.app/Contents/Helpers/later" ] && ALL_BINARIES+=("MCMonadCore.app/Contents/Helpers/later")
     for tool in "$GHC_BUNDLE/bin/"*; do
       [ -f "$tool" ] && [ -x "$tool" ] && ALL_BINARIES+=("$tool")
@@ -581,7 +628,7 @@ PLIST
     # and persist the mic/speech grant. home-manager re-signs this bundle with a
     # stable cert so the grant survives rebuilds.
     # Nested code is signed before the bundle that seals it.
-    for helper in later awake awake-guard; do
+    for helper in later awake awake-guard MCMonadLinks.app; do
       if [ -e "MCMonadCore.app/Contents/Helpers/$helper" ]; then
         /usr/bin/codesign --force --sign - "MCMonadCore.app/Contents/Helpers/$helper"
       fi

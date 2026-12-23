@@ -113,12 +113,18 @@
                 Tests/AwakeChecks.swift \
                 -o .build/awake-checks
               .build/awake-checks
+              /usr/bin/swiftc -swift-version 6 \
+                Sources/MCLinkWire/LinkRequest.swift \
+                Sources/MCMonadCore/Links/LinkNoticeText.swift \
+                Tests/LinkChecks.swift \
+                -o .build/link-checks
+              .build/link-checks
               runHook postCheck
             '';
             installPhase = ''
               runHook preInstall
               mkdir -p $out/bin $out/Resources
-              cp .build/release/mcmonad-core $out/bin/
+              cp .build/release/mcmonad-core .build/release/mcmonad-links $out/bin/
               cp Sources/MCMonadCore/Resources/MenuBarIcon.png $out/Resources/
               cp Sources/MCMonadCore/Resources/MenuBarIcon@2x.png $out/Resources/
               runHook postInstall

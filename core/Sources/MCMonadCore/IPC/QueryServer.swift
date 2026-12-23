@@ -1,4 +1,5 @@
 import Foundation
+import MCLinkWire
 import os
 
 private let logger = Logger(subsystem: "com.mcmonad.core", category: "QueryServer")
@@ -76,6 +77,9 @@ final class QueryServer {
     let path: String
     private let snapshotBox: SnapshotBox
     private let socketServer: SocketServer
+    /// Offers a link to the router; answers whether it was taken. Set before
+    /// `start`.
+    var onOpenLink: (@MainActor (WebLink, [Int32]) -> Bool)?
 
     init(snapshotBox: SnapshotBox, socketServer: SocketServer, path: String? = nil) {
         self.snapshotBox = snapshotBox
@@ -137,6 +141,7 @@ final class QueryServer {
 
         let box = snapshotBox
         let server = socketServer
+        let openLink = onOpenLink
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let clientFd = accept(fd, nil, nil)
@@ -148,13 +153,16 @@ final class QueryServer {
                 // Each client is handled on its own task so a slow or stuck
                 // one can't block others from connecting.
                 DispatchQueue.global(qos: .userInitiated).async {
-                    QueryServer.handleClient(clientFd, snapshotBox: box, socketServer: server)
+                    QueryServer.handleClient(clientFd, snapshotBox: box, socketServer: server, openLink: openLink)
                 }
             }
         }
     }
 
-    private static func handleClient(_ clientFd: Int32, snapshotBox: SnapshotBox, socketServer: SocketServer) {
+    private static func handleClient(
+        _ clientFd: Int32, snapshotBox: SnapshotBox, socketServer: SocketServer,
+        openLink: (@MainActor (WebLink, [Int32]) -> Bool)?
+    ) {
         let handle = FileHandle(fileDescriptor: clientFd, closeOnDealloc: true)
         defer { try? handle.close() }
 
@@ -181,6 +189,13 @@ final class QueryServer {
                 continue
             }
             let lineData = Data(buffer[buffer.startIndex..<newlineIndex])
+            if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: lineData) {
+                let accepted = offer(request, to: openLink)
+                guard var payload = try? JSONEncoder().encode(OpenLinkResponse(accepted: accepted)) else { return }
+                payload.append(newline)
+                try? handle.write(contentsOf: payload)
+                return
+            }
             guard let request = try? JSONDecoder().decode(WorkspaceWindowsQuery.self, from: lineData) else {
                 return
             }
@@ -197,6 +212,30 @@ final class QueryServer {
             try? handle.write(contentsOf: payload)
             return
         }
+    }
+
+    /// Put a link to the router on the main thread. If that is too busy to
+    /// take it within two seconds the helper opens the link itself, and the
+    /// late turn finds the offer withdrawn, so no link opens twice.
+    private static func offer(
+        _ request: OpenLinkRequest, to openLink: (@MainActor (WebLink, [Int32]) -> Bool)?
+    ) -> Bool {
+        guard let openLink, let link = WebLink(request.openLink) else { return false }
+        let state = OSAllocatedUnfairLock(initialState: (settled: false, accepted: false))
+        let answered = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            let mine = state.withLock { s in defer { s.settled = true }; return !s.settled }
+            guard mine else { return }
+            let accepted = MainActor.assumeIsolated { openLink(link, request.senderPids) }
+            state.withLock { $0.accepted = accepted }
+            answered.signal()
+        }
+        if answered.wait(timeout: .now() + 2) == .timedOut {
+            let withdrawn = state.withLock { s in defer { s.settled = true }; return !s.settled }
+            if withdrawn { return false }
+            answered.wait()
+        }
+        return state.withLock { $0.accepted }
     }
 
     private static func windowIds(

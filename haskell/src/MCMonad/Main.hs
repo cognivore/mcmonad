@@ -15,6 +15,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Int (Int32)
+import Data.Maybe (isJust)
 import Data.Word (Word32, Word64)
 import Data.Time.Clock (getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -29,6 +30,7 @@ import MCMonad.Config
 import MCMonad.Core
 import MCMonad.Debug (toggleDebugOverlays, setDebugOverlays)
 import MCMonad.IPC
+import MCMonad.Links
 import MCMonad.Operations
 import MCMonad.Persistence
     ( SerialState(..), serialToWindowSet, partitionPending
@@ -86,6 +88,7 @@ launch cfg = do
     -- The OCR index is the daemon's to run; the config only says whether
     -- (on unless the user opted out).
     sendCommand conn (SetOcrIndex (ocrIndex cfg))
+    sendCommand conn (SetLinkBrowser (linkBrowser cfg))
 
     -- 5. Query existing windows
     sendCommand conn QueryWindows
@@ -827,6 +830,19 @@ handleEvent debug cfg hotkeyIdMap evt = do
                                      ++ W.hidden ws)
             journalJumped label workspace
             when (workspace `elem` allTags) $ revealing $ viewWorkspace workspace
+
+        LinkOpened ident senders lastUsed retarget -> do
+            ws    <- gets windowset
+            roles <- gets screenRoles
+            meta  <- gets windowMetadata
+            let isBrowser w = (Map.lookup w meta >>= wmBundleId) `elem` [T.pack <$> linkBrowser cfg]
+                              && isJust (linkBrowser cfg)
+                plan = planLink retarget isBrowser roles lastUsed (linkOrigin senders ws) ws
+            -- The window comes up first, so the daemon finds it in front.
+            case plan of
+                ShowIn (Just w) -> revealing $ focusWindowAnywhere w
+                _               -> return ()
+            withConnection $ \conn -> io $ sendCommand conn (OpenLink ident plan)
 
         IgnoredAttributionQuery frame facts -> do
             -- The per-screen query asked where the ignored windows are.

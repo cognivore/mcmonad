@@ -27,12 +27,13 @@ enum LinkChecks {
         precondition(decoded == request)
         precondition(!line.contains(0x0A))
 
-        precondition(linkNoticeText(from: "m", to: "p1", browser: "LibreWolf")
-            == "Worker on workspace m opened LibreWolf on workspace p1")
-        precondition(linkNoticeText(from: nil, to: "p1", browser: "LibreWolf")
-            == "A background command opened LibreWolf on workspace p1")
-        precondition(linkNoticeText(from: "m", to: nil, browser: "LibreWolf")
-            == "Worker on workspace m opened a link in LibreWolf")
+        func notice(_ from: String?, _ to: String?) -> String {
+            linkNoticeText(site: WebLink("https://example.com/blah?example=boop")!.url.host!,
+                           from: from, to: to, browser: "LibreWolf")
+        }
+        precondition(notice("w", "n") == "example.com (w) -> n")
+        precondition(notice(nil, "n") == "example.com -> n")
+        precondition(notice("w", nil) == "example.com (w) -> LibreWolf")
 
         func echo(_ pid: Int32, borrowing: Bool, settling: Bool, front: Int32?) -> Bool {
             isDeliveryEcho(reported: pid, browser: 7, borrowing: borrowing, settling: settling, frontmost: front)

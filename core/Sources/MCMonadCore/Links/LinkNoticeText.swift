@@ -1,10 +1,9 @@
-/// The sentence that tells the user a link opened without them. `from` is
-/// the workspace it was opened on, when that is known; `to` the one it
-/// opened on, when a window was picked.
-func linkNoticeText(from: String?, to: String?, browser: String) -> String {
-    let who = from.map { "Worker on workspace \($0)" } ?? "A background command"
-    let place = to.map { "\(browser) on workspace \($0)" } ?? "a link in \(browser)"
-    return "\(who) opened \(place)"
+/// What the card about a link opened in the background says:
+/// `example.com (w) -> n`, the site, the workspace it was opened on when
+/// that is known, and the one it opened in, or only the browser when no
+/// window was picked. The rest of the link stays off the screen.
+func linkNoticeText(site: String, from: String?, to: String?, browser: String) -> String {
+    "\(site)\(from.map { " (\($0))" } ?? "") -> \(to ?? browser)"
 }
 
 /// Whether a focus report about the browser is the echo of a quiet delivery

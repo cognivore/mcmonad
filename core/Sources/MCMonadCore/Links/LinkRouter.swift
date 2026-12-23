@@ -161,7 +161,7 @@ final class LinkRouter {
             guard delivered else { return notice.show("\(browser.name) could not open a link") }
             if quiet {
                 settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
-                notice.show(linkNoticeText(from: from, to: picked ? workspace : nil, browser: browser.name))
+                notice.show(linkNoticeText(site: link.url.host ?? browser.name, from: from, to: picked ? workspace : nil, browser: browser.name))
             }
         }
     }

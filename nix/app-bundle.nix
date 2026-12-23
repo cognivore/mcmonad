@@ -73,7 +73,7 @@ pkgs.stdenv.mkDerivation {
     cp ${awake}/bin/awake ${awake}/bin/awake-guard "$CORE_APP/Helpers/"
     chmod +x "$CORE_APP/Helpers/awake" "$CORE_APP/Helpers/awake-guard"
     cp ${awakeGuardPlist} "$CORE_APP/Library/LaunchDaemons/com.mcmonad.core.awake-guard.plist"
-    # The default browser while the config names a linkBrowser. A bundle of its
+    # The default browser while the config names linkBrowsers. A bundle of its
     # own, because macOS hands links only to one that declares the schemes,
     # and background-only, so receiving a link never brings it to the front.
     LINKS_APP="$CORE_APP/Helpers/MCMonadLinks.app/Contents"

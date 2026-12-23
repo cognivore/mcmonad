@@ -7,6 +7,7 @@ import Control.Monad (unless, void)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.Map.Strict as Map
+import Data.List (elemIndex)
 import Data.Text (Text)
 import qualified XMonad.StackSet as W
 
@@ -18,7 +19,12 @@ main :: IO ()
 main = rules >> replayMain "links" replay
 
 -- Processes 1.. are terminals, 90 is the browser.
-term, web :: Int -> WindowRef
+-- 91 is a second browser, listed after it.
+rank :: WindowRef -> Maybe Int
+rank w = elemIndex (wrPid w) [90, 91]
+
+term, web, other :: Int -> WindowRef
+other n = WindowRef (fromIntegral (800 + n)) 91
 term n = WindowRef (fromIntegral (100 + n)) (fromIntegral n)
 web n = WindowRef (fromIntegral (900 + n)) 90
 
@@ -38,7 +44,7 @@ roles = Map.fromList [(S 0, Primary), (S 1, Secondary), (S 2, Tertiary)]
 
 rules :: IO ()
 rules = do
-    let plan = planLink True ((== 90) . wrPid) roles
+    let plan = planLink True rank roles
         said from to = Just (LinkNotice from to)
         check :: (Eq a, Show a) => String -> a -> a -> IO ()
         check what got want = unless (got == want) $
@@ -62,6 +68,18 @@ rules = do
     shows' "a last used window that is gone" (Just (web 7)) (Watched "a")
         [("i", [web 8])] (Just (web 8))
 
+    -- Several browsers: the nearest wins, and the order only breaks ties.
+    shows' "a nearer second browser" (Just (web 9)) (Watched "b")
+        [("a", [web 1]), ("b", [term 1, other 2])] (Just (other 2))
+    shows' "both on one workspace" Nothing (Watched "b")
+        [("b", [other 2, web 3])] (Just (web 3))
+    shows' "the last used of either" (Just (other 9)) (Watched "a")
+        [("h", [web 8]), ("i", [other 9])] (Just (other 9))
+    quiet "a worker's own second browser" (Just (web 9)) (Unwatched "h")
+        [("b", [web 2]), ("h", [other 5]), ("i", [web 9])] (Just (other 5)) (said (Just "h") (Just "h"))
+    quiet "the second browser on the secondary screen" (Just (web 9)) (Unwatched "h")
+        [("a", [web 1]), ("b", [other 2]), ("i", [web 9])] (Just (other 2)) (said (Just "h") (Just "b"))
+
     -- From a hidden workspace.
     quiet "same hidden workspace first" (Just (web 9)) (Unwatched "h")
         [("b", [web 2]), ("h", [term 1, web 5]), ("i", [web 9])] (Just (web 5)) (said (Just "h") (Just "h"))
@@ -74,12 +92,12 @@ rules = do
     quiet "untraced prefers a screen" (Just (web 9)) Untraced
         [("c", [web 3]), ("i", [web 9])] (Just (web 3)) (said Nothing (Just "c"))
     check "no picking: the last used, truthfully named"
-        (planLink False ((== 90) . wrPid) roles (Just (web 9)) (Unwatched "h")
+        (planLink False rank roles (Just (web 9)) (Unwatched "h")
             (desk [("h", [web 5]), ("i", [web 9])]))
         (QuietlyIn (Just (web 9)) (LinkNotice (Just "h") (Just "i")))
 
     check "no picking and none known: none named"
-        (planLink False ((== 90) . wrPid) roles Nothing (Unwatched "h") (desk [("h", [web 5])]))
+        (planLink False rank roles Nothing (Unwatched "h") (desk [("h", [web 5])]))
         (QuietlyIn Nothing (LinkNotice (Just "h") Nothing))
 
     -- Who sent it.

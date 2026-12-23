@@ -498,9 +498,9 @@ enum IPCCommand: Decodable, Sendable {
     /// (`MCMonad.Config.ocrIndex`). Recognised text never crosses this socket;
     /// separately authorised Claude features may send excerpts to the provider.
     case setOcrIndex(on: Bool)
-    /// The browser links are routed to (`MCMonad.Config.linkBrowser`), by
-    /// bundle identifier; nil when they are not.
-    case setLinkBrowser(bundleId: String?)
+    /// The browsers links are routed to (`MCMonad.Config.linkBrowsers`), by
+    /// bundle identifier, preferred first; none when they are not.
+    case setLinkBrowsers(bundleIds: [String])
     /// The brain's answer to `linkOpened`: the window to open it in, whether
     /// to leave the user's view alone, and the workspaces to name if so.
     case openLink(id: Int, window: (windowId: UInt32, pid: Int32)?, quiet: Bool, from: String?, workspace: String?)
@@ -527,7 +527,7 @@ enum IPCCommand: Decodable, Sendable {
         case showSpotlight = "show-spotlight"
         case setTimers = "set-timers"
         case setOcrIndex = "set-ocr-index"
-        case setLinkBrowser = "set-link-browser"
+        case setLinkBrowsers = "set-link-browsers"
         case openLink = "open-link"
         case ignoredAttributionReply = "ignored-attribution-reply"
     }
@@ -592,8 +592,8 @@ enum IPCCommand: Decodable, Sendable {
         case .setOcrIndex:
             let on = try container.decode(Bool.self, forKey: .on)
             self = .setOcrIndex(on: on)
-        case .setLinkBrowser:
-            self = .setLinkBrowser(bundleId: try container.decodeIfPresent(String.self, forKey: .bundleId))
+        case .setLinkBrowsers:
+            self = .setLinkBrowsers(bundleIds: try container.decode([String].self, forKey: .bundleIds))
         case .openLink:
             let window: (UInt32, Int32)? = try container.decodeIfPresent(UInt32.self, forKey: .windowId).map {
                 ($0, try container.decode(Int32.self, forKey: .pid))
@@ -663,6 +663,7 @@ private struct DynamicCodingKey: CodingKey {
     static let timers = DynamicCodingKey(stringValue: "timers")!
     static let screenFrame = DynamicCodingKey(stringValue: "screenFrame")!
     static let windows = DynamicCodingKey(stringValue: "windows")!
+    static let bundleIds = DynamicCodingKey(stringValue: "bundleIds")!
     static let senderPids = DynamicCodingKey(stringValue: "senderPids")!
     static let retarget = DynamicCodingKey(stringValue: "retarget")!
     static let quiet = DynamicCodingKey(stringValue: "quiet")!

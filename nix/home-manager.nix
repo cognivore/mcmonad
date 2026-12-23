@@ -152,7 +152,7 @@ in
       description = ''
         Put an `open` on PATH ahead of macOS's that passes `open <link>` to
         mcmonad together with the terminal it was typed in, for a config
-        that sets `linkBrowser`. Without it, a link opened from a terminal
+        that sets `linkBrowsers`. Without it, a link opened from a terminal
         is traced to its workspace only when macOS's `open` lives long
         enough. Every other use of `open` runs /usr/bin/open unchanged.
       '';

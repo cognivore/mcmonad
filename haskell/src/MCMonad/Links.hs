@@ -1,6 +1,6 @@
 -- | Which browser window a link opens in.
 --
--- With 'MCMonad.Config.linkBrowser' set, mcmonad-core receives the links
+-- With 'MCMonad.Config.linkBrowsers' set, mcmonad-core receives the links
 -- other programs open and asks here for the window. The core knows who sent
 -- a link and how to hand it over; everything about workspaces is decided
 -- here. The link itself never reaches this process.
@@ -16,7 +16,7 @@ import Control.Applicative ((<|>))
 import Data.Int (Int32)
 import Data.List (find, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Affinity (screenForRole)
@@ -81,13 +81,13 @@ linkOrigin pids ws =
 -- used window, wherever that is, and no window is named if none is known.
 planLink
     :: Bool                             -- ^ @retarget@
-    -> (WindowRef -> Bool)              -- ^ is it a window of the browser
+    -> (WindowRef -> Maybe Int)         -- ^ place of its browser in the config
     -> Map.Map ScreenId ScreenRole
     -> Maybe WindowRef                  -- ^ the browser window last used
     -> LinkOrigin
     -> W.StackSet String l WindowRef ScreenId sd
     -> LinkPlan
-planLink retarget isBrowser roles lastUsed origin ws = case origin of
+planLink retarget rank roles lastUsed origin ws = case origin of
     Watched tag   -> ShowIn (on tag <|> onScreen <|> last')
     Unwatched tag -> quietly (Just tag) (on tag <|> onSecondary <|> last')
     Untraced      -> quietly Nothing (onScreen <|> last')
@@ -96,12 +96,14 @@ planLink retarget isBrowser roles lastUsed origin ws = case origin of
         let target = if retarget then choice else known
         in  QuietlyIn target (LinkNotice from (target >>= (`W.findTag` ws)))
 
-    -- The focused window of the workspace if it is a browser, else the
-    -- first browser on it.
+    isBrowser = isJust . rank
+
+    -- The nearest workspace decides, whichever browser is on it. On one
+    -- workspace the browser listed first wins, then its focused window.
     on tag = find ((== tag) . W.tag) (orderedWorkspaces ws) >>= browserOf
     browserOf wsp = do
         stack <- W.stack wsp
-        find isBrowser (W.focus stack : W.integrate stack)
+        listToMaybe (sortOn rank (filter isBrowser (W.focus stack : W.integrate stack)))
 
     onScreen = listToMaybe
         [ w | scr <- W.current ws : sortOn (\s -> Map.lookup (W.screen s) roles) (W.visible ws)

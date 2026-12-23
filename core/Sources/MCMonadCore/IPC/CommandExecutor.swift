@@ -39,7 +39,7 @@ final class CommandExecutor {
     /// `set-ocr-index` command). Wired in Main to ScreenIndex.setEnabled.
     var onSetOcrIndex: ((Bool) -> Void)?
 
-    /// Links on their way to the browser (`set-link-browser`, `open-link`).
+    /// Links on their way to the browser (`set-link-browsers`, `open-link`).
     var linkRouter: LinkRouter?
 
     private let spaceReveal = SpaceReveal()
@@ -97,8 +97,8 @@ final class CommandExecutor {
             onSetTimers?(timers)
         case .setOcrIndex(let on):
             onSetOcrIndex?(on)
-        case .setLinkBrowser(let bundleId):
-            linkRouter?.setBrowser(bundleId)
+        case .setLinkBrowsers(let bundleIds):
+            linkRouter?.setBrowsers(bundleIds)
         case .openLink(let id, let window, let quiet, let from, let workspace):
             linkRouter?.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
         case .ignoredAttributionReply(let screenFrame, let windowIds):

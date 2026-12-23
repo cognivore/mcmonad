@@ -55,7 +55,7 @@ func openDirectly(_ link: WebLink, then done: @escaping @MainActor (Bool) -> Voi
             .trimmingCharacters(in: .whitespacesAndNewlines),
           let browser = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
     else {
-        FileHandle.standardError.write(Data("mcmonad-links: no browser is configured, so the link was not opened; set linkBrowser in mcmonad.hs\n".utf8))
+        FileHandle.standardError.write(Data("mcmonad-links: no browser is configured, so the link was not opened; set linkBrowsers in mcmonad.hs\n".utf8))
         return done(false)
     }
     NSWorkspace.shared.open([link.url], withApplicationAt: browser,

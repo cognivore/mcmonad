@@ -68,7 +68,7 @@ import MCMonad.Links (LinkNotice(..), LinkPlan(..))
 -- guard prevents the crash-loop that happens when a Mod-q-compiled
 -- binary lingers across an mcmonad upgrade and speaks the old protocol.
 protocolVersion :: Int
-protocolVersion = 18
+protocolVersion = 19
 
 -- ---------------------------------------------------------------------------
 -- Commands (Haskell -> Swift)
@@ -119,8 +119,8 @@ data Command
       -- ^ Turn the daemon's in-memory OCR index of displayed windows on or
       -- off ('MCMonad.Config.ocrIndex'). Sent once at startup; the text
       -- it gathers never comes back over this socket.
-    | SetLinkBrowser !(Maybe String)
-      -- ^ 'MCMonad.Config.linkBrowser', by bundle identifier. Sent once at
+    | SetLinkBrowsers ![String]
+      -- ^ 'MCMonad.Config.linkBrowsers', by bundle identifier. Sent once at
       -- startup.
     | OpenLink !Int !LinkPlan
       -- ^ Answer to 'LinkOpened': what to do with the link of that number.
@@ -326,9 +326,9 @@ instance Aeson.ToJSON Command where
         [ "cmd" .= ("set-ocr-index" :: Text)
         , "on"  .= on
         ]
-    toJSON (SetLinkBrowser browser) = Aeson.object
-        [ "cmd"      .= ("set-link-browser" :: Text)
-        , "bundleId" .= browser
+    toJSON (SetLinkBrowsers browsers) = Aeson.object
+        [ "cmd"      .= ("set-link-browsers" :: Text)
+        , "bundleIds" .= browsers
         ]
     toJSON (OpenLink ident plan) = Aeson.object $
         [ "cmd" .= ("open-link" :: Text), "id" .= ident ]

@@ -34,7 +34,8 @@ final class LinkRouter {
 
     private let notice = LinkNotice()
     private let send: (IPCEvent) -> Void
-    private var browser: Browser?
+    /// In the order of the config.
+    private var browsers: [Browser] = []
     private var waiting: [Int: WebLink] = [:]
     private var lastId = 0
     private var line: Task<Void, Never>?
@@ -42,26 +43,28 @@ final class LinkRouter {
     private var settlingUntil = Date.distantPast
     /// The browser window last seen with the keyboard; nil until one is.
     private var lastUsed: (windowId: UInt32, pid: pid_t)?
+    /// The same for each browser by itself: where a link given to it goes.
+    private var lastUsedOf: [pid_t: UInt32] = [:]
+    /// The browser a quiet link was last given to, whose echoes to drop.
+    private var lent: pid_t?
 
     init(send: @escaping (IPCEvent) -> Void) { self.send = send }
 
     // MARK: - Setting up
 
-    func setBrowser(_ id: String?) {
-        guard let id else {
-            // The file stays: a helper that is still the default browser
-            // keeps opening links in the browser it names.
-            browser = nil
-            return
+    func setBrowsers(_ ids: [String]) {
+        browsers = ids.compactMap { id in
+            guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+                logStderr("LINK: \(id) is not installed; no links go there\n")
+                return nil
+            }
+            return Browser(id: id, app: app, name: app.deletingPathExtension().lastPathComponent)
         }
-        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-            logStderr("LINK: linkBrowser \(id) is not installed; links are not routed\n")
-            browser = nil
-            return
-        }
-        browser = Browser(id: id, app: app, name: app.deletingPathExtension().lastPathComponent)
+        // With none the file stays: a helper that is still the default
+        // browser keeps opening links in the browser it names.
+        guard let first = browsers.first else { return }
         do {
-            try Data((id + "\n").utf8).write(to: LinkPaths.browser, options: .atomic)
+            try Data((first.id + "\n").utf8).write(to: LinkPaths.browser, options: .atomic)
         } catch {
             logStderr("LINK: cannot write \(LinkPaths.browser.path): \(error.localizedDescription)\n")
         }
@@ -121,12 +124,12 @@ final class LinkRouter {
 
     /// Take a link. False when links are not routed, and the caller keeps it.
     func receive(_ link: WebLink, senderPids: [Int32]) -> Bool {
-        guard browser != nil else { return false }
+        guard !browsers.isEmpty else { return false }
         lastId += 1
         let id = lastId
         waiting[id] = link
         noteFocus()
-        let used = lastUsed.flatMap { $0.pid == browserPid() ? $0 : nil }
+        let used = lastUsed.flatMap { browser(of: $0.pid) != nil ? $0 : nil }
         // A native fullscreen Space cannot be looked away from unnoticed.
         let retarget = !SkyLight.shared.shownSpaces().contains(where: \.isFullscreen)
         logStderr("LINK: id=\(id) senders=\(senderPids) used=\(used.map { String($0.windowId) } ?? "-") retarget=\(retarget)\n")
@@ -142,14 +145,19 @@ final class LinkRouter {
 
     /// The brain's answer. Links are handed over one at a time, in order.
     func open(id: Int, target: (windowId: UInt32, pid: pid_t)?, quiet: Bool, from: String?, workspace: String?) {
-        guard let link = waiting.removeValue(forKey: id), let browser else { return }
+        guard let link = waiting.removeValue(forKey: id) else { return }
+        // Without a window: the browser used last, else the preferred one.
+        guard let browser = (target ?? lastUsed).flatMap({ browser(of: $0.pid) }) ?? browsers.first else {
+            return logStderr("LINK: id=\(id) no browser left to open it\n")
+        }
         let before = line
         line = Task { @MainActor in
             await before?.value
+            if quiet { lent = target?.pid ?? pid(of: browser) }
             let deliver = { await self.deliver(link, id: id, to: browser, activates: !quiet) }
             let (picked, delivered) = quiet
                 ? await borrow(target, while: deliver) : (await show(target), await deliver())
-            logStderr("LINK: id=\(id) quiet=\(quiet) target=\(target.map { String($0.windowId) } ?? "-") picked=\(picked)\n")
+            logStderr("LINK: id=\(id) browser=\(browser.id) quiet=\(quiet) target=\(target.map { String($0.windowId) } ?? "-") picked=\(picked)\n")
             guard delivered else { return notice.show("\(browser.name) could not open a link") }
             if quiet {
                 settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
@@ -191,7 +199,7 @@ final class LinkRouter {
         defer { settlingUntil = Date().addingTimeInterval(Self.echoSeconds) }
         settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
         guard let target else { return (false, await deliver()) }
-        if let lastUsed, lastUsed == target { return (true, await deliver()) }
+        if lastUsedOf[target.pid] == target.windowId { return (true, await deliver()) }
         for _ in 0..<Self.launcherPolls where launcherIsOpen() {
             try? await Task.sleep(nanoseconds: 10 * Self.poll)
         }
@@ -227,7 +235,7 @@ final class LinkRouter {
         for _ in 0..<polls {
             if let now = WindowFocus.frontmostFocusedWindow(), now == target,
                makeMain(target) {
-                lastUsed = now
+                remember(now)
                 return true
             }
             try? await Task.sleep(nanoseconds: Self.poll)
@@ -262,22 +270,33 @@ final class LinkRouter {
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
     }
 
-    private func browserPid() -> pid_t? {
-        browser.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0.id).first?.processIdentifier }
+    private func pid(of browser: Browser) -> pid_t? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: browser.id).first?.processIdentifier
+    }
+
+    private func browser(of pid: pid_t) -> Browser? {
+        guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return nil }
+        return browsers.first { $0.id == id }
+    }
+
+    private func remember(_ window: (windowId: UInt32, pid: pid_t)) {
+        lastUsed = window
+        lastUsedOf[window.pid] = window.windowId
     }
 
     /// Remember the browser window that has the keyboard, if one does. Called
     /// on every focus report. Accessibility's "main window" is no substitute:
     /// it can name a window the browser would not open a link in.
     func noteFocus() {
-        guard browser != nil, let now = WindowFocus.frontmostFocusedWindow(), now.pid == browserPid() else { return }
-        lastUsed = now
+        guard !browsers.isEmpty, let now = WindowFocus.frontmostFocusedWindow(), browser(of: now.pid) != nil
+        else { return }
+        remember(now)
     }
 
     /// Whether to keep a focus report from the brain (see `isDeliveryEcho`).
     func isEcho(of pid: pid_t) -> Bool {
         guard borrowing || Date() < settlingUntil else { return false }
-        return isDeliveryEcho(reported: pid, browser: browserPid(), borrowing: borrowing, settling: true,
+        return isDeliveryEcho(reported: pid, browser: lent, borrowing: borrowing, settling: true,
                               frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 }

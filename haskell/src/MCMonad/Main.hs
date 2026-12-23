@@ -10,12 +10,11 @@ import Control.Concurrent (myThreadId, threadDelay)
 import Control.Exception (finally, throwTo)
 import Control.Monad (forever, unless, void, when)
 import Data.IORef (IORef, newIORef, readIORef)
-import Data.List (find)
+import Data.List (elemIndex, find)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Int (Int32)
-import Data.Maybe (isJust)
 import Data.Word (Word32, Word64)
 import Data.Time.Clock (getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -88,7 +87,7 @@ launch cfg = do
     -- The OCR index is the daemon's to run; the config only says whether
     -- (on unless the user opted out).
     sendCommand conn (SetOcrIndex (ocrIndex cfg))
-    sendCommand conn (SetLinkBrowser (linkBrowser cfg))
+    sendCommand conn (SetLinkBrowsers (linkBrowsers cfg))
 
     -- 5. Query existing windows
     sendCommand conn QueryWindows
@@ -835,9 +834,10 @@ handleEvent debug cfg hotkeyIdMap evt = do
             ws    <- gets windowset
             roles <- gets screenRoles
             meta  <- gets windowMetadata
-            let isBrowser w = (Map.lookup w meta >>= wmBundleId) `elem` [T.pack <$> linkBrowser cfg]
-                              && isJust (linkBrowser cfg)
-                plan = planLink retarget isBrowser roles lastUsed (linkOrigin senders ws) ws
+            let rank w = do
+                    app <- wmBundleId =<< Map.lookup w meta
+                    elemIndex (T.unpack app) (linkBrowsers cfg)
+                plan = planLink retarget rank roles lastUsed (linkOrigin senders ws) ws
             -- The window comes up first, so the daemon finds it in front.
             case plan of
                 ShowIn (Just w) -> revealing $ focusWindowAnywhere w

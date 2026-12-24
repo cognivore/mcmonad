@@ -33,6 +33,7 @@ enum LauncherLogicChecks {
         checkParkGeometry()
         checkParkedHome()
         checkWindowReading()
+        checkNewWindowCommand()
         print("Launcher logic checks passed")
     }
 
@@ -953,5 +954,32 @@ enum LauncherLogicChecks {
             == CGRect(x: 300, y: 250, width: 400, height: 300))
         precondition(centeredFrame(of: CGSize(width: 400, height: 300), on: CGRect(x: 1000, y: 0, width: 1000, height: 800))
             == CGRect(x: 1300, y: 250, width: 400, height: 300))
+    }
+
+    // MARK: New window command
+
+    static func checkNewWindowCommand() {
+        func picks(_ commands: [(String, Bool)], _ title: String?) {
+            let menu = commands.map { c -> MenuCommand in
+                let path = c.0.components(separatedBy: " > ")
+                return MenuCommand(inside: Array(path.dropLast()), title: path.last!, isCommandN: c.1)
+            }
+            let got = newWindowCommand(among: menu).map { commands[$0].0 }
+            precondition(got == title, "\(got ?? "nothing") instead of \(title ?? "nothing")")
+        }
+        // browsers: never the private one, wherever it is listed
+        picks([("New Tab", false), ("New Private Window", false), ("New Window", true)], "New Window")
+        picks([("New Incognito Window", false), ("New Tab", false)], nil)
+        // editors: Command+N is a new file there
+        picks([("New Text File", true), ("New Window", false)], "New Window")
+        // Finder, Terminal, Xcode, TextEdit
+        picks([("New Finder Window", true), ("New Folder", false)], "New Finder Window")
+        picks([("New Window > Basic", false), ("New Window > Pro", true), ("New Tab > Pro", false)], "New Window > Pro")
+        picks([("New > Tab", false), ("New > Window", false)], "New > Window")
+        picks([("New", true), ("Open…", false)], "New")
+        // Command+N that makes something else is not a window
+        picks([("New Note", true)], nil)
+        picks([("New", false)], nil)
+        picks([], nil)
     }
 }

@@ -1322,7 +1322,9 @@ showWindowPicker = do
     io $ sendCommand conn ShowWindowPicker
 
 -- | Open the Spotlight launcher in a given mode: @"command"@ (the command
--- runner + app launcher + voice) or @"window"@ (fuzzy window search). The
+-- runner + app launcher + voice), @"window"@ (fuzzy window search) or
+-- @"new-window"@ (@"command"@ with a @!@ typed: one more window of an app, on
+-- this workspace). The
 -- daemon owns the UI and cycles modes on @Tab@; a window selection comes
 -- back as a 'MCMonad.IPC.MenuFocusWindow' event (same focus-and-jump path
 -- as 'showWindowPicker'), while app launch and timers are handled entirely

@@ -19,12 +19,14 @@ final class KeyablePanel: NSPanel {
 ///
 ///   * `.command` — a command runner + app launcher. Type "timer" to be asked
 ///     for minutes, or "timer 15 check on agents" to set it inline; type an
-///     app name ("chrome", "librewolf") to launch it.
+///     app name ("chrome", "librewolf") to launch it, or with a bang before
+///     it ("!chrome") to open one more window of it on this workspace.
 ///   * `.window` — the fuzzy window search across every workspace; selecting a
 ///     row reports `(windowId, pid)` via `onFocusWindow`, wired to the same
 ///     `menu-focus-window` IPC path the menubar uses.
 ///
-/// `Opt+P` opens it in `.command`; `Opt+Shift+P` opens it in `.window`. A mic
+/// `Opt+P` opens it in `.command`, `Ctrl+Opt+P` too but with the bang already
+/// there; `Opt+Shift+P` opens it in `.window`. A mic
 /// button (or `⌘L`) drives voice input via `VoiceInput`: partial transcripts
 /// stream into the field live, and the final transcript is interpreted as a
 /// command (set a timer / launch an app / focus a window).
@@ -132,6 +134,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
 
     private enum Kind {
         case launchApp(AppIndex.AppEntry)
+        case newWindow(AppIndex.AppEntry)
         case openTimerPrompt
         case startTimer(seconds: TimeInterval, label: String)
         case screenshot(ScreenshotCommand)
@@ -188,6 +191,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
     private var state: State = .browsing
 
     private let appIndex = AppIndex()
+    private let notice = LinkNotice()
     private let screenshotPicker = ScreenshotRegionPicker()
     private let askRunner: AskRunner
     private var confirmingCloudSearch = false
@@ -217,6 +221,8 @@ final class SpotlightController: NSObject, NSWindowDelegate,
 
     /// Base command-mode items (builtin commands + apps), rebuilt on show.
     private var commandBase: [Item] = []
+    /// The same for a query with a bang, where an app opens a new window.
+    private var bangBase: [Item] = []
     /// Window-mode items, rebuilt on show.
     private var windowBase: [Item] = []
     private var filtered: [Item] = []
@@ -473,7 +479,8 @@ final class SpotlightController: NSObject, NSWindowDelegate,
             if mode == .window, screenIndex?.availability == .denied {
                 ocr = " · ⚠ screen index: grant Screen Recording to MCMonadCore.app"
             }
-            hintLabel.stringValue = "⇥ \(mode.next(among: availableModes).label) · ↩ select\(voiceHint) · esc cancel\(ocr)"
+            let bang = mode == .command ? " · !app new window" : ""
+            hintLabel.stringValue = "⇥ \(mode.next(among: availableModes).label) · ↩ select\(bang)\(voiceHint) · esc cancel\(ocr)"
         }
     }
 
@@ -737,15 +744,17 @@ final class SpotlightController: NSObject, NSWindowDelegate,
                 ))
             }
         }
+        var bang = cmd
         for app in appIndex.apps where app.bundleId != "com.apple.screenshot.launcher" {
-            cmd.append(Item(
-                title: app.name,
-                kind: .launchApp(app),
-                haystack: app.haystack,
-                recentKey: RecentUse.app(bundleId: app.bundleId, path: app.url.path)
-            ))
+            func row(_ title: String, _ kind: Kind) -> Item {
+                Item(title: title, kind: kind, haystack: app.haystack,
+                     recentKey: RecentUse.app(bundleId: app.bundleId, path: app.url.path))
+            }
+            cmd.append(row(app.name, .launchApp(app)))
+            bang.append(row("\(app.name) — new window here", .newWindow(app)))
         }
         commandBase = cmd
+        bangBase = bang
 
         // Window mode: every window across every workspace.
         var wins: [Item] = []
@@ -870,7 +879,8 @@ final class SpotlightController: NSObject, NSWindowDelegate,
             filtered = laterBeadItems(id)
 
         case .browsing:
-            // A leading "!" asks for a fresh reading of every window first.
+            // A leading "!" asks for a fresh reading of every window first,
+            // and before an app for a new window of it.
             let force = q.hasPrefix("!")
             let q = force ? String(q.dropFirst()).trimmingCharacters(in: .whitespaces) : q
             // Builtin commands work in both command and window-search mode.
@@ -899,7 +909,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
             switch mode {
             case .command:
                 // Don't show builtin commands twice when a parsed row is present.
-                let base = commandBase.filter {
+                let base = (force ? bangBase : commandBase).filter {
                     !(timerCmd != nil && $0.isOpenTimerPrompt)
                         && !(screenshotCmd != nil && $0.isScreenshot)
                         && !(whatsUp && $0.isWhatsUp)
@@ -1008,6 +1018,8 @@ final class SpotlightController: NSObject, NSWindowDelegate,
         case .launchApp(let app):
             finish()
             appIndex.launch(app)
+        case .newWindow(let app):
+            openNewWindow(of: app)
         case .openTimerPrompt:
             enterTimerPrompt()
         case .startTimer(let secs, let label):
@@ -1027,6 +1039,25 @@ final class SpotlightController: NSObject, NSWindowDelegate,
             onFocusWindow?(wid, pid)
         case .hint:
             if state == .timerPrompt { submitTimerField() }
+        }
+    }
+
+    /// Another window of `app`, or its first one when it is not running.
+    /// When it cannot be had, say so and give the focus back.
+    private func openNewWindow(of app: AppIndex.AppEntry) {
+        let target = restoreTarget
+        finish()
+        guard let pid = NewWindowOpener.process(of: app) else { return appIndex.launch(app) }
+        Task { @MainActor [notice, appIndex] in
+            let outcome = await Task.detached { NewWindowOpener.open(pid: pid) }.value
+            logStderr("NEWWINDOW: \(app.bundleId ?? app.name) pid=\(pid) \(outcome)\n")
+            switch outcome {
+            case .asked: return
+            case .noWindow: return appIndex.launch(app)
+            case .noCommand: notice.show("\(app.name) has no New Window command")
+            case .failed: notice.show("\(app.name) did not open a new window")
+            }
+            if let target { WindowFocus.focus(windowId: target.windowId, pid: target.pid) }
         }
     }
 
@@ -1506,6 +1537,17 @@ final class SpotlightController: NSObject, NSWindowDelegate,
         if let id { openLaterBead(id) }
     }
 
+    /// Command mode with the bang already typed, before whatever else is.
+    /// The same hotkey again closes the launcher.
+    func toggleNewWindow() {
+        var typed = ""
+        if panel?.isVisible == true, state == .browsing, mode == .command {
+            typed = searchField.stringValue
+            if typed.hasPrefix("!") { return cancel() }
+        }
+        show(mode: .command, typing: "!" + typed)
+    }
+
     /// Open in `mode` with `text` already typed, the caret after it.
     func show(mode: Mode, typing text: String) {
         if panel?.isVisible == true { switchTo(mode) } else { show(mode: mode) }
@@ -1550,13 +1592,11 @@ final class SpotlightController: NSObject, NSWindowDelegate,
     private func wireVoice() {
         voice.onPartial = { [weak self] text in
             guard let self else { return }
-            self.searchField.stringValue = text
-            self.applyFilter(text)
+            self.showSpoken(text)
         }
         voice.onFinal = { [weak self] text in
             guard let self else { return }
-            self.searchField.stringValue = text
-            self.applyFilter(text)
+            self.showSpoken(text)
             self.interpretVoice(text)
         }
         voice.onListeningChanged = { [weak self] listening in
@@ -1567,6 +1607,13 @@ final class SpotlightController: NSObject, NSWindowDelegate,
         voice.onError = { [weak self] msg in
             self?.hintLabel.stringValue = msg
         }
+    }
+
+    /// Speech replaces what is in the field, except a bang before it.
+    private func showSpoken(_ text: String) {
+        let bang = state == .browsing && searchField.stringValue.hasPrefix("!")
+        searchField.stringValue = bang ? "!" + text : text
+        applyFilter(searchField.stringValue)
     }
 
     @objc private func micClicked(_ sender: Any?) {
@@ -1816,6 +1863,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
     private func icon(for item: Item) -> NSImage? {
         switch item.kind {
         case .launchApp(let app):       return appIcon(for: app)
+        case .newWindow(let app):       return appIcon(for: app)
         case .focusWindow(_, let pid):  return windowIcon(pid: pid)
         case .openTimerPrompt, .startTimer: return symbolIcon("timer")
         case .screenshot:               return symbolIcon("camera")

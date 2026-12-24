@@ -785,8 +785,9 @@ struct MCMonadCoreApp {
         executor.onShowWindowPicker = { [weak spotlight] in
             spotlight?.toggle(mode: .window)
         }
-        // Opt+P / Opt+Shift+P → Haskell → show-spotlight command → here.
+        // Opt+P / Opt+Shift+P / Ctrl+Opt+P → Haskell → show-spotlight command → here.
         executor.onShowSpotlight = { [weak spotlight] modeStr in
+            if modeStr == "new-window" { spotlight?.toggleNewWindow(); return }
             let mode: SpotlightController.Mode
             switch modeStr {
             case "window": mode = .window

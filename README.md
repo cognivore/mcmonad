@@ -83,6 +83,7 @@ McMonad defaults to Option as the mod key. If you are a proper Linux / XMonad us
 | `Opt-t` | Push floating window back into tiling |
 | `Opt-p` | Spotlight launcher — command runner + app launcher |
 | `Opt-Shift-p` | Spotlight launcher — window search |
+| `Ctrl-Opt-p` | Spotlight launcher — with `!` typed: new window of an app, here |
 | `Opt-1`..`Opt-9` | Switch to workspace |
 | `Opt-Shift-1`..`Opt-Shift-9` | Move window to workspace |
 | `Opt-w` / `Opt-e` / `Opt-r` | Focus screen 1 / 2 / 3 |
@@ -100,6 +101,14 @@ McMonad ships a Spotlight-style overlay — one floating panel with switchable
   workspace. "I lost Google Chrome" → type `chr` → Return jumps to it. (This is
   the old `Opt+Shift+P` window picker; it now lives inside the launcher, and
   `Tab` flips to command mode.)
+
+**A `!` before an app opens a new window here.** `chrome` takes you to a window
+Chrome already has; `!chrome` opens one more on the workspace you are on.
+`Ctrl+Opt+P` opens the launcher with the `!` already typed. It chooses the app's
+own *New Window* menu command (*New* in document apps; English menus only) and
+starts the app if it is not running. A card says so when the app has no such
+command. If Karabiner turns Ctrl into Cmd in some apps, bind
+`showSpotlight "new-window"` to `Cmd+Opt+P` as well.
 
 `↑`/`↓` move the selection, `Return` activates it, `Esc` cancels (restoring the
 window you came from).

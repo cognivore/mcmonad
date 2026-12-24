@@ -39,7 +39,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// The receipts of recent questions to the models, newest first, and the
     /// policy they are kept under.
     var recentAsks: (() -> ([Ask.Receipt], Ask.Retention))?
-    var whatsUpMonitoringEnabled: (() -> Bool)?
+    var monitoringMinutes: (() -> Int?)?
     var onSetWhatsUpMonitoring: ((Bool) -> Void)?
     /// Keep awake; nil when this MCMonadCore.app has no `awake`.
     var awake: AwakeController?
@@ -213,12 +213,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         )
         header.isEnabled = false
         menu.addItem(header)
-        let monitoring = whatsUpMonitoringEnabled?() ?? false
+        let minutes = monitoringMinutes?()
+        let title = minutes.map { "Turn off What's up · \($0) min left" } ?? "Turn on What's up for 1 hour…"
         let monitoringItem = NSMenuItem(
-            title: "What's up monitoring: \(monitoring ? "On" : "Off") — sends to OpenAI (Anthropic as fallback)",
+            title: title,
             action: #selector(toggleWhatsUpMonitoring(_:)), keyEquivalent: "")
         monitoringItem.target = self
-        monitoringItem.state = monitoring ? .on : .off
+        monitoringItem.state = minutes == nil ? .off : .on
         menu.addItem(monitoringItem)
         if let status = screenIndexStatus?() {
             let row = NSMenuItem(title: "Screen index: \(status)", action: nil, keyEquivalent: "")
@@ -531,15 +532,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func toggleWhatsUpMonitoring(_ sender: Any?) {
-        if whatsUpMonitoringEnabled?() == true {
+    @objc private func toggleWhatsUpMonitoring(_ sender: NSMenuItem) {
+        // A menu left open past expiry still offers Stop. It must not start another interval.
+        if sender.state == .on {
             onSetWhatsUpMonitoring?(false)
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Enable background summaries with OpenAI?"
-        alert.informativeText = "While you are idle, mcmonad will send workspace names, app names, window titles and excerpts of recognised screen text to OpenAI through your Codex CLI, and, when Codex gives no answer, to Anthropic through your Claude CLI. This includes covered windows and hidden workspaces. This choice is remembered. Turn it off here to stop future calls and clear summaries; data already sent cannot be recalled."
-        alert.addButton(withTitle: "Enable monitoring")
+        alert.messageText = "Share your screen text for one hour?"
+        alert.informativeText = """
+            While you are idle, mcmonad sends workspace names, app names, window titles, identifiers and excerpts of recognised text to OpenAI through Codex. If Codex gives no answer, Claude sends them to Anthropic. This includes covered windows and hidden workspaces.
+
+            Each time you ask for What's up, the timer gains 15 minutes. A forced refresh can send updates right away. Background refreshes never add time.
+
+            Monitoring stops when time runs out, when you turn it off here or when mcmonad-core restarts. Stopping clears summaries and cannot recall data already sent.
+            """
+        alert.addButton(withTitle: "Start for 1 hour")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn { onSetWhatsUpMonitoring?(true) }
     }

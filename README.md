@@ -317,27 +317,37 @@ is held only for the call and, after it, only where the launcher shows it; no
 setting writes it anywhere. Dollars are not counted: the subscriptions
 carry the cost, so there is no dollar ceiling either.
 
-**"What's up" monitoring is off by default.** The mcmonad menu bar has a
-**What's up monitoring: Off/On — sends to OpenAI (Anthropic as fallback)**
-switch. Turning it on requires confirmation explaining what is sent to OpenAI,
-and to Anthropic when Codex gives no answer: workspace names,
-app names, window titles, focus/window identifiers and OCR excerpts, including
-covered windows and hidden workspaces. Excerpts are limited to 500 characters
-per window and a shared 40,000-character budget (plus truncation markers);
-titles and metadata are included separately. The choice is remembered across
-restarts; an opt-in given before Codex was the first route covered Anthropic
-alone, so it does not carry over and monitoring starts off. Turning it off cancels queued refreshes and the active CLI process,
-clears cached summaries and prevents forced refreshes too. It cannot recall
-data already sent. `ocrIndex = False` removes OCR excerpts but does **not**
-disable title-based cloud monitoring; use the menu switch to stop monitoring.
+**What's up runs for an hour when you turn it on.** In the mcmonad menu,
+choose **Turn on What's up for 1 hour…** and review what you will share.
+Open the menu again to see the minutes left or to stop early.
 
-After opting in, type or say `what's up` to see the cached workspace summaries
-and their supporting evidence. Return views a workspace. When monitoring is
-off, opening this view explains how to enable it and sends nothing.
+Type or say `what's up` to see cached summaries and their supporting evidence.
+Return takes you to the workspace. Each explicit request adds 15 minutes to
+the current deadline, including `! what's up`, which first reads every window
+and can refresh immediately. If you turn monitoring on at 10:00 and ask at
+10:20 and 10:50, it stops at 11:30. Background scans, automatic refreshes and
+leaving the panel open add no time. Time asleep counts. While monitoring is
+off, asking for the index shows how to turn it on and sends nothing.
+
+Monitoring can send workspace names, app names, window titles, focus and
+window identifiers, and OCR excerpts to OpenAI through Codex. If Codex gives
+no usable answer, Claude can send them to Anthropic. This includes covered
+windows and hidden workspaces. Excerpts are limited to 500 characters per
+window and 40,000 characters in total, plus truncation markers. Titles and
+metadata are included separately.
+
+At expiry or manual stop, mcmonad cancels queued refreshes, stops the active
+CLI and clears summaries. It cannot recall data already sent. Restarting
+mcmonad-core starts with monitoring off, even if an earlier version saved
+an always-on preference. The local screen index has its own setting.
+`ocrIndex = False` removes OCR excerpts. Window titles can still be shared
+during a monitoring session.
+
+_AI-assisted update to timed monitoring by GPT-6. Reasoning effort unavailable._
 
 While monitoring is enabled, answers are cached per workspace and kept current by what the window
-manager itself reports, so opening "what's up" only reads the cache — instant,
-no call — and a workspace that did not change is never asked about again.
+manager itself reports. Opening the cached view uses no model call. A workspace
+that has stayed the same keeps its previous summary.
 Every layout snapshot and every OCR re-read updates a per-workspace
 fingerprint. A change to a workspace's window set (windows added, removed,
 moved) refreshes just the changed workspaces in the background after a

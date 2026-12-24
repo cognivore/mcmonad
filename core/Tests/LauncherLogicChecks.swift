@@ -6,6 +6,7 @@
 // Claude as fallback): model claude-opus-5-5; reasoning effort unavailable
 // (not exposed by the harness).
 import Foundation
+import os
 import CoreGraphics
 
 @main
@@ -25,6 +26,7 @@ enum LauncherLogicChecks {
         checkWhatsUp()
         checkWhatsUpCache()
         await checkMonitoringPrivacy()
+        await checkBursts()
         await checkAskRunner()
         checkAskReceipts()
         checkRecency()
@@ -270,7 +272,7 @@ enum LauncherLogicChecks {
         precondition(env["OPENAI_API_KEY"] == nil && env["CODEX_HOME"] == nil && env["RUST_LOG"] == nil)
         precondition(env["HOME"] == "/h" && env["LANG"] == "en_GB.UTF-8" && env["PATH"]!.hasSuffix(":/custom/bin"))
         // The stream: the turn's last agent message is the answer.
-        let request = Ask.Request(kind: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "p",
+        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "p",
                                   answer: { WhereIs.answer(from: $0, known: [7]) })
         var reader = request.reader(for: .codex)
         func message(_ text: String) -> String {
@@ -475,6 +477,78 @@ enum LauncherLogicChecks {
         for _ in 0..<20 { await Task.yield() }
     }
 
+    @MainActor static func checkBursts() async {
+        let suite = "mcmonad-burst-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let oldSwitch = "whatsUpMonitoringEnabledOpenAI"
+        preferences.set(true, forKey: oldSwitch)
+        let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        func advance(_ seconds: Int) { time.withLock { $0 = $0.advanced(by: .seconds(seconds)) } }
+        let wake = SuspendedClock()
+        let runner = RecordingRunner()
+        let window = OverlayWindowEntry(windowId: 7, pid: 1, appName: "App", title: "Test", bundleId: nil,
+                                         workspaceTag: nil, frame: .zero, isFocused: true, isFloating: false)
+        let snap = OverlaySnapshot(debugOverlays: false, screens: [],
+                                   hiddenWorkspaces: [.init(tag: "test", windows: [window])], ignoredWindows: [])
+        let cache = WhatsUpCache(text: { _ in nil }, textHash: { _ in 1 }, quiet: { false },
+                                 preferences: preferences, runner: runner,
+                                 now: { time.withLock { $0 } }, sleepUntil: { _ in try await wake.wait(0) })
+        cache.noteSnapshot(snap)
+        precondition(cache.requestIndex() == nil && preferences.object(forKey: oldSwitch) == nil,
+                     "neither an old persistent opt-in nor a request may start a burst")
+        cache.setEnabled(true)
+        precondition(cache.remainingMinutes == 60)
+        await settle()
+        advance(59 * 60 + 59)
+        cache.noteSnapshot(snap)
+        cache.noteTextChanged()
+        cache.refreshNow()
+        _ = cache.rows
+        precondition(cache.remainingMinutes == 1, "idle reads and display updates never add time")
+        guard let first = cache.requestIndex() else { preconditionFailure("first request refused early") }
+        precondition(cache.remainingMinutes == 16)
+        precondition(cache.requestIndex() === first && cache.remainingMinutes == 31)
+        advance(1)
+        wake.resume()
+        await settle()
+        precondition(cache.remainingMinutes == 30 && !wake.sleepers.isEmpty,
+                     "the original alarm must respect both extensions")
+        cache.refreshNow(force: true)
+        precondition(runner.running && cache.remainingMinutes == 30, "completion of a forced read is not a second request")
+        let late = runner.completions[0]
+        advance(30 * 60)
+        wake.resume()
+        await settle()
+        precondition(!runner.running, "expiry must cancel work without waiting for another UI event")
+        precondition(!cache.isEnabled && !cache.isRefreshing && cache.rows.isEmpty && cache.requestIndex() == nil)
+        cache.setEnabled(true)
+        precondition(!first.permitsSend && cache.remainingMinutes == 60, "a queued read belongs to its original burst")
+        cache.refreshNow(force: true)
+        let answer = Ask.Outcome.answered(.workspaces(summaries: [.init(tag: "test", summary: "S", reason: "R")],
+                                                       droppedUnknownTags: 0))
+        late(answer)
+        precondition(cache.isRefreshing && cache.summariesAsOf == nil)
+        runner.completions[1](answer)
+        precondition(cache.summariesAsOf != nil)
+        advance(3600)
+        // Simulate wake from sleep before the expiry task has had a turn on the main actor.
+        cache.refreshNow(force: true)
+        precondition(cache.remainingMinutes == nil && cache.rows.isEmpty && cache.summariesAsOf == nil)
+        precondition(cache.requestIndex() == nil && runner.prompts.count == 2, "expiry at the exact deadline wins")
+        cache.setEnabled(true)
+        let retiring = cache.requestIndex()
+        cache.setEnabled(false)
+        cache.setEnabled(true)
+        wake.resume()
+        await settle()
+        precondition(retiring?.permitsSend == false && cache.remainingMinutes == 60,
+                     "a cancelled alarm must not end the next burst")
+        cache.setEnabled(false)
+        wake.resume()
+        await settle()
+    }
+
     @MainActor static func checkMonitoringPrivacy() async {
         let suite = "mcmonad-privacy-checks-\(UUID())"
         let preferences = UserDefaults(suiteName: suite)!
@@ -562,7 +636,7 @@ enum LauncherLogicChecks {
         cache.setEnabled(true)
         let optedIn = WhatsUpCache(text: { _ in nil }, textHash: { _ in nil }, quiet: { false },
                                    preferences: preferences, runner: RecordingRunner())
-        precondition(optedIn.isEnabled, "only an explicit opt-in survives restart")
+        precondition(!optedIn.isEnabled, "a new process must never carry an earlier monitoring burst forward")
         cache.setEnabled(false)
         await settle()
         clock.resume()
@@ -613,7 +687,7 @@ enum LauncherLogicChecks {
             """)
         // Screen text in the prompt, the model's words in the answer, an
         // error's words on stderr: none of them may reach a log line.
-        let request = Ask.Request(kind: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
+        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
                                   answer: { WhereIs.answer(from: $0, known: [7]) })
         let answered = Ask.Outcome.answered(.windows(matches: [.init(windowId: 7, reason: "SECRET-REASON")], droppedUnknownIds: 0))
         let token = String(repeating: "k", count: 40)
@@ -707,6 +781,45 @@ enum LauncherLogicChecks {
         eager.cancel()
         try? await Task.sleep(for: .milliseconds(500))
         precondition(reported == 0 && !exists(marker), "a run cancelled before it began still ran")
+        // The real launcher must refuse an expired recap even when its expiry task is delayed.
+        let now = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        func recap() -> Ask.Request {
+            let burst = MonitoringBurst(now: { now.withLock { $0 } })
+            return Ask.Request(scope: .whatsUp(burst), systemPrompt: "s", schema: WhatsUp.schemaJSON,
+                               prompt: "synthetic", answer: { _ in nil })
+        }
+        let expiring = recap()
+        let recorded = ledger.recent().first?.id
+        eager.onRoute = { _,_,_ in now.withLock { $0 = $0.advanced(by: .seconds(3600)) } }
+        eager.start(expiring)
+        await settle()
+        precondition(ledger.recent().first?.id != recorded && ledger.recent().first?.end == .cancelled)
+        precondition(ledger.recent().first?.kind == .whatsUp)
+        precondition(!expiring.permitsSend && !exists(marker) && !exists(claudeRan) && reported == 0,
+                     "expiry immediately before launch must prevent both routes")
+        var settingsLoaded = false
+        let queued = AskRunner(ledger: ledger, loadSettings: {
+            settingsLoaded = true
+            return .success(ClaudeAccess.Settings(cli: witness, codexCLI: witness))
+        })
+        queued.start(expiring)
+        await settle()
+        precondition(!settingsLoaded && !exists(marker), "an expired request must not start provider setup")
+        let fallback = AskRunner(ledger: ledger, loadSettings: {
+            .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken))
+        })
+        let retry = recap()
+        var routes: [Ask.Engine] = []
+        fallback.onRoute = { engine,_,_ in routes.append(engine) }
+        fallback.onTranscript = { text in
+            if text.contains("✗") { now.withLock { $0 = $0.advanced(by: .seconds(3601)) } }
+        }
+        fallback.start(retry)
+        let end = ContinuousClock.now.advanced(by: .seconds(15))
+        while retry.permitsSend && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(10)) }
+        await settle()
+        precondition(!retry.permitsSend && routes == [.codex] && !exists(claudeRan),
+                     "an expired Codex request must not fall through to Claude")
         // A token command that fails: Claude is not started, and the receipt says why.
         guard case .failed(let reasons) = await run(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken,
                                                                          oauthToken: .command(["/usr/bin/false"]))),

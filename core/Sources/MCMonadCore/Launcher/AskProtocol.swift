@@ -83,8 +83,23 @@ enum Ask {
     /// files (`ContractFiles`). Only the prompt carries screen text, and it
     /// goes on stdin.
     struct Request: Sendable {
-        /// Which feature asks: named in the question's receipt.
-        let kind: Kind
+        enum Scope: Sendable {
+            case whereIs
+            case whatsUp(MonitoringBurst)
+        }
+        let scope: Scope
+        var kind: Kind {
+            switch scope {
+            case .whereIs: .whereIs
+            case .whatsUp: .whatsUp
+            }
+        }
+        var permitsSend: Bool {
+            switch scope {
+            case .whereIs: true
+            case .whatsUp(let burst): burst.permitsSend
+            }
+        }
         let systemPrompt: String
         let schema: String
         let prompt: String

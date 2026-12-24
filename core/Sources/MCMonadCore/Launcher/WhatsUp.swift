@@ -69,9 +69,9 @@ enum WhatsUp {
         Ask.parseLine(line) { answer(from: $0, knownTags: knownTags) }
     }
 
-    static func request(for manifold: Ask.Manifold) -> Ask.Request {
+    static func request(for manifold: Ask.Manifold, during burst: MonitoringBurst) -> Ask.Request {
         let tags = manifold.tags
-        return Ask.Request(kind: .whatsUp, systemPrompt: systemPrompt, schema: schemaJSON, prompt: Ask.prompt(for: manifold),
+        return Ask.Request(scope: .whatsUp(burst), systemPrompt: systemPrompt, schema: schemaJSON, prompt: Ask.prompt(for: manifold),
                            answer: { answer(from: $0, knownTags: tags) })
     }
 }

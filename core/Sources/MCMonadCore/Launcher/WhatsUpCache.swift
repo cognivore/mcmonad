@@ -1,4 +1,34 @@
 import Foundation
+import os
+
+/// One confirmed interval. The stdin writer checks the same expiry as the launcher,
+/// including time spent asleep. No lock is held during I/O.
+final class MonitoringBurst: Sendable {
+    typealias Instant = ContinuousClock.Instant
+    private let now: @Sendable () -> Instant
+    private let end: OSAllocatedUnfairLock<Instant?>
+
+    init(now: @escaping @Sendable () -> Instant) {
+        self.now = now
+        end = OSAllocatedUnfairLock(initialState: now().advanced(by: .seconds(3600)))
+    }
+
+    private func live(extending: Bool = false) -> (deadline: Instant, left: Duration)? {
+        end.withLock { deadline in
+            let time = now()
+            guard let current = deadline, time < current else { return nil }
+            let next = extending ? current.advanced(by: .seconds(900)) : current
+            if extending { deadline = next }
+            return (next, time.duration(to: next))
+        }
+    }
+
+    var permitsSend: Bool { live() != nil }
+    fileprivate var deadline: Instant? { live()?.deadline }
+    fileprivate var remainingMinutes: Int? { live().map { Int(($0.left / .seconds(60)).rounded(.up)) } }
+    fileprivate func extend() -> Bool { live(extending: true) != nil }
+    fileprivate func revoke() { end.withLock { $0 = nil } }
+}
 
 /// "What's up" answers, cached per workspace and kept current by what the
 /// window manager reports — told, never asked. Every snapshot the brain
@@ -17,7 +47,7 @@ import Foundation
 ///
 /// Monitoring is off until the user explicitly enables it in the menu bar.
 /// Every call (including a forced refresh) checks that choice at dispatch.
-/// Opening "what's up" only reads the cache: it is instant and costs nothing.
+/// Asking for the cached index adds 15 minutes. A redraw or idle pass never extends it.
 /// A workspace that did not change is never asked about again.
 @MainActor
 final class WhatsUpCache {
@@ -54,14 +84,18 @@ final class WhatsUpCache {
     /// A summary needs far less of each window's text than a search does.
     static let textBudget = 40_000
     static let textPerWindow = 500
-    /// The opt-in, given under the disclosure that names OpenAI first
-    /// (AI-assisted update: model claude-opus-5-5; reasoning effort
-    /// unavailable, not exposed by the harness). The earlier key,
-    /// "whatsUpMonitoringEnabled", recorded consent to Anthropic alone and
-    /// is no longer read: monitoring stays off until the user opts in again.
-    static let preferenceKey = "whatsUpMonitoringEnabledOpenAI"
+    private var burst: MonitoringBurst?
+    private var expiry: Task<Void, Never>?
+    private let now: @Sendable () -> MonitoringBurst.Instant
+    private let sleepUntil: @MainActor (MonitoringBurst.Instant) async throws -> Void
 
-    private(set) var isEnabled: Bool
+    /// A due timer can be waiting its turn on the main actor after wake.
+    var remainingMinutes: Int? {
+        guard let burst else { return nil }
+        guard let minutes = burst.remainingMinutes else { stop(); return nil }
+        return minutes
+    }
+    var isEnabled: Bool { remainingMinutes != nil }
     private(set) var entries: [String: Entry] = [:]
     /// Workspaces with windows, on-screen first — the manifold's order.
     private(set) var order: [String] = []
@@ -72,7 +106,6 @@ final class WhatsUpCache {
     /// background call is worth its tokens, since the recap is read on return.
     private let quiet: () -> Bool
     private let runner: any AskRunning
-    private let preferences: UserDefaults
     private let wait: (TimeInterval) async throws -> Void
     private var inFlight: [String: Fingerprint] = [:]
     private var activeCall: UUID?
@@ -85,23 +118,59 @@ final class WhatsUpCache {
 
     init(text: @escaping (UInt32) -> String?, textHash: @escaping (UInt32) -> Int?, quiet: @escaping () -> Bool,
          preferences: UserDefaults = .standard, runner: any AskRunning,
+         now: @escaping @Sendable () -> MonitoringBurst.Instant = { .now },
+         sleepUntil: @escaping @MainActor (MonitoringBurst.Instant) async throws -> Void = {
+             try await Task.sleep(until: $0, clock: .continuous)
+         },
          wait: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.text = text
         self.textHash = textHash
         self.quiet = quiet
-        self.preferences = preferences
         self.runner = runner
         self.wait = wait
-        isEnabled = preferences.bool(forKey: Self.preferenceKey)
+        self.now = now
+        self.sleepUntil = sleepUntil
+        // Discard the sticky setting so a downgrade cannot restore monitoring.
+        preferences.removeObject(forKey: "whatsUpMonitoringEnabledOpenAI")
     }
 
-    /// The menu's explicit opt-in is the only way to enable monitoring.
-    /// Turning it off revokes queued work and drops derived screen content.
-    /// Terminating a call cannot retract data already sent to the provider.
+    deinit {
+        expiry?.cancel()
+        burst?.revoke()
+    }
+
+    /// Only the confirmation in the menu can start a burst.
     func setEnabled(_ enabled: Bool) {
-        guard enabled != isEnabled else { return }
-        isEnabled = enabled
-        preferences.set(enabled, forKey: Self.preferenceKey)
+        guard enabled else { stop(); return }
+        guard !isEnabled else { return }
+        let current = MonitoringBurst(now: now)
+        burst = current
+        expiry = Task { @MainActor [weak self, sleepUntil] in
+            // An explicit request can move the deadline while this task is asleep.
+            while let next = current.deadline, !Task.isCancelled {
+                do { try await sleepUntil(next) } catch { break }
+            }
+            if self?.burst === current { self?.stop() }
+        }
+        refingerprint()
+        scheduleBackgroundRefresh()
+        onUpdated?()
+    }
+
+    /// Once per typed or spoken request, before any asynchronous screen pass.
+    /// The caller can check the original burst again when that pass completes.
+    func requestIndex() -> MonitoringBurst? {
+        guard let burst else { return nil }
+        guard burst.extend() else { stop(); return nil }
+        return burst
+    }
+
+    private func stop() {
+        guard let burst else { return }
+        burst.revoke()
+        self.burst = nil
+        expiry?.cancel()
+        expiry = nil
         pendingRefresh?.cancel()
         pendingRefresh = nil
         activeCall = nil
@@ -109,10 +178,6 @@ final class WhatsUpCache {
         inFlight = [:]
         entries = [:]
         order = []
-        if enabled {
-            refingerprint()
-            scheduleBackgroundRefresh()
-        }
         onUpdated?()
     }
 
@@ -138,10 +203,11 @@ final class WhatsUpCache {
     }
 
     /// When the newest summary was made; the rows' disclaimer.
-    var summariesAsOf: Date? { entries.values.compactMap(\.summarisedAt).max() }
+    var summariesAsOf: Date? { isEnabled ? entries.values.compactMap(\.summarisedAt).max() : nil }
 
     var rows: [Row] {
-        order.map { Row(tag: $0, summary: entries[$0]?.summary, refreshing: inFlight[$0] != nil) }
+        guard isEnabled else { return [] }
+        return order.map { Row(tag: $0, summary: entries[$0]?.summary, refreshing: inFlight[$0] != nil) }
     }
 
     // MARK: - Fingerprints
@@ -219,7 +285,7 @@ final class WhatsUpCache {
     }
 
     private func refreshDue(force: Bool = false) {
-        guard isEnabled, force || quiet(), !isRefreshing, let snap = snapshot else { return }
+        guard isEnabled, let burst, force || quiet(), !isRefreshing, let snap = snapshot else { return }
         let tags = due()
         guard !tags.isEmpty else { return }
         let wait = Self.minGap - Date().timeIntervalSince(lastCallEnded)
@@ -231,6 +297,7 @@ final class WhatsUpCache {
         pendingRefresh = nil
         let manifold = Ask.manifold(question: WhatsUp.question, snapshot: snap, text: text, only: tags,
                                     budget: Self.textBudget, perWindow: Self.textPerWindow)
+        guard self.burst === burst, isEnabled else { return }
         for tag in tags { inFlight[tag] = entries[tag]?.fingerprint }
         let call = UUID()
         activeCall = call
@@ -239,7 +306,7 @@ final class WhatsUpCache {
             self.activeCall = nil
             self.finished(outcome)
         }
-        runner.start(WhatsUp.request(for: manifold))
+        runner.start(WhatsUp.request(for: manifold, during: burst))
         onUpdated?()
     }
 

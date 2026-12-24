@@ -837,8 +837,8 @@ final class SpotlightController: NSObject, NSWindowDelegate,
 
     private func whatsUpItem(force: Bool = false) -> Item {
         let title = whatsUpCache?.isEnabled == true
-            ? "What's up — workspace summaries from \(Ask.Engine.allCases[0].model)"
-            : "What's up — monitoring off (enable in the mcmonad menu)"
+            ? "What's up — workspace summaries · adds 15 min"
+            : "What's up — start an hour from the mcmonad menu"
         return Item(title: title,
              kind: .whatsUp, haystack: "what's up whats up sup summary workspaces overview",
              recentKey: RecentUse.whatsUp, force: force)
@@ -988,9 +988,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
         case .whereIs(let query):
             beginWhereIs(query, reindex: item.force)
         case .whatsUp:
-            if item.force, whatsUpCache?.isEnabled == true {
-                reindexThen { [weak self] in self?.showWhatsUp(refresh: true) }
-            } else { showWhatsUp(refresh: false) }
+            requestWhatsUp(force: item.force)
         case .viewWorkspace(let tag):
             finish()
             onViewWorkspace?(tag)
@@ -1075,6 +1073,17 @@ final class SpotlightController: NSObject, NSWindowDelegate,
         beginAsk(question: query.question, terms: query.terms, withHistory: true, request: WhereIs.request(for:))
     }
 
+    /// One extension per explicit request. A delayed screen pass must never
+    /// start work under a later opt-in.
+    private func requestWhatsUp(force: Bool) {
+        let burst = whatsUpCache?.requestIndex()
+        if force, let burst {
+            reindexThen { [weak self] in self?.showWhatsUp(refresh: burst.permitsSend) }
+        } else {
+            showWhatsUp(refresh: false)
+        }
+    }
+
     /// Cached rows, with when they were made. Nothing is asked unless the
     /// query began with "!": then every window was just re-read and the
     /// stale workspaces refresh behind the rows, updating in place.
@@ -1125,10 +1134,10 @@ final class SpotlightController: NSObject, NSWindowDelegate,
 
     private func renderWhatsUp() {
         guard let cache = whatsUpCache else { return }
-        guard cache.isEnabled else {
+        guard let minutes = cache.remainingMinutes else {
             spinner.stop()
             filtered = [hintItem("What's up monitoring is off. No background summaries are sent to OpenAI or Anthropic."),
-                        hintItem("Enable it from the mcmonad menu to share window titles and screen text.")]
+                        hintItem("Use the mcmonad menu to share window titles and screen text for one hour.")]
             showResults()
             return
         }
@@ -1149,7 +1158,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
                 subtitle: Self.highlighted("why: " + (r.summary?.reason ?? "…"), ranges: [])
             )
         }
-        filtered = [hintItem("\(cached) · “! what's up” re-reads every window")]
+        filtered = [hintItem("\(cached) · \(minutes) min left · “! what's up” re-reads every window")]
             + (rows.isEmpty ? [hintItem("No workspace has any window.")] : rows)
         if cache.isRefreshing { spinner.start() } else { spinner.stop() }
         let keep = tableView.selectedRow
@@ -1652,7 +1661,7 @@ final class SpotlightController: NSObject, NSWindowDelegate,
             return
         }
         if WhatsUp.matches(text) {
-            showWhatsUp(refresh: false)
+            requestWhatsUp(force: false)
             return
         }
         // A spoken "later …" saves the note at once, in any mode.

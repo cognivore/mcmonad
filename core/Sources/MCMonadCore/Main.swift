@@ -640,7 +640,7 @@ struct MCMonadCoreApp {
             runner: AskRunner(ledger: askLedger)
         )
         spotlight.whatsUpCache = whatsUpCache
-        statusBar.whatsUpMonitoringEnabled = { [weak whatsUpCache] in whatsUpCache?.isEnabled ?? false }
+        statusBar.monitoringMinutes = { [weak whatsUpCache] in whatsUpCache?.remainingMinutes }
         statusBar.onSetWhatsUpMonitoring = { [weak whatsUpCache] in whatsUpCache?.setEnabled($0) }
         overlayManager.onSnapshotApplied = { [weak screenIndex, weak whatsUpCache, weak statusBar] snapshot in
             screenIndex?.noteSnapshot(snapshot)

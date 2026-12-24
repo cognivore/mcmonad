@@ -115,6 +115,9 @@
               .build/awake-checks
               /usr/bin/swiftc -swift-version 6 \
                 Sources/MCLinkWire/LinkRequest.swift \
+                Sources/MCMonadCore/Display/ScreenRoleMap.swift \
+                Sources/MCMonadCore/IPC/Protocol.swift \
+                Sources/MCMonadCore/IPC/WorkspaceControl.swift \
                 Sources/MCMonadCore/Links/LinkNoticeText.swift \
                 Tests/LinkChecks.swift \
                 -o .build/link-checks

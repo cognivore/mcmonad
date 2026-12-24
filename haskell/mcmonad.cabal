@@ -12,6 +12,7 @@ library
     MCMonad.Affinity
     MCMonad
     MCMonad.Core
+    MCMonad.Control
     MCMonad.Debug
     MCMonad.Layout
     MCMonad.Layout.I3Tree
@@ -53,6 +54,13 @@ executable mcmonad
     mcmonad,
     xmonad-contrib
 
+executable mcmonadctl
+  main-is: Control.hs
+  hs-source-dirs: app
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad, aeson, bytestring, network, directory, filepath, unix
+
 test-suite properties
   type: exitcode-stdio-1.0
   main-is: Main.hs
@@ -70,6 +78,16 @@ test-suite properties
     containers,
     text,
     time
+
+test-suite workspace-control
+  type: exitcode-stdio-1.0
+  main-is: WorkspaceControl.hs
+  other-modules: Replay
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad, xmonad, aeson, bytestring, network, process,
+                 unix, directory, filepath, text, time, containers, QuickCheck
 
 test-suite focus-close
   type: exitcode-stdio-1.0

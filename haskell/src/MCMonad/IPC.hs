@@ -45,6 +45,7 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import Data.Int (Int32)
 import Data.Text (Text)
+import Data.Text.Encoding (decodeUtf8)
 import Data.Word (Word32, Word8)
 import GHC.Generics (Generic)
 import Network.Socket
@@ -54,6 +55,7 @@ import System.IO (hSetBuffering, BufferMode(..), hFlush, hReady, IOMode(..))
 
 import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), WindowRef(..), Timer(..), ScreenRole, parseRole, logTS)
 import MCMonad.Links (LinkNotice(..), LinkPlan(..))
+import qualified MCMonad.Control as Control
 
 -- ---------------------------------------------------------------------------
 -- Protocol version
@@ -68,7 +70,7 @@ import MCMonad.Links (LinkNotice(..), LinkPlan(..))
 -- guard prevents the crash-loop that happens when a Mod-q-compiled
 -- binary lingers across an mcmonad upgrade and speaks the old protocol.
 protocolVersion :: Int
-protocolVersion = 19
+protocolVersion = 20
 
 -- ---------------------------------------------------------------------------
 -- Commands (Haskell -> Swift)
@@ -124,6 +126,7 @@ data Command
       -- startup.
     | OpenLink !Int !LinkPlan
       -- ^ Answer to 'LinkOpened': what to do with the link of that number.
+    | WorkspaceReply !Text !(Maybe LinkNotice) !Control.Reply
     | IgnoredAttributionReply !Rectangle [Word32]
       -- ^ Answer to 'IgnoredAttributionQuery': the ignored windows whose
       -- home screen is the screen nearest the echoed frame. Matched on
@@ -338,6 +341,13 @@ instance Aeson.ToJSON Command where
                 [ "quiet" .= True, "from" .= from, "workspace" .= to ] ++ window target
       where
         window target = concat [ ["windowId" .= wrWindowId w, "pid" .= wrPid w] | Just w <- [target] ]
+    -- The public reply is a complete JSON line shared with mcmonadctl.
+    -- Swift relays it verbatim. Notice fields stay on the private channel.
+    toJSON (WorkspaceReply ident notice reply) = Aeson.object
+        [ "cmd" .= ("workspace-reply" :: Text), "id" .= ident
+        , "from" .= (notice >>= lnFrom), "workspace" .= (notice >>= lnTo)
+        , "reply" .= decodeUtf8 (LBS.toStrict (Aeson.encode reply))
+        ]
     toJSON (IgnoredAttributionReply frame wids) = Aeson.object
         [ "cmd"         .= ("ignored-attribution-reply" :: Text)
         , "screenFrame" .= frame
@@ -388,6 +398,8 @@ data Event
       -- already exited), the browser window last used, and whether another
       -- can be picked without disturbing the user. The link stays in the
       -- daemon.
+    | WorkspaceRequest !Text !Double [Int32] !(Either Control.Failure Control.Request)
+      -- ^ The daemon assigns the id, issue time and peer's process ancestry.
     | UserMouseDown
       -- ^ A global mouse-down event fired somewhere on the system.
       -- Surfaced by 'MouseDownMonitor' in mcmonad-core. Used by the
@@ -469,6 +481,7 @@ eventLogSummary event = case event of
     TimerDismiss _ _             -> "TimerDismiss [label/workspace withheld]"
     TimerJump _ _                -> "TimerJump [label/workspace withheld]"
     LinkOpened ident pids _ retarget -> "LinkOpened " ++ show (ident, pids, retarget)
+    WorkspaceRequest {} -> "WorkspaceRequest [arguments withheld]"
     IgnoredAttributionQuery frame facts -> "IgnoredAttributionQuery " ++ show frame ++ " count=" ++ show (length facts)
     Ready                        -> "Ready"
     QueryWindowsResponse windows -> "QueryWindowsResponse count=" ++ show (length windows)
@@ -557,6 +570,8 @@ instance Aeson.FromJSON Event where
                 "mouse-entered-window" -> MouseEnteredWindow <$> v .: "windowId" <*> v .: "pid"
                 "window-drag-completed" -> WindowDragCompleted <$> v .: "windowId" <*> v .: "pid" <*> v .: "frame"
                 "user-mouse-down"      -> pure UserMouseDown
+                "workspace-request"    -> WorkspaceRequest <$> v .: "id" <*> v .: "issued"
+                    <*> v .: "senderPids" <*> (Control.parseRequest <$> v .: "args")
                 "link-opened"          -> LinkOpened <$> v .: "id" <*> v .: "senderPids"
                     <*> (v .:? "windowId" >>= traverse (\w -> WindowRef w <$> v .: "pid"))
                     <*> v .: "retarget"

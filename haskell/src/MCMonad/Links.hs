@@ -9,6 +9,7 @@ module MCMonad.Links
     , LinkPlan(..)
     , LinkNotice(..)
     , linkOrigin
+    , senderWorkspace
     , planLink
     ) where
 
@@ -57,10 +58,16 @@ linkOrigin
     => [Int32] -> W.StackSet String l WindowRef sid sd -> LinkOrigin
 linkOrigin [] _ = Untraced
 linkOrigin pids ws =
-    case listToMaybe [ tag | pid <- pids, Just tag <- [home pid] ] of
+    case senderWorkspace pids ws of
         Nothing  -> Watched (W.currentTag ws)
         Just tag | tag `elem` shownTags ws -> Watched tag
                  | otherwise               -> Unwatched tag
+
+-- | Only an observed window can supply the source on a notice. A link from
+-- a menu-bar app still uses the current workspace for routing (above).
+senderWorkspace :: [Int32] -> W.StackSet String l WindowRef sid sd -> Maybe String
+senderWorkspace pids ws =
+    listToMaybe [ tag | pid <- pids, Just tag <- [home pid] ]
   where
     -- A process with windows on several workspaces is taken to be where
     -- the user is with it: in focus, else on a screen, else anywhere.

@@ -615,6 +615,7 @@ struct MCMonadCoreApp {
         // picks. Off unless the brain's config names a browser.
         let linkRouter = LinkRouter(send: { [weak socketServer] in socketServer?.send($0) })
         executor.linkRouter = linkRouter
+        executor.workspaceControl = queryServer.control
         queryServer.onOpenLink = { [weak linkRouter] link, senderPids in
             linkRouter?.receive(link, senderPids: senderPids) ?? false
         }

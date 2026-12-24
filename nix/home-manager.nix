@@ -125,6 +125,11 @@ in
 
     package = lib.mkPackageOption flakePkgs "mcmonad-app" { };
 
+    workspaceControl = lib.mkEnableOption ''
+      local workspace control with mcmonadctl. Processes running as this
+      user may inspect managed window IDs, view workspaces and move windows
+    '';
+
     onRecompileFailure = lib.mkOption {
       type = lib.types.enum [ "fallback" "fail" ];
       default = "fail";
@@ -185,7 +190,11 @@ in
       }
     ];
 
-    home.packages = [ awakeCommand ] ++ lib.optional cfg.openCommand openCommand ++ lib.optional (cfg.later != null) cfg.later;
+    home.packages = [ awakeCommand ] ++ lib.optional cfg.openCommand openCommand
+      ++ lib.optional (cfg.later != null) cfg.later
+      ++ lib.optional cfg.workspaceControl (pkgs.linkFarm "mcmonadctl" [
+        { name = "bin/mcmonadctl"; path = "${flakePkgs.mcmonad}/bin/mcmonadctl"; }
+      ]);
 
     home.file.".config/mcmonad/mcmonad.hs" = lib.mkIf (mcmonadHsFile != null) mcmonadHsFile;
     home.file.".config/mcmonad" = lib.mkIf configIsDir {
@@ -373,6 +382,7 @@ in
           "--daemon"
         ];
         KeepAlive = true;
+        EnvironmentVariables.MCMONAD_WORKSPACE_CONTROL = if cfg.workspaceControl then "1" else "0";
         RunAtLoad = true;
         StandardOutPath = "${homeDir}/Library/Logs/mcmonad-launcher.log";
         StandardErrorPath = "${homeDir}/Library/Logs/mcmonad-launcher.log";

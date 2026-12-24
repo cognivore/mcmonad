@@ -50,6 +50,8 @@ final class LinkRouter {
 
     init(send: @escaping (IPCEvent) -> Void) { self.send = send }
 
+    func showPlacement(_ text: String) { notice.show(text) }
+
     // MARK: - Setting up
 
     func setBrowsers(_ ids: [String]) {

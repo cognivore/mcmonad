@@ -32,6 +32,10 @@ final class SocketServer {
         }
 
         // Remove stale socket
+        guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
+            logger.error("Core socket path is too long. No brain listener was started.")
+            return
+        }
         unlink(path)
 
         // Create socket
@@ -62,7 +66,7 @@ final class SocketServer {
             return
         }
 
-        guard listen(fd, 1) == 0 else {
+        guard chmod(path, 0o600) == 0, listen(fd, 1) == 0 else {
             logger.error("Failed to listen on socket: \(String(cString: strerror(errno)))")
             close(fd)
             return
@@ -81,6 +85,10 @@ final class SocketServer {
                     if errno == EINTR { continue }
                     logger.error("Accept failed: \(String(cString: strerror(errno)))")
                     return
+                }
+                guard sameUser(clientFd) else {
+                    close(clientFd)
+                    continue
                 }
                 logger.info("Client connected")
                 // A brain that stops reading must not stop the daemon:

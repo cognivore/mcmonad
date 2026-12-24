@@ -1,5 +1,4 @@
-// Compiled with LinkRequest.swift and LinkNoticeText.swift and run by the Nix
-// package checkPhase.
+// Run by the Nix package checkPhase.
 import Foundation
 
 @main
@@ -44,6 +43,53 @@ enum LinkChecks {
         precondition(!echo(7, borrowing: false, settling: true, front: 7))
         precondition(!echo(3, borrowing: true, settling: true, front: 7))
         precondition(!echo(7, borrowing: false, settling: false, front: 3))
-        print("Link checks passed")
+        try checkControl()
+        print("Link and workspace-control checks passed")
+    }
+
+    static func checkControl() throws {
+        var ends: [Int32] = [-1, -1]
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)
+        defer { ends.forEach { close($0) } }
+        let control = WorkspaceControl()
+        func error(_ data: Data) -> String? {
+            (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        }
+        let request = Data(#"["v1","shift","11","101","1","o8"]"#.utf8)
+        for invalid in [Data(#"{"senderPids":[41],"from":"fake"}"#.utf8),
+                        Data(#"["v1","view",42]"#.utf8), Data(repeating: 65, count: 4097)] {
+            let result = control.query(invalid, fd: ends[0]) { _ in preconditionFailure("Invalid request reached the brain") }
+            precondition(error(result) == "InvalidRequest")
+        }
+        let denied = control.query(request, fd: -1) { _ in preconditionFailure("Unverified caller reached the brain") }
+        precondition(error(denied) == "UnverifiedPeer")
+
+        var expired: UUID?
+        let late = control.query(request, fd: ends[0], timeout: .milliseconds(0)) {
+            guard case .workspaceRequest(let id, _, _, _) = $0 else { preconditionFailure("Wrong event") }
+            expired = id
+        }
+        precondition(error(late) == "Unconfirmed")
+        let reply = #"{"version":1,"ok":true}"#
+        let result = control.query(request, fd: ends[0]) { event in
+            guard case .workspaceRequest(let id, _, let pids, let args) = event else { preconditionFailure("Wrong event") }
+            precondition(args == ["v1", "shift", "11", "101", "1", "o8"])
+            precondition(pids.first == getpid())
+            precondition(control.deliver(expired!, reply: reply, from: "x", workspace: "fake") == nil)
+            let notice = control.deliver(id, reply: reply, from: "w", workspace: "o8")
+            precondition(notice?.hasSuffix(" (w) -> o8") == true && notice?.contains("/") == false)
+            precondition(control.deliver(id, reply: reply, from: "x", workspace: "fake") == nil)
+        }
+        precondition(result == Data(reply.utf8))
+        let requestID = UUID()
+        let wire = try JSONEncoder().encode(IPCEvent.workspaceRequest(id: requestID, issued: 12, senderPids: [19], args: ["v1", "status"]))
+        let fields = try JSONSerialization.jsonObject(with: wire) as? [String: Any]
+        precondition(fields?["event"] as? String == "workspace-request")
+        precondition(fields?["senderPids"] as? [Int] == [19])
+        precondition(fields?["args"] as? [String] == ["v1", "status"])
+        let response = Data(#"{"cmd":"workspace-reply","id":"\#(requestID.uuidString)","reply":"{}","from":null,"workspace":"o8"}"#.utf8)
+        guard case .workspaceReply(let id, let payload, nil, "o8") = try JSONDecoder().decode(IPCCommand.self, from: response)
+        else { preconditionFailure("The control reply lost its notice or correlation id") }
+        precondition(id == requestID && payload == "{}")
     }
 }

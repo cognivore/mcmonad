@@ -41,6 +41,7 @@ final class CommandExecutor {
 
     /// Links on their way to the browser (`set-link-browsers`, `open-link`).
     var linkRouter: LinkRouter?
+    var workspaceControl: WorkspaceControl?
 
     private let spaceReveal = SpaceReveal()
     private let encoder = JSONEncoder()
@@ -101,6 +102,10 @@ final class CommandExecutor {
             linkRouter?.setBrowsers(bundleIds)
         case .openLink(let id, let window, let quiet, let from, let workspace):
             linkRouter?.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
+        case .workspaceReply(let id, let reply, let from, let workspace):
+            if let text = workspaceControl?.deliver(id, reply: reply, from: from, workspace: workspace) {
+                linkRouter?.showPlacement(text)
+            }
         case .ignoredAttributionReply(let screenFrame, let windowIds):
             IgnoredAttributionWaiters.shared.deliver(screenFrame: screenFrame, windowIds: windowIds)
         }

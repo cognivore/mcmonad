@@ -61,6 +61,13 @@ kill $(pgrep -f mcmonad)
 
 ## User guide
 
+_AI-assisted update to the workspace-control paragraph by GPT-6.
+The harness did not expose reasoning effort._
+
+For local automation, `mcmonadctl status` lists the workspaces and managed
+windows. Enable `services.mcmonad.workspaceControl` first. See
+`docs/workspace-control.md` for the commands, permissions and draft API.
+
 ### Before you start
 
 **Unmap Option+Space.** macOS binds Option+Space to input source switching by default. McMonad uses Option as the mod key (a la xmonad's mod1), so Option+Space is `NextLayout`. Go to System Settings > Keyboard > Keyboard Shortcuts > Input Sources and disable it. You will not regret this.

@@ -67,13 +67,13 @@ final class IgnoredAttributionWaiters: @unchecked Sendable {
     }
 }
 
-/// One-shot, read-only queries against the latest cached `OverlaySnapshot` —
-/// e.g. "which windows are on the workspace currently shown on this screen".
+/// One-shot snapshot queries, link handoffs and workspace control calls.
 /// Unlike `SocketServer` (the persistent brain<->core channel, deliberately
 /// single-client), each connection here is a single request/response that
 /// then closes, so many independent short-lived clients can be served
 /// without contending with each other.
 final class QueryServer {
+    let control = WorkspaceControl()
     let path: String
     private let snapshotBox: SnapshotBox
     private let socketServer: SocketServer
@@ -100,6 +100,10 @@ final class QueryServer {
             return
         }
 
+        guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
+            logger.error("Query socket path is too long. No query listener was started.")
+            return
+        }
         unlink(path)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -131,7 +135,7 @@ final class QueryServer {
 
         // Backlog > 1: connections here are short-lived (one request, one
         // response, close), so a few can queue briefly without blocking.
-        guard listen(fd, 8) == 0 else {
+        guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
             logger.error("Failed to listen on query socket: \(String(cString: strerror(errno)))")
             close(fd)
             return
@@ -142,6 +146,8 @@ final class QueryServer {
         let box = snapshotBox
         let server = socketServer
         let openLink = onOpenLink
+        let control = self.control
+        let clients = DispatchSemaphore(value: 12)
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let clientFd = accept(fd, nil, nil)
@@ -150,10 +156,14 @@ final class QueryServer {
                     logger.error("Query accept failed: \(String(cString: strerror(errno)))")
                     return
                 }
-                // Each client is handled on its own task so a slow or stuck
-                // one can't block others from connecting.
+                guard sameUser(clientFd), clients.wait(timeout: .now()) == .success else {
+                    close(clientFd)
+                    continue
+                }
                 DispatchQueue.global(qos: .userInitiated).async {
-                    QueryServer.handleClient(clientFd, snapshotBox: box, socketServer: server, openLink: openLink)
+                    defer { clients.signal() }
+                    QueryServer.handleClient(clientFd, snapshotBox: box, socketServer: server,
+                                             openLink: openLink, control: control)
                 }
             }
         }
@@ -161,34 +171,53 @@ final class QueryServer {
 
     private static func handleClient(
         _ clientFd: Int32, snapshotBox: SnapshotBox, socketServer: SocketServer,
-        openLink: (@MainActor (WebLink, [Int32]) -> Bool)?
+        openLink: (@MainActor (WebLink, [Int32]) -> Bool)?, control: WorkspaceControl
     ) {
         let handle = FileHandle(fileDescriptor: clientFd, closeOnDealloc: true)
         defer { try? handle.close() }
+        var writeLimit = timeval(tv_sec: 1, tv_usec: 0)
+        var on: Int32 = 1
+        guard setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &writeLimit, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
+        else { return }
 
         var buffer = Data()
         let newline = UInt8(0x0A)
+        let deadline = DispatchTime.now() + .seconds(1)
 
         while true {
             var pollFd = pollfd(fd: clientFd, events: Int16(POLLIN), revents: 0)
-            // 1s timeout — a slow or misbehaving client shouldn't hold a
-            // thread forever.
-            let ret = poll(&pollFd, 1, 1000)
+            let now = DispatchTime.now()
+            guard now < deadline else { return }
+            let millis = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
+            let ret = poll(&pollFd, 1, Int32(millis))
             if ret <= 0 { return }
             if pollFd.revents & Int16(POLLHUP) != 0 || pollFd.revents & Int16(POLLERR) != 0 { return }
 
             var buf = [UInt8](repeating: 0, count: 4096)
             let n = Darwin.read(clientFd, &buf, buf.count)
             if n <= 0 { return }
+            let start = buffer.endIndex
             buffer.append(contentsOf: buf[0..<n])
 
-            guard let newlineIndex = buffer.firstIndex(of: newline) else {
+            guard let newlineIndex = buffer[start...].firstIndex(of: newline) else {
                 // A request is one short JSON object; a client that sends
                 // this much without a newline is not asking anything.
                 if buffer.count > 64 * 1024 { return }
                 continue
             }
+            guard newlineIndex <= 64 * 1024 else { return }
             let lineData = Data(buffer[buffer.startIndex..<newlineIndex])
+            // Only arrays are control requests. Existing object messages
+            // cannot turn into effects through an extra JSON field.
+            if lineData.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5B {
+                var payload = control.query(lineData, fd: clientFd) { event in
+                    Task { @MainActor in socketServer.send(event) }
+                }
+                payload.append(newline)
+                try? handle.write(contentsOf: payload)
+                return
+            }
             if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: lineData) {
                 let accepted = offer(request, to: openLink)
                 guard var payload = try? JSONEncoder().encode(OpenLinkResponse(accepted: accepted)) else { return }

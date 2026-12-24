@@ -334,6 +334,7 @@ enum IPCEvent: Encodable, Sendable {
     /// A program opened a link. The brain answers with `openLink` and the
     /// same id; the link itself stays here.
     case linkOpened(id: Int, senderPids: [Int32], lastUsed: (windowId: UInt32, pid: Int32)?, retarget: Bool)
+    case workspaceRequest(id: UUID, issued: TimeInterval, senderPids: [Int32], args: [String])
     case menuToggleDebug
     case menuFocusWindow(windowId: UInt32, pid: Int32)
     case menuViewWorkspace(tag: String)
@@ -422,6 +423,12 @@ enum IPCEvent: Encodable, Sendable {
                 try container.encode(lastUsed.windowId, forKey: .windowId)
                 try container.encode(lastUsed.pid, forKey: .pid)
             }
+        case .workspaceRequest(let id, let issued, let pids, let args):
+            try container.encode("workspace-request", forKey: .event)
+            try container.encode(id, forKey: .id)
+            try container.encode(issued, forKey: .issued)
+            try container.encode(pids, forKey: .senderPids)
+            try container.encode(args, forKey: .args)
         case .menuToggleDebug:
             try container.encode("menu-toggle-debug", forKey: .event)
         case .menuFocusWindow(let windowId, let pid):
@@ -504,6 +511,7 @@ enum IPCCommand: Decodable, Sendable {
     /// The brain's answer to `linkOpened`: the window to open it in, whether
     /// to leave the user's view alone, and the workspaces to name if so.
     case openLink(id: Int, window: (windowId: UInt32, pid: Int32)?, quiet: Bool, from: String?, workspace: String?)
+    case workspaceReply(id: UUID, reply: String, from: String?, workspace: String?)
     /// The brain's answer to an `ignoredAttributionQuery`: the ignored windows
     /// whose home screen is the one nearest `screenFrame`.
     case ignoredAttributionReply(screenFrame: CGRect, windowIds: [UInt32])
@@ -529,6 +537,7 @@ enum IPCCommand: Decodable, Sendable {
         case setOcrIndex = "set-ocr-index"
         case setLinkBrowsers = "set-link-browsers"
         case openLink = "open-link"
+        case workspaceReply = "workspace-reply"
         case ignoredAttributionReply = "ignored-attribution-reply"
     }
 
@@ -602,6 +611,11 @@ enum IPCCommand: Decodable, Sendable {
                              quiet: try container.decode(Bool.self, forKey: .quiet),
                              from: try container.decodeIfPresent(String.self, forKey: .from),
                              workspace: try container.decodeIfPresent(String.self, forKey: .workspace))
+        case .workspaceReply:
+            self = .workspaceReply(id: try container.decode(UUID.self, forKey: .id),
+                                   reply: try container.decode(String.self, forKey: .reply),
+                                   from: try container.decodeIfPresent(String.self, forKey: .from),
+                                   workspace: try container.decodeIfPresent(String.self, forKey: .workspace))
         case .ignoredAttributionReply:
             let frame = try container.decode(FlatRect.self, forKey: .screenFrame).cgRect
             let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
@@ -665,6 +679,9 @@ private struct DynamicCodingKey: CodingKey {
     static let windows = DynamicCodingKey(stringValue: "windows")!
     static let bundleIds = DynamicCodingKey(stringValue: "bundleIds")!
     static let senderPids = DynamicCodingKey(stringValue: "senderPids")!
+    static let issued = DynamicCodingKey(stringValue: "issued")!
+    static let args = DynamicCodingKey(stringValue: "args")!
+    static let reply = DynamicCodingKey(stringValue: "reply")!
     static let retarget = DynamicCodingKey(stringValue: "retarget")!
     static let quiet = DynamicCodingKey(stringValue: "quiet")!
     static let from = DynamicCodingKey(stringValue: "from")!

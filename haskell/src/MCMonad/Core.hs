@@ -684,6 +684,7 @@ data MState = MState
 -- layout type, but the connection and resolved config are always present.
 data MConf = MConf
     { connection     :: !Connection
+    , workspaceControlEnabled :: !Bool
     , layoutDefault  :: !Text
     , latestSnapshot :: !(IORef (Maybe StateSnapshot))
       -- ^ Mirror of the most recent complete state, refreshed on every

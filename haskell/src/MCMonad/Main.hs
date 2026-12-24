@@ -26,6 +26,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Affinity (placeForRoles)
 import MCMonad.Config
+import qualified MCMonad.Control as Control
 import MCMonad.Core
 import MCMonad.Debug (toggleDebugOverlays, setDebugOverlays)
 import MCMonad.IPC
@@ -137,7 +138,9 @@ launch cfg = do
 
     snapRef  <- newIORef Nothing
     armedRef <- newIORef False
+    control <- (== Just "1") <$> lookupEnv "MCMONAD_WORKSPACE_CONTROL"
     let mconf = MConf { connection     = conn
+                      , workspaceControlEnabled = control
                       , layoutDefault  = T.pack (show (layoutHook cfg))
                       , latestSnapshot = snapRef
                       , saveArmed      = armedRef
@@ -829,6 +832,33 @@ handleEvent debug cfg hotkeyIdMap evt = do
                                      ++ W.hidden ws)
             journalJumped label workspace
             when (workspace `elem` allTags) $ revealing $ viewWorkspace workspace
+
+        WorkspaceRequest ident issued senders request -> do
+            let failed e = WorkspaceReply ident Nothing (Control.Failed e)
+            enabled <- asks workspaceControlEnabled
+            now <- io nowEpoch
+            ws <- gets windowset
+            pinned <- gets sticky
+            let decision
+                    | not enabled = Left Control.Disabled
+                    | not (issued <= now && now - issued <= 2) = Left Control.Expired
+                    | otherwise = request >>= \r -> Control.plan r pinned ws
+            reply <- case decision of
+                Left e -> pure (failed e)
+                Right Nothing -> pure (WorkspaceReply ident Nothing (Control.Confirmed (Control.snapshot ws)))
+                Right (Just change) -> userCodeDef (failed Control.Unconfirmed) $ do
+                    let from = senderWorkspace senders ws
+                        to = Control.destination change
+                        notice | from == Just to = Nothing
+                               | otherwise = Just (LinkNotice from (Just to))
+                    revealing $ case change of
+                        Control.Select tag -> viewWorkspace tag
+                        Control.Move w tag -> windows (W.shiftWin tag w)
+                    after <- gets windowset
+                    pure $ if Control.observed change after
+                        then WorkspaceReply ident notice (Control.Confirmed (Control.snapshot after))
+                        else failed Control.Unconfirmed
+            withConnection $ \conn -> io $ sendCommand conn reply
 
         LinkOpened ident senders lastUsed retarget -> do
             ws    <- gets windowset

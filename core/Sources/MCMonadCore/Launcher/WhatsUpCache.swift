@@ -120,7 +120,8 @@ final class WhatsUpCache {
          preferences: UserDefaults = .standard, runner: any AskRunning,
          now: @escaping @Sendable () -> MonitoringBurst.Instant = { .now },
          sleepUntil: @escaping @MainActor (MonitoringBurst.Instant) async throws -> Void = {
-             try await Task.sleep(until: $0, clock: .continuous)
+             // Revoke an active call promptly, even if nobody reads the cache at expiry.
+             try await Task.sleep(until: $0, tolerance: .zero, clock: .continuous)
          },
          wait: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.text = text

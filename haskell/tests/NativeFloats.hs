@@ -124,4 +124,28 @@ replay brain = do
     create 34 303 whole True
     expect "A popup given back" (tiles ++ [(34, popup)])
 
-    putStrLn "Native float replay passed: kept frame, sunk popup, popup replaced by a window, fullscreen round trip."
+    -- Ghostty occasionally starts with an enabled zoom button but no
+    -- fullscreen button, even on the last adoption read. Its terminal
+    -- belongs beside the other tile. Its panels still keep their frames.
+    view "r1" >> expect "Leaving the tiles" []
+    create 35 305 whole True
+    expect "Opening a terminal" [(35, whole)]
+    let panel bundle w role dialog fixed = event brain "window-created"
+            [ "windowId" .= (w :: Int), "pid" .= (306 :: Int), "frame" .= frameOf popup
+            , "bundleId" .= (bundle :: Text), "subrole" .= (role :: Text)
+            , "isDialog" .= (dialog :: Bool), "isFixedSize" .= (fixed :: Bool)
+            , "hasFullscreenButton" .= False ]
+        ghostty = panel "com.mitchellh.ghostty"
+        pair = zip [36,35] (map snd tiles)
+    ghostty 36 "AXStandardWindow" False False
+    expect "A second terminal without a fullscreen button" pair
+    ghostty 37 "AXDialog" True False
+    expect "A terminal dialog" (pair ++ [(37,popup)])
+    ghostty 38 "AXStandardWindow" False True
+    expect "A fixed-size terminal panel" (pair ++ [(38,popup)])
+    ghostty 39 "AXFloatingWindow" False False
+    expect "A floating terminal panel" (pair ++ [(39,popup)])
+    panel "com.apple.systempreferences" 40 "AXStandardWindow" False False
+    expect "System Settings without a fullscreen button" (pair ++ [(40,popup)])
+
+    putStrLn "Native float replay passed: popup lifecycle, fullscreen round trip, terminal and panels."

@@ -31,7 +31,7 @@ import MCMonad.Operations
     , chooseOriginTag, unmanagedOriginTTL
     , freshReclaim, pruneReclaims, reclaimOriginTTL, reclaimOriginCap
     , placeManaged, windowsToPark, raiseOrder, stillNative
-    , screenAt, rectOverlapArea, crossedScreenTag
+    , screenAt, rectOverlapArea, crossedScreenTag, nativeFrameOn
     , RepairStep(..), repairStep, maxRepairAttempts
     , attributeIgnoredWindows
     , replaceWindowIdentity
@@ -1941,6 +1941,32 @@ prop_screenAt_picks_max_overlap ss (SD r) =
         best = overlapWith (screenAt r ss)
     in all (\scr -> overlapWith scr <= best) (W.current ss : W.visible ss)
 
+-- A popup small enough for either screen should fit its destination even
+-- when it started at the far edge of a larger or differently aligned one.
+prop_nativeFrameOn :: Property
+prop_nativeFrameOn = forAll displays $ \(source, dest) ->
+    forAll (popup source) $ \r ->
+        let ws = W.new 0 ["a","b"] [SD source, SD dest] :: TestStackSet
+            moved = nativeFrameOn ws dest r
+        in conjoin
+            [ nativeFrameOn ws source r === r
+            , nativeFrameOn ws dest moved === moved
+            , (rect_w moved, rect_h moved) === (rect_w r, rect_h r)
+            , rectOverlapArea moved dest === rect_w r * rect_h r ]
+  where
+    displays = do
+        small <- elements [ Rectangle (-1200) 140 1200 800, Rectangle 1920 (-90) 1200 800
+                          , Rectangle 160 (-800) 1200 800, Rectangle 600 1080 1200 800 ]
+        let big = Rectangle 0 0 1920 1080
+        elements [(big, small), (small, big)]
+    popup screen = do
+        w <- points 1200
+        h <- points 800
+        x <- chooseInt (0, round (rect_w screen - w))
+        y <- chooseInt (0, round (rect_h screen - h))
+        pure (Rectangle (rect_x screen + fromIntegral x) (rect_y screen + fromIntegral y) w h)
+    points n = fromIntegral <$> chooseInt (50, n)
+
 -- A window already on the screen a frame lands on is not reassigned. Only
 -- screens that overlap no other screen are used, since physical displays
 -- do not overlap.
@@ -2184,6 +2210,7 @@ allProperties =
     , ("overlap area is non-negative",                property prop_rectOverlapArea_nonnegative)
     , ("overlap area of adjacent rects is zero",      property prop_rectOverlapArea_adjacent_is_zero)
     , ("screenAt picks the greatest overlap",         property prop_screenAt_picks_max_overlap)
+    , ("native float moves once and keeps its size", prop_nativeFrameOn)
     , ("crossed: same screen is no reassignment",     property prop_crossedScreenTag_same_screen_is_nothing)
     , ("crossed: unmanaged window is no reassignment", property prop_crossedScreenTag_nonmember_is_nothing)
     , ("crossed: drop on other screen reassigns",     property prop_crossedScreenTag_moves_to_other_screen)

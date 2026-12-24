@@ -13,6 +13,7 @@ module MCMonad.Operations
     , repairStep
     , maxRepairAttempts
     , frameIsParked
+    , nativeFrameOn
     , parkRetry
     , maxParkRetries
     , attributeIgnoredWindows
@@ -151,7 +152,11 @@ import MCMonad.Persistence
 -- | Apply a pure transformation to the 'WindowSet', then synchronise
 -- all visible state with the Swift daemon.
 windows :: (WindowSet -> WindowSet) -> M ()
-windows f = do
+windows = syncWindows Nothing
+
+-- A repair may need to repeat a native move that is normally sent once.
+syncWindows :: Maybe (WindowRef, Rectangle) -> (WindowSet -> WindowSet) -> M ()
+syncWindows retry f = do
     old <- gets windowset
     stickySet <- gets sticky
 
@@ -234,7 +239,8 @@ windows f = do
     --    Only fire when the visible set actually changed, so pure
     --    focus-follows-mouse churn doesn't re-issue hides on every event.
     --    Sent later, in step 6, after the new frames.
-    let visibleChanged = S.fromList newVisible /= prevMapped
+    let visibleSet = S.fromList newVisible
+        visibleChanged = visibleSet /= prevMapped
         toHide = filter (\w -> w `notElem` newVisible && not (S.member w stickySet))
                         (allManagedWindows currentAfterSticky)
     io $ logTS $ "WINDOWS: visibleChanged=" ++ show visibleChanged
@@ -294,23 +300,30 @@ windows f = do
                               && not (M.member w (W.floating currentAfterSticky)))
                           (allManagedWindows currentAfterSticky)
 
-    -- 5. Resolve floating window positions. Native floats (doFloatNative)
-    --    are excluded: mcmonad never writes a frame for them, so there's
-    --    nothing here to resolve on their behalf.
+    -- 5. A native float is placed only on show or a change of display.
+    --    Both displays can be visible through a shift. In that case
+    --    'toShow' alone would leave the window on its old screen.
     currentWS <- gets windowset
+    moving <- gets movingNatives
     let floatRects = filter (\(w, _) -> not (M.member w natives)) (resolveFloating currentWS)
+        placements =
+            [ (w, saved, nativeFrameOn currentWS (screenRect (W.screenDetail scr)) saved)
+            | scr <- screensOf currentWS
+            , w <- W.integrate' (W.stack (W.workspace scr))
+            , Just saved <- [M.lookup w natives] ]
+        inFlight = S.fromList
+            [w | (w, saved, target) <- placements, saved /= target || S.member w moving]
+        restoredNatives =
+            [ (w, target) | (w, saved, target) <- placements
+            , S.notMember w prevMapped || saved /= target
+              || (S.member w moving && retry == Just (w, target)) ]
+    modify $ \s -> s { nativeFloats = M.union (M.fromList restoredNatives) natives
+                     , movingNatives = inFlight }
 
     -- 6. Send frame assignments, then show/hide. Placing (and raising)
     --    the incoming windows before parking the outgoing ones avoids a
-    --    gap where neither covers the screen. Native floats that just
-    --    became visible are a special case: 'executeShowWindows' is a
-    --    no-op by design (it counts on the SetFrames that normally
-    --    follows), but step 5 deliberately excludes natives from
-    --    'floatRects' -- so without this, one would stay stuck at
-    --    wherever 'HideWindows' parked it. Restore it to its own last
-    --    known frame instead of a layout-computed one.
-    let restoredNatives = [ (w, r) | w <- toShow, Just r <- [M.lookup w natives] ]
-        allPositions = allRects ++ floatRects
+    --    gap where neither covers the screen.
+    let allPositions = allRects ++ floatRects
         frames = map toFrameAssignment (allPositions ++ restoredNatives)
     io $ logTS $ "FRAMES: " ++ show [(wrWindowId w, rect_x r, rect_y r, rect_w r, rect_h r) | (w, r) <- allPositions]
     unless (null frames) $ do
@@ -404,7 +417,7 @@ windows f = do
                 Nothing -> return ()
 
     -- 10. Update mapped set
-    modify $ \s -> s { mapped = S.fromList newVisible }
+    modify $ \s -> s { mapped = visibleSet }
 
     -- 10b. Push overlay/menu snapshot to mcmonad-core. Carries the
     --      full workspace tree (visible + hidden), each window's
@@ -576,7 +589,7 @@ repairFrame wid pid want actual = do
                        ++ show attempts ++ " attempt(s); giving up"
         RepairResend -> do
             io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
-            windows id
+            syncWindows (Just (WindowRef wid pid, want)) id
             -- 'windows' clears any tracking entry for a window it just sent
             -- a frame for, so the attempt count is kept *after* it runs,
             -- not before, or it would be wiped by the very call that
@@ -616,6 +629,18 @@ repairStep want actual attempts
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.
 toFrameAssignment :: (WindowRef, Rectangle) -> FrameAssignment
 toFrameAssignment (wr, rect) = FrameAssignment (wrWindowId wr) (wrPid wr) rect
+
+-- | Keep the application's size and the offset from its old display's
+-- origin, clamping the offset if the destination is smaller. On the same
+-- display, keep even a partly off-screen position the user chose. A saved
+-- frame stranded off the display union after unplugging is brought back.
+nativeFrameOn :: W.StackSet String l a ScreenId ScreenDetail -> Rectangle -> Rectangle -> Rectangle
+nativeFrameOn ws dest r
+    | source == dest && not (frameIsParked [source] r) = r
+    | otherwise = r { rect_x = translate rect_x rect_w, rect_y = translate rect_y rect_h }
+  where
+    source = screenRect (W.screenDetail (screenAt r ws))
+    translate pos size = pos dest + max 0 (min (size dest - size r) (pos r - pos source))
 
 -- | Resolve floating window positions. Converts RationalRect (0..1 fractions)
 -- to absolute screen coordinates based on the screen the window is on.

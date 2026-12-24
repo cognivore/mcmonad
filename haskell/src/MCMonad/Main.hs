@@ -179,6 +179,7 @@ launch cfg = do
                        , frameRepairs = Map.empty
                        , parkRetries = Map.empty
                        , nativeFloats = seNativeFloats (rsExtras restored)
+                       , movingNatives = Set.empty
                        , lastSaveAt = Nothing
                        , timers = rsTimers restored
                        , nextTimerId = rsNextTimerId restored
@@ -633,9 +634,11 @@ handleEvent debug cfg hotkeyIdMap evt = do
             ws <- gets windowset
             mappedSet <- gets mapped
             natives <- gets nativeFloats
+            moving <- gets movingNatives
+            let parked = frameIsParked (map (screenRect . W.screenDetail) (W.screens ws)) rect
             case findByWindowId wid (W.allWindows ws) of
                 Just wref | not (Set.member wref mappedSet)
-                          , not (frameIsParked (map (screenRect . W.screenDetail) (W.screens ws)) rect)
+                          , not parked
                     -> do
                         now <- io getCurrentTime
                         asked <- gets (Map.lookup wref . parkRetries)
@@ -644,21 +647,17 @@ handleEvent debug cfg hotkeyIdMap evt = do
                             reassertHiddenWindows
                 Just wref | Set.member wref mappedSet
                           , Map.member wref natives
+                          , not parked
+                          , let crossed = crossedScreenTag wref rect ws
+                          , Set.notMember wref moving || crossed == Nothing
                     -> do
-                        -- Native floats never get a SetFrames from us, so
-                        -- this is the only record of where it actually is
-                        -- -- used to restore it on the next show (see
-                        -- 'nativeFloats').
+                        -- Ignore a delayed park or the old display's frame
+                        -- during a move. Otherwise remember the app's own
+                        -- position and follow title-bar drags across screens.
                         modify $ \s -> s
-                            { nativeFloats = Map.insert wref rect (nativeFloats s) }
-                        -- A native float is a real native window: the user
-                        -- drags it by its own title bar, no Option held, so
-                        -- 'WindowDragCompleted' (Option-drag only) never
-                        -- fires for it. This is the only signal that it
-                        -- landed on another screen -- reassign it to that
-                        -- screen's current workspace so it isn't left a
-                        -- member of a workspace it's no longer visually on.
-                        whenJust (crossedScreenTag wref rect ws) $ \dropTag ->
+                            { nativeFloats = Map.insert wref rect (nativeFloats s)
+                            , movingNatives = Set.delete wref (movingNatives s) }
+                        whenJust crossed $ \dropTag ->
                             windows (W.shiftWin dropTag wref)
                 _   -> return ()
 
@@ -682,6 +681,9 @@ handleEvent debug cfg hotkeyIdMap evt = do
                     ry = toRational ((rect_y rect - rect_y screenR) / rect_h screenR)
                     rw = toRational (rect_w rect / rect_w screenR)
                     rh = toRational (rect_h rect / rect_h screenR)
+                modify $ \s -> s
+                    { nativeFloats = Map.adjust (const rect) wr (nativeFloats s)
+                    , movingNatives = Set.delete wr (movingNatives s) }
                 windows (W.float wr (W.RationalRect rx ry rw rh) . W.shiftWin dropTag wr)
 
         FocusedWindowChanged wid pid -> do
@@ -757,6 +759,7 @@ handleEvent debug cfg hotkeyIdMap evt = do
             -- reasoning disarms 'emptyWorkspaceGuardUntil': an actual
             -- click always wins over the extra scrutiny it adds.
             modify $ \s -> s { focusIntent = Nothing, emptyWorkspaceGuardUntil = Nothing
+                             , movingNatives = Set.empty
                              , suppressFrontAppUntil = Nothing, pendingWorkspaceFocus = Nothing }
 
         ScreensChanged scs ->

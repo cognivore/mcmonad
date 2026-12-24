@@ -555,20 +555,19 @@ data MState = MState
       -- window; removed in 'MCMonad.Operations.unmanage'.
     , nativeFloats     :: !(Map.Map WindowRef Rectangle)
       -- ^ Windows placed via 'MCMonad.ManageHook.doFloatNative', each with
-      -- its last known on-screen frame. They are real 'windowset' \/
-      -- @W.floating@ members (so they get a home workspace and park \/
-      -- show with it like any other managed window), but
-      -- 'MCMonad.Operations.windows' skips them when building frame
-      -- assignments, so mcmonad never writes a position or size for one —
-      -- unlike plain 'MCMonad.ManageHook.doFloat', which does. The one
-      -- exception is bringing one back from the park corner, where the
-      -- frame sent is the one recorded here.
+      -- its last on-screen frame. A native float is placed only on show
+      -- or when its workspace takes it to another display. Its size
+      -- belongs to the application.
       --
       -- Added by 'doFloatNative' itself, with the frame the window had
       -- then, and kept current from live 'MCMonad.IPC.WindowFrameChanged'
       -- events while the window is mapped. Every pass of
       -- 'MCMonad.Operations.windows' drops the entries whose window no
       -- longer floats ('MCMonad.Operations.stillNative').
+    , movingNatives    :: !(Set WindowRef)
+      -- ^ Native floats sent to another display. Until their first frame
+      -- there or a user click, a report from the old display is not a
+      -- title-bar drag. Only visible native floats can be in flight.
     , lastSaveAt       :: !(Maybe UTCTime)
       -- ^ Wall clock of the most recent 'MCMonad.Operations.saveStateIO'
       -- call. The 'windows' transition skips its post-mutation save when

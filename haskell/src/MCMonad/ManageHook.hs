@@ -181,10 +181,8 @@ doIgnore = Query $ do
     let wr = WindowRef (wiWindowId wi) (wiPid wi)
     return $ Endo $ W.delete' wr
 
--- | Like 'doFloat', but mcmonad never writes a frame for it — neither
--- when placing it nor on any later layout pass. The window's own
--- position and size stand. Still a normal managed window otherwise: it
--- gets a home workspace, and parks \/ shows with it like any other.
+-- | Float at the application's position and size. Restore that frame
+-- after parking, translating it if the workspace changed displays.
 doFloatNative :: ManageHook
 doFloatNative = Query $ do
     wi <- ask

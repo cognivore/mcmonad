@@ -70,6 +70,7 @@
                 Sources/MCMonadCore/Display/ScreenRoleMap.swift \
                 Sources/MCMonadCore/Index/TextSearch.swift \
                 Sources/MCMonadCore/Launcher/RecentUse.swift \
+                Sources/MCMonadCore/Launcher/NewWindowCommand.swift \
                 Sources/MCMonadCore/LogTimestamp.swift \
                 Sources/MCMonadCore/Launcher/AskProtocol.swift \
                 Sources/MCMonadCore/Launcher/AskReceipts.swift \

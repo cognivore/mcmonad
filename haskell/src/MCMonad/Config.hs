@@ -291,12 +291,17 @@ defaultKeys conf = Map.fromList $
     -- Opt+Shift+P: open the same launcher in window-search mode ("I lost
     -- Google Chrome" → type "chr" → Enter). Tab cycles modes either way.
     --
+    -- Ctrl+Opt+P: the same as Opt+P with a "!" already typed. "!chrome" opens
+    -- one more Chrome window on the current workspace, where "chrome" goes to
+    -- a window it already has.
+    --
     -- Opt+Cmd+Shift+J: jump to the workspace where the *currently active*
     -- window lives. Click a Dock icon, then press this to follow the app
     -- onto its (possibly off-screen) workspace. Keeps the Command in its
     -- triad so it can't be hit by accident.
     , ((optionMask, kP), showSpotlight "command")
     , ((optionMask .|. shiftMask, kP), showSpotlight "window")
+    , ((controlMask .|. optionMask, kP), showSpotlight "new-window")
     , ((optionMask .|. commandMask .|. shiftMask, kJ), jumpToActiveWindow)
 
     ]

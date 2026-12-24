@@ -112,7 +112,8 @@ data Command
       -- event, reusing the menubar dropdown's focus path.
     | ShowSpotlight !String
       -- ^ Ask the daemon to open the Spotlight launcher in a given mode
-      -- (@"command"@ or @"window"@). Command mode runs the app launcher,
+      -- (@"command"@, @"window"@, @"later"@ or @"new-window"@; anything
+      -- else opens command mode). Command mode runs the app launcher,
       -- timer, and voice input entirely inside mcmonad-core; window mode
       -- behaves like 'ShowWindowPicker'. @Tab@ cycles modes once open.
       -- Window selection returns as a 'MenuFocusWindow' event; app launch

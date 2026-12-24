@@ -1,6 +1,7 @@
 import AppKit
 
 /// Small cards in the corner of the main screen saying where a link opened,
+/// or that an application has no new window to give,
 /// as wide as what they say.
 /// They take no clicks and no focus, and go by themselves.
 @MainActor

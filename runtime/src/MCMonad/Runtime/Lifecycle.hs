@@ -1,0 +1,246 @@
+-- | Manage window identities and the placement each can recover after
+-- a late enumeration, a Space transition or a destroy and recreate pair.
+module MCMonad.Runtime.Lifecycle
+    ( manage, manageSilent, restorePlacement, forgetPending, unmanage
+    , handleManagedReplacement
+    , unmanagedOriginTTL, chooseOriginTag
+    , reclaimOriginTTL, reclaimOriginCap, pruneReclaims, freshReclaim
+    ) where
+
+import Control.Applicative ((<|>))
+import Control.Monad (forM_, guard, unless, when)
+import Data.Int (Int32)
+import Data.List (sortBy)
+import qualified Data.Map.Strict as M
+import Data.Monoid (Endo(..))
+import Data.Ord (Down(..), comparing)
+import qualified Data.Set as S
+import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+import Data.Word (Word32)
+import qualified XMonad.StackSet as W
+
+import MCMonad.Core
+import MCMonad.IPC (WindowInfo(..), metadataFromInfo)
+import MCMonad.Kernel (canReplace, placeManaged, replaceWindowIdentity)
+import MCMonad.ManageHook (ManageHook, runManageHook)
+import MCMonad.Persistence (placementOf, placePending)
+import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
+import MCMonad.Runtime.StateFile (maybeSaveState)
+
+-- A browser can destroy its last normal window on entering native full
+-- screen and recreate it hours later. Remember only that process's last
+-- workspace, since surviving siblings make that inference ambiguous.
+unmanagedOriginTTL :: NominalDiffTime
+unmanagedOriginTTL = 4 * 3600
+
+unmanagedOriginCap :: Int
+unmanagedOriginCap = 64
+
+-- An exact window ID can return within a few two-second reconcile sweeps.
+-- Keep this interval short to limit the risk of mistaking a recycled ID.
+reclaimOriginTTL :: NominalDiffTime
+reclaimOriginTTL = 30
+
+reclaimOriginCap :: Int
+reclaimOriginCap = 256
+
+-- | Ignore a replacement's old workspace if the user has since removed it.
+chooseOriginTag
+    :: UTCTime
+    -> [String]
+    -> Int32
+    -> M.Map Int32 (String, UTCTime)
+    -> Maybe String
+chooseOriginTag now liveTags pid origins = do
+    (tag, at) <- M.lookup pid origins
+    guard (diffUTCTime now at <= unmanagedOriginTTL && tag `elem` liveTags)
+    return tag
+
+-- | What was recorded of this exact window when it left management, if
+-- that was recently enough to believe it is the same window back.
+freshReclaim :: Ord w => UTCTime -> w -> M.Map w (a, UTCTime) -> Maybe a
+freshReclaim now w reclaims = do
+    (a, at) <- M.lookup w reclaims
+    guard (diffUTCTime now at <= reclaimOriginTTL)
+    return a
+
+-- | Drop expired reclaim entries and enforce the size cap (newest kept).
+pruneReclaims
+    :: Ord w
+    => UTCTime
+    -> M.Map w (a, UTCTime)
+    -> M.Map w (a, UTCTime)
+pruneReclaims = pruneRecent reclaimOriginTTL reclaimOriginCap
+
+pruneOrigins
+    :: UTCTime
+    -> M.Map Int32 (String, UTCTime)
+    -> M.Map Int32 (String, UTCTime)
+pruneOrigins = pruneRecent unmanagedOriginTTL unmanagedOriginCap
+
+-- The two histories have different lifetimes and capacities. Both discard
+-- expired entries before selecting the newest survivors in stable order.
+pruneRecent
+    :: Ord k
+    => NominalDiffTime -> Int -> UTCTime
+    -> M.Map k (a, UTCTime) -> M.Map k (a, UTCTime)
+pruneRecent lifetime capacity now entries
+    | M.size fresh <= capacity = fresh
+    | otherwise = M.fromList
+        . take capacity
+        . sortBy (comparing (Down . snd . snd))
+        . M.toList $ fresh
+  where
+    fresh = M.filter (\(_, at) -> diffUTCTime now at <= lifetime) entries
+
+windowRef :: WindowInfo -> WindowRef
+windowRef wi = WindowRef (wiWindowId wi) (wiPid wi)
+
+-- | Route a replacement after the hook, so a first-placement rule cannot
+-- undo a later workspace choice made by the user.
+manage :: WindowInfo -> ManageHook -> M ()
+manage wi hook = do
+    let wr = windowRef wi
+    ws <- gets windowset
+    unless (W.member wr ws) $ do
+        Endo transform <- userCodeDef (Endo id) (runManageHook hook wi)
+        now <- io getCurrentTime
+        origins <- gets unmanagedOrigin
+        let allTags = map W.tag (W.workspaces ws)
+            originTag = chooseOriginTag now allTags (wiPid wi) origins
+            finalWs = placeManaged wr originTag transform ws
+        modify $ \s -> s
+            { windowMetadata  = M.insert wr (metadataFromInfo wi) (windowMetadata s)
+            , unmanagedOrigin = M.delete (wiPid wi) (unmanagedOrigin s)
+            }
+        recordIfIgnored wr finalWs
+        windows (const finalWs)
+        -- A window routed directly to a hidden workspace never enters the
+        -- visible set, so the display plan cannot infer it needs parking.
+        forM_ originTag $ \_ -> reassertHiddenWindows
+
+-- | Batch the initial enumeration without a relayout or replacement routing.
+manageSilent :: WindowInfo -> ManageHook -> M ()
+manageSilent wi hook = do
+    let wr = windowRef wi
+    ws <- gets windowset
+    unless (W.member wr ws) $ do
+        Endo transform <- userCodeDef (Endo id) (runManageHook hook wi)
+        let finalWs = placeManaged wr Nothing transform ws
+        modify $ \s -> s
+            { windowset = finalWs
+            , windowMetadata = M.insert wr (metadataFromInfo wi) (windowMetadata s)
+            }
+        recordIfIgnored wr finalWs
+
+-- Record an ignored window before publishing the first snapshot. The query
+-- service infers its workspace from the display where it currently sits.
+recordIfIgnored :: WindowRef -> WindowSet -> M ()
+recordIfIgnored wr finalWs =
+    unless (W.member wr finalWs) $ do
+        modify $ \s -> s { ignoredWindows = S.insert wr (ignoredWindows s) }
+        io $ logTS $ "IGNORED: added " ++ show wr
+
+-- | A pending restore takes priority over an exact reclaim. Consume both
+-- records on the first offer. Fall back to normal management if the
+-- recorded workspace no longer exists.
+restorePlacement :: WindowInfo -> M Bool
+restorePlacement wi = do
+    let wr = windowRef wi
+    now <- io getCurrentTime
+    pend <- gets (M.lookup wr . pendingRestore)
+    back <- gets (freshReclaim now wr . reclaimOrigin)
+    let known = fmap (\pw -> (pw, Nothing, "enumerated late; restored")) pend
+            <|> fmap (\d -> (dpPlace d, dpNative d, "was still there; returned")) back
+    ws <- gets windowset
+    modify $ \s -> s { pendingRestore = M.delete wr (pendingRestore s)
+                     , reclaimOrigin = M.delete wr (reclaimOrigin s) }
+    case known of
+        Just (pw, native, what)
+            | not (W.member wr ws)
+            , Just placed <- placePending wr pw ws -> do
+                modify $ \s -> s
+                    { windowMetadata = M.insert wr (metadataFromInfo wi)
+                                                   (windowMetadata s)
+                    , nativeFloats = maybe id (M.insert wr) native (nativeFloats s)
+                    -- If it was its process's last window, it is back and
+                    -- there is no replacement to route.
+                    , unmanagedOrigin = maybe id (const (M.delete (wiPid wi))) back (unmanagedOrigin s)
+                    }
+                io $ logTS $
+                    "mcmonad: window " ++ show (wiWindowId wi)
+                    ++ " (pid " ++ show (wiPid wi)
+                    ++ ") " ++ what ++ " to workspace " ++ pwTag pw
+                windows (const placed)
+                ws' <- gets windowset
+                unless (wr `elem` visibleScreenWindows ws') reassertHiddenWindows
+                return True
+        _ -> return False
+
+-- | Stop waiting for a destroyed ID. Save any change explicitly because
+-- this mutation bypasses 'windows' and pending placements are persisted.
+forgetPending :: Word32 -> M ()
+forgetPending wid = do
+    pend <- gets pendingRestore
+    let pend' = M.filterWithKey (\w _ -> wrWindowId w /= wid) pend
+    unless (M.size pend' == M.size pend) $ do
+        modify $ \s -> s { pendingRestore = pend' }
+        maybeSaveState
+
+-- | Remove a window from management. Called when a window is destroyed.
+unmanage :: WindowRef -> M ()
+unmanage w = do
+    ws <- gets windowset
+    -- Ignored windows still own metadata despite having no workspace.
+    wasIgnored <- gets (S.member w . ignoredWindows)
+    when wasIgnored $ do
+        modify $ \s -> s
+            { ignoredWindows = S.delete w (ignoredWindows s)
+            , windowMetadata = M.delete w (windowMetadata s)
+            }
+        io $ logTS $ "IGNORED: removed " ++ show w ++ " (destroyed)"
+    when (W.member w ws) $ do
+        now <- io getCurrentTime
+        when (W.peek ws == Just w) $
+            modify $ \s -> s { suppressFrontAppUntil = Just (armKillChurnSuppression now) }
+        let lastOfPid = not (any (\o -> o /= w && wrPid o == wrPid w)
+                                 (W.allWindows ws))
+        natives <- gets nativeFloats
+        forM_ (placementOf w ws) $ \place -> do
+            -- Reclaiming the exact ID also restores native geometry.
+            let !departed = Departed place (M.lookup w natives)
+            modify $ \s -> s
+                { reclaimOrigin =
+                    M.insert w (departed, now) (pruneReclaims now (reclaimOrigin s))
+                }
+            when lastOfPid $ modify $ \s -> s
+                { unmanagedOrigin =
+                    M.insert (wrPid w) (pwTag place, now)
+                             (pruneOrigins now (unmanagedOrigin s))
+                }
+        modify $ \s -> s
+            { sticky           = S.delete w (sticky s)
+            , scratchpads      = M.filter (/= w) (scratchpads s)
+            , windowMetadata   = M.delete w (windowMetadata s)
+            , parkRetries      = M.delete w (parkRetries s)
+            }
+        -- W.delete' would leave the dead window's floating entry behind.
+        windows (W.delete w)
+
+-- | The caller paired a single destroy and create from one process.
+-- Preserve the slot in one layout pass. A native float still needs its hook.
+handleManagedReplacement :: WindowRef -> WindowInfo -> M ()
+handleManagedReplacement old winfo = do
+    ws <- gets windowset
+    let new = windowRef winfo
+    isNative <- gets (M.member old . nativeFloats)
+    when (not isNative && canReplace ws old new) $ do
+        modify $ \s -> s
+            { sticky = if S.member old (sticky s)
+                           then S.insert new (S.delete old (sticky s))
+                           else sticky s
+            , scratchpads = M.map (\w -> if w == old then new else w) (scratchpads s)
+            , windowMetadata = M.insert new (metadataFromInfo winfo)
+                                   (M.delete old (windowMetadata s))
+            }
+        windows (replaceWindowIdentity old new)

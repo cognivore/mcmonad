@@ -24,6 +24,9 @@ library
     MCMonad.Runtime.Lines
     MCMonad.Runtime.Startup
     MCMonad.Runtime.Action
+    MCMonad.Runtime.Display
+    MCMonad.Runtime.Lifecycle
+    MCMonad.Runtime.Navigation
     MCMonad.Runtime.Profile
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile

@@ -20,16 +20,20 @@ fn main() {
         let loaded = home.join("agent-loaded");
         match args[0].as_str() {
             "print" if args[1].ends_with("/com.mcmonad.agent") && loaded.is_file() => (),
-            "print"
-                if args[1].ends_with("/org.nix-community.home.mcmonad") && home.join("hm").is_file() =>
-            {
+            "print" if args[1].ends_with("/org.nix-community.home.mcmonad") && home.join("hm").is_file() => {
                 ()
             }
             "print" => process::exit(113),
             "bootstrap" | "bootout" => {
+                if args[0] == "bootout" {
+                    assert_eq!(args[1], "--wait");
+                }
                 writeln!(append(&home.join("actions")), "{}", args.join("\t")).unwrap();
                 if home.join("ctl-failure").exists() {
                     process::exit(78);
+                }
+                if home.join("ctl-stalled").exists() {
+                    std::thread::sleep(Duration::from_secs(20));
                 }
                 if args[0] == "bootstrap" {
                     fs::write(loaded, "").unwrap();

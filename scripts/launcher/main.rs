@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,10 @@ macro_rules! log {
 }
 
 mod agent;
+#[path = "../build_id.rs"]
+pub mod build_id;
 mod darwin;
+mod installation;
 mod logs;
 use logs::rotate;
 
@@ -229,19 +232,21 @@ fn stop_core(
     Ok(())
 }
 
-fn reap(child: &mut Child, deadline: Instant) -> io::Result<()> {
-    while child.try_wait()?.is_none() {
+fn reap(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
         if Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Child required forced termination after five seconds",
+                "Child did not exit before the shutdown deadline and required forced termination",
             ));
         }
         sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -278,10 +283,10 @@ fn shutdown(
     }
     if let Some(waiter) = waiter {
         attempt("stop the sibling app", stop_core(waiter, identity, executable, deadline));
-        attempt("confirm the sibling app exited", reap(waiter, deadline));
+        attempt("confirm the sibling app exited", reap(waiter, deadline).map(drop));
     }
     if let Some(child) = brain {
-        attempt("confirm the brain exited cleanly", reap(child, deadline));
+        attempt("confirm the brain exited cleanly", reap(child, deadline).map(drop));
     }
     if errors.is_empty() {
         Ok(())
@@ -302,9 +307,9 @@ impl App {
             Err(TryLockError::Error(e)) => return Err(e),
         }
         darwin::listen()?;
-        let app =
-            path_var("MCMONAD_CORE_APP").unwrap_or_else(|| self.contents.join("../../MCMonadCore.app"));
+        let (installed, running) = self.installed()?;
         let minimal = self.contents.join("Resources/minimal").try_exists()?;
+        drop(installed);
         let core_log = logs.join(CORE_LOG);
         let keep = match env::var("MCMONAD_LOG_RETAIN_DAYS").unwrap_or_default().as_str() {
             "" => 2,
@@ -317,7 +322,8 @@ impl App {
         let mut core = Service::new("mcmonad-core");
         let mut brain = Service::new("mcmonad");
         let mut identity = None;
-        let mut executable_path = PathBuf::new();
+        let executable_path = running.bundle.join(CORE_EXE);
+        let mut paused = false;
         log!("Starting mcmonad-core and mcmonad (haskell)");
         while !darwin::stopping() {
             if Instant::now() >= next_rotation {
@@ -326,31 +332,42 @@ impl App {
                 }
                 next_rotation = Instant::now() + Duration::from_secs(60);
             }
-            core.ensure(Instant::now(), || {
-                let _installed = self.installation()?;
-                identity = None;
-                let bundle = app.canonicalize()?;
-                executable_path = bundle.join(CORE_EXE);
-                if !executable(&executable_path) {
-                    return Err(io::Error::other("The sibling app needs an executable mcmonad-core"));
+            match self.installed() {
+                Err(e) => {
+                    if !paused {
+                        log!("Waiting for a complete installation before starting any children. {e}");
+                    }
+                    paused = true;
                 }
-                // Create the log privately before open redirects the app.
-                append(&core_log)?;
-                Command::new(&self.open)
-                    .args(["-W", "--stdout"])
-                    .arg(&core_log)
-                    .arg("--stderr")
-                    .arg(&core_log)
-                    .arg(bundle)
-                    .stderr(append(&logs.join(LAUNCHER_LOG))?)
-                    .spawn()
-            });
-            brain.ensure(Instant::now(), || {
-                let _installed = self.installation()?;
-                let _configured = self.configuration(minimal)?;
-                let file = append(&logs.join(BRAIN_LOG))?;
-                self.brain(minimal)?.stdout(file.try_clone()?).stderr(file).spawn()
-            });
+                Ok((_guard, current)) => {
+                    if current != running {
+                        log!("Installed applications changed. Handing the new pair to launchd");
+                        break;
+                    }
+                    if paused {
+                        log!("Installation is ready. Resuming supervision");
+                        paused = false;
+                    }
+                    core.ensure(Instant::now(), || {
+                        identity = None;
+                        // Create the log privately before open redirects the app.
+                        append(&core_log)?;
+                        Command::new(&self.open)
+                            .args(["-W", "--stdout"])
+                            .arg(&core_log)
+                            .arg("--stderr")
+                            .arg(&core_log)
+                            .arg(&running.bundle)
+                            .stderr(append(&logs.join(LAUNCHER_LOG))?)
+                            .spawn()
+                    });
+                    brain.ensure(Instant::now(), || {
+                        let _configured = self.configuration(minimal)?;
+                        let file = append(&logs.join(BRAIN_LOG))?;
+                        self.brain(minimal)?.stdout(file.try_clone()?).stderr(file).spawn()
+                    });
+                }
+            }
             for tick in 0..20 {
                 if darwin::stopping() {
                     break;
@@ -401,9 +418,7 @@ fn main() -> ExitCode {
     match launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            log!(
-                "Launcher operation failed. Check the installation and launchd agent before retrying. {e}"
-            );
+            log!("Launcher operation failed. Check the installation and launchd agent before retrying. {e}");
             ExitCode::FAILURE
         }
     }

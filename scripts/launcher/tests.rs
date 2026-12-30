@@ -21,6 +21,25 @@ impl Fixture {
             home: self.0.clone(),
         }
     }
+
+    fn programs(&self) -> App {
+        let app = self.app();
+        let fake = self.0.join("fixture");
+        assert!(Command::new("rustc")
+            .args(["--edition=2021", "-Dwarnings", "-o"])
+            .arg(&fake)
+            .arg(Path::new(file!()).with_file_name("fixture.rs"))
+            .status()
+            .unwrap()
+            .success());
+        for path in
+            [&app.open, &app.launchctl, &app.launcher(), &self.0.join("MCMonadCore.app").join(CORE_EXE)]
+        {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(&fake, path).unwrap();
+        }
+        app
+    }
 }
 
 impl Drop for Fixture {
@@ -97,9 +116,7 @@ fn after_drop<T>(mut probe: impl FnMut() -> io::Result<T>) -> T {
     loop {
         match probe() {
             Ok(value) => return value,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(2) =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(2) => {
                 sleep(Duration::from_millis(10));
             }
             Err(e) => panic!("Could not reacquire the publication lock after its owner left. {e}"),
@@ -148,7 +165,7 @@ fn install_check(app: &App) {
     let file = app.home.join("Library/LaunchAgents/com.mcmonad.agent.plist");
     app.run(None).unwrap();
     let xml = read(&file);
-    assert!(xml.contains("&lt;processes&gt; &amp;"));
+    assert!(xml.contains("&lt;finder&gt; &amp;"));
     assert!(xml.contains("MCMonad.app/Contents/MacOS/mcmonad-launcher</string>"));
     assert!(xml.contains("<string>--daemon</string>"));
     assert!(Command::new("/usr/bin/plutil").arg("-lint").arg(&file).status().unwrap().success());
@@ -159,7 +176,7 @@ fn install_check(app: &App) {
     let actions = app.home.join("actions");
     assert_eq!(
         read(&actions),
-        format!("bootstrap\t{domain}\t{}\nbootout\t{domain}/{AGENT}\n", file.display())
+        format!("bootstrap\t{domain}\t{}\nbootout\t--wait\t{domain}/{AGENT}\n", file.display())
     );
     write(&app.home.join("ctl-failure"), "");
     let error = app.run(Some("--install".as_ref())).unwrap_err();
@@ -185,6 +202,67 @@ fn install_check(app: &App) {
     assert!(!file.exists());
     assert_eq!(read(&actions), previous);
     fs::remove_file(app.home.join("hm")).unwrap();
+}
+
+#[test]
+fn finder_updates_only_a_replaced_standalone_pair() {
+    let fixture = Fixture::new("finder");
+    let app = fixture.programs();
+    install_check(&app);
+    let file = app.home.join("Library/LaunchAgents/com.mcmonad.agent.plist");
+    let actions = app.home.join("actions");
+    let left = app.contents.join("Resources/mcmonad-build");
+    let right = app.home.join("MCMonadCore.app/Contents/Resources/mcmonad-build");
+    write(&file, "legacy agent");
+    write(&app.home.join("agent-loaded"), "");
+    write(&actions, "");
+    write(&left, &"a".repeat(64));
+    assert_eq!(app.run(None).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    write(&right, &"b".repeat(64));
+    assert_eq!(app.run(None).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(read(&actions), "");
+    assert_eq!(read(&file), "legacy agent");
+    // Home Manager owns the running job even during a partial update.
+    write(&app.home.join("hm"), "");
+    app.run(None).unwrap();
+    assert_eq!(read(&actions), "");
+    fs::remove_file(app.home.join("hm")).unwrap();
+    let mut mixed = Daemon(Daemon::command(&app).env("EXPECT_MIXED", "1").spawn().unwrap());
+    mixed.wait();
+    assert!(!app.home.join("Library/Logs").join(CORE_LOG).exists());
+    assert!(!app.home.join("Library/Logs").join(BRAIN_LOG).exists());
+    write(&right, &"a".repeat(64));
+    write(&app.home.join("ctl-failure"), "");
+    let error = app.run(None).unwrap_err();
+    assert!(error.to_string().contains("bootout"));
+    assert_eq!(read(&file), "legacy agent");
+    assert!(!read(&actions).contains("bootstrap"));
+    fs::remove_file(app.home.join("ctl-failure")).unwrap();
+    write(&app.home.join("ctl-stalled"), "");
+    let timeout = app.run(None).unwrap_err();
+    assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(read(&file), "legacy agent");
+    assert!(!read(&actions).contains("bootstrap"));
+    fs::remove_file(app.home.join("ctl-stalled")).unwrap();
+    write(&actions, "");
+    app.run(None).unwrap();
+    assert!(read(&file).contains(&"a".repeat(64)));
+    let update = read(&actions);
+    assert!(update.starts_with("bootout\t--wait\t"));
+    assert!(update.contains("\nbootstrap\t"));
+    assert_eq!(update.lines().count(), 2);
+    app.run(None).unwrap();
+    assert_eq!(read(&actions), update);
+    for image in [app.launcher(), app.home.join("MCMonadCore.app").join(CORE_EXE)] {
+        let replacement = app.home.join("new-image");
+        fs::copy(&image, &replacement).unwrap();
+        fs::rename(&replacement, image).unwrap();
+        write(&actions, "");
+        app.run(None).unwrap();
+        app.run(None).unwrap();
+        assert_eq!(read(&actions), update);
+    }
+    app.run(Some("--uninstall".as_ref())).unwrap();
 }
 
 struct Daemon(Child);
@@ -248,20 +326,18 @@ fn processes() {
     // launchctl, LaunchServices or application bundles.
     if let Some(dir) = path_var("TEST_MM_HOME") {
         let fixture = std::mem::ManuallyDrop::new(Fixture(dir));
-        fixture.app().run(Some("--daemon".as_ref())).unwrap();
+        let result = fixture.app().run(Some("--daemon".as_ref()));
+        if env::var_os("EXPECT_MIXED").is_some() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        } else {
+            result.unwrap();
+        }
         return;
     }
     let fixture = Fixture::new("processes");
-    let app = fixture.app();
+    let app = fixture.programs();
     let home = &app.home;
     let fake = home.join("fixture");
-    assert!(Command::new("rustc")
-        .args(["--edition=2021", "-Dwarnings", "-o"])
-        .arg(&fake)
-        .arg(Path::new(file!()).with_file_name("fixture.rs"))
-        .status()
-        .unwrap()
-        .success());
     let core = home.join("MCMonadCore.app/Contents/MacOS/mcmonad-core");
     let copy = home.join("different/MCMonadCore.app/Contents/MacOS/mcmonad-core");
     let bundled = app.contents.join("MacOS/mcmonad");
@@ -269,12 +345,13 @@ fn processes() {
     let compiler = app.contents.join("MacOS/mcmonad-ghc");
     let custom_name = format!("mcmonad-{}-darwin", env::consts::ARCH);
     let custom = home.join(".config/mcmonad").join(&custom_name);
-    for path in [&app.open, &app.launchctl, &core, &copy, &bundled, &override_bin, &compiler, &custom] {
+    for path in [&copy, &bundled, &override_bin, &compiler, &custom] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(&fake, path).unwrap();
     }
 
-    install_check(&app);
+    write(&app.contents.join("Resources/mcmonad-build"), &"a".repeat(64));
+    write(&home.join("MCMonadCore.app/Contents/Resources/mcmonad-build"), &"a".repeat(64));
     let stamp = custom.with_extension("proto");
     write(&stamp, "18");
     write(&app.contents.join("Resources/protocol-version"), "19\n");
@@ -297,7 +374,7 @@ fn processes() {
     };
     let mut decoy = other_core();
     let trace = home.join("trace");
-    let full = Daemon(
+    let mut full = Daemon(
         Daemon::command(&app)
             .env("MCMONAD_HASKELL_BIN", &override_bin)
             .stderr(append(&trace).unwrap())
@@ -322,12 +399,23 @@ fn processes() {
     });
     assert_eq!(read(&brain_log).matches(&format!("{custom_name}|")).count(), 1);
     until("replacement core generation", || read(&trace).matches("Tracking the running core").count() == 2);
-    // Home Manager swaps out the installed files *before* kickstarting
-    // the launcher. The old core must exit even if the original inode
-    // can no longer be found at its path.
+    // A failed update swaps the old app back under the installation lock.
+    let installing = File::open(home).unwrap();
+    after_drop(|| installing.try_lock().map_err(Into::into));
+    let previous = home.join("previous");
+    fs::rename(app.launcher(), &previous).unwrap();
+    fs::copy(&fake, app.launcher()).unwrap();
+    until("paused supervision", || read(&trace).contains("Waiting for a complete installation"));
+    fs::rename(&previous, app.launcher()).unwrap();
+    drop(installing);
+    until("same supervisor after rollback", || read(&trace).contains("Resuming supervision"));
+    assert!(!home.join("core-stopped").exists());
+    // A completed same-build replacement must trigger graceful retirement
+    // even when launchd never sends TERM. Keep the unrelated core alive.
     fs::copy(&fake, home.join("replacement")).unwrap();
     fs::rename(home.join("replacement"), &core).unwrap();
-    full.stop(darwin::TERM);
+    full.wait();
+    assert!(read(&trace).contains("Installed applications changed"));
     assert_eq!(read(&home.join("core-stopped")), "15");
     assert!(decoy.0.try_wait().unwrap().is_none());
     fs::remove_file(home.join("core-stopped")).unwrap();
@@ -336,6 +424,8 @@ fn processes() {
     fs::remove_file(&compiler).unwrap();
     let alt = home.join("Overridden Core.app");
     fs::rename(home.join("MCMonadCore.app"), &alt).unwrap();
+    // A developer can point the launcher at an independently built core.
+    write(&alt.join("Contents/Resources/mcmonad-build"), &"b".repeat(64));
     let minimal = Daemon(
         Daemon::command(&app)
             .env("MCMONAD_CORE_APP", &alt)

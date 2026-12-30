@@ -1,11 +1,15 @@
 //! Install or remove the per-user launchd job. Finder opens never
 //! duplicate a copy already managed by Home Manager.
-use super::{darwin, date, private_file, App, AGENT, LAUNCHER_LOG};
+use super::{
+    append, darwin, date, installation::Release, private_file, reap, App, ShutdownFailures, AGENT,
+    LAUNCHER_LOG,
+};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 fn xml(path: &Path) -> io::Result<String> {
     let text = path
@@ -15,13 +19,14 @@ fn xml(path: &Path) -> io::Result<String> {
     Ok(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
 }
 
-fn plist(launcher: &Path, log: &Path) -> io::Result<String> {
+fn plist(launcher: &Path, log: &Path, release: &Release) -> io::Result<String> {
     let launcher = xml(launcher)?;
     let log = xml(log)?;
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+    <!-- Installed McMonad images: {release} -->
     <key>Label</key><string>{AGENT}</string>
     <key>ProgramArguments</key>
     <array><string>{launcher}</string><string>--daemon</string></array>
@@ -32,6 +37,22 @@ fn plist(launcher: &Path, log: &Path) -> io::Result<String> {
 </dict></plist>
 "#
     ))
+}
+
+fn matches(file: &Path, text: &str) -> io::Result<bool> {
+    let file = match private_file().read(true).open(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The McMonad launch agent must be a regular plist file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(text.len() as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes == text.as_bytes())
 }
 
 fn check(action: &str, status: ExitStatus) -> io::Result<()> {
@@ -63,10 +84,26 @@ impl App {
                 _ => check("print", status).map(|_| true),
             }
         };
-        let bootout =
-            || check("bootout", Command::new(&self.launchctl).arg("bootout").arg(&target).status()?);
+        let edit = || -> io::Result<fs::File> {
+            fs::create_dir_all(&logs)?;
+            let owner = append(&logs.join(".mcmonad-install.lock"))?;
+            owner.try_lock()?;
+            Ok(owner)
+        };
+        let bootout = || {
+            let mut ctl = Command::new(&self.launchctl).args(["bootout", "--wait", &target]).spawn()?;
+            // The supervisor has five seconds to shut down the running pair.
+            // Only the launchctl client may be killed if launchd stalls.
+            let status = reap(&mut ctl, Instant::now() + Duration::from_secs(10)).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    ShutdownFailures(vec![("confirm launchctl bootout before replacing the agent", e)]),
+                )
+            })?;
+            check("bootout", status)
+        };
         const MANAGED: &str = "org.nix-community.home.mcmonad";
-        match mode.unwrap_or_default().to_str() {
+        let finder = match mode.unwrap_or_default().to_str() {
             Some("--daemon") => {
                 fs::create_dir_all(&logs)?;
                 return self.daemon(&logs);
@@ -77,8 +114,9 @@ impl App {
                     "Home Manager already runs McMonad. Disable its service before installing a separate login agent.",
                 ));
             }
-            Some("--install") => (),
+            Some("--install") => false,
             Some("--uninstall") => {
+                let _owner = edit()?;
                 if loaded(AGENT)? {
                     bootout()?;
                 }
@@ -89,11 +127,10 @@ impl App {
                 return Ok(());
             }
             Some(s) if s.is_empty() || s.starts_with("-psn_") => {
-                // An existing plist can outlive a failed bootstrap. A Finder
-                // open is complete only when launchd has a job for this user.
-                if loaded(AGENT)? || loaded(MANAGED)? {
+                if loaded(MANAGED)? {
                     return Ok(());
                 }
+                true
             }
             _ => {
                 return Err(io::Error::new(
@@ -102,19 +139,30 @@ impl App {
                 ))
             }
         };
-        fs::create_dir_all(&logs)?;
+        let (_installed, release) = self.installed()?;
+        let _owner = edit()?;
         fs::create_dir_all(&agents)?;
-        let text = plist(&self.contents.join("MacOS/mcmonad-launcher"), &logs.join(LAUNCHER_LOG))?;
+        let text = plist(&self.launcher(), &logs.join(LAUNCHER_LOG), &release)?;
+        let active = loaded(AGENT)?;
+        // A previous bootstrap might have failed after publishing its plist.
+        if finder && active && matches(&file, &text)? {
+            return Ok(());
+        }
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));
         let mut writer = private_file().write(true).create_new(true).open(&temp)?;
-        if let Err(e) = writer.write_all(text.as_bytes()).and_then(|_| fs::rename(&temp, &file)) {
+        let mut publish = || {
+            writer.write_all(text.as_bytes())?;
+            // A failed stop must leave the old receipt for a later retry.
+            if active {
+                bootout()?;
+            }
+            fs::rename(&temp, &file)
+        };
+        if let Err(e) = publish() {
             if let Err(cleanup) = fs::remove_file(temp) {
                 log!("Could not remove the unfinished launch agent. {cleanup}");
             }
             return Err(e);
-        }
-        if loaded(AGENT)? {
-            bootout()?;
         }
         let status = Command::new(&self.launchctl).arg("bootstrap").arg(domain).arg(file).status()?;
         check("bootstrap", status)?;

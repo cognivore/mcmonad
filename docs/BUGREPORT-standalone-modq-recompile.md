@@ -1,3 +1,7 @@
+> **Historical incident report.** The current compiler probes each build
+> and the socket closes across exec. Use the [configuration guide](configuring.md)
+> for current commands. AI-assisted note by GPT-6. Reasoning effort unavailable.
+
 > **RESOLVED 2026-06-25** in `nix/app-bundle.nix`. The fixes described in §7/§8
 > below were *authored but never actually committed* — the buggy code (undefined
 > `$GHC_TOPDIR_SRC`, wrong `BUNDLED_PKGDB` depth, and a `sed -i ''''` that renders

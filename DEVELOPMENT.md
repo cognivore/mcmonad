@@ -1,330 +1,139 @@
-# mcmonad — Development Guide
+# Developing McMonad
 
-## Prerequisites
+*AI-assisted update by GPT-6. Reasoning effort unavailable.*
 
-- macOS on Apple Silicon (aarch64-darwin)
-- [Nix](https://nixos.org/) with flakes enabled (Determinate Nix recommended)
-- [direnv](https://direnv.net/) (optional but recommended — `use flake` in `.envrc`)
-- Xcode Command Line Tools (`xcode-select --install`)
+Start with the change you want a keypress to make. For example,
+Option-Shift-2 calls `windows (W.shift "2")`. The kernel checks that
+edit against a snapshot and asks a layout for the tiled windows on each
+screen. The Haskell runtime sends the resulting frame, parking and focus
+commands. Swift checks the current native owner before acting.
 
-## Two processes, two toolchains
+## Where a change belongs
 
-mcmonad is two binaries that communicate over a Unix socket:
+| Area | Source | Responsibility |
+|---|---|---|
+| Pure transitions | [kernel](kernel/src/MCMonad/Kernel.hs) | `XMonad.StackSet`, workspace ownership, screen placement, focus guards and frame plans |
+| Runtime | [runtime](runtime/src/MCMonad/Runtime.hs) | Startup, the event loop, user hooks, persistence, protocol and effects |
+| Native server | [core](core/Package.swift) | Swift 6, Accessibility, SkyLight, input, IPC and display operations |
+| Desktop | [Haskell entry point](haskell/src/MCMonad/Main.hs) and [Swift entry point](core/Sources/MCDesktop) | Compose optional features and keep the `import MCMonad` API |
+| Features | [contrib](contrib) | Small libraries with individual READMEs and source inputs |
+| Distribution | [nix](nix), [scripts](scripts) | Compiler closure, signing, bundle relocation, installation, supervision and verification |
 
-| Binary | Language | Toolchain source | Build tool |
-|--------|----------|-----------------|------------|
-| `mcmonad-core` | Swift | System (Xcode CLI Tools) | Swift Package Manager |
-| `mcmonad` | Haskell | Nix (`haskellPackages`) | cabal |
+`mcmonad-kernel` depends on base, containers, time and xmonad. A
+`Transition` owns the checked desktop from which projection runs. A
+layout can assign a subset of its tiles. Missing tiles park. Foreign,
+duplicate or invalid assignments reject that screen's answer and fall
+back to the focused tile. Native floats retain their application geometry.
 
-### Swift: always system, never Nix
+Both profiles run `mcmonad-runtime`. The minimal executable passes
+`noExtensions`. Desktop callbacks publish overlays and timers, route links
+and handle optional control. Shared config and wire types still describe
+desktop features for compatibility. Their implementations live outside
+the kernel. `nix/swift.nix` builds the minimal server with no `Contrib`
+directory. SwiftPM uses `core/Contrib` as a link to the same local sources.
 
-mcmonad-core uses **system Swift from Xcode Command Line Tools**. Period.
+## Local checks
 
-- nixpkgs has Swift 5.10.1. We need Swift 6 strict concurrency (`@MainActor`,
-  `Sendable`, data-race safety). Not negotiable.
-- SkyLight and Accessibility APIs are tightly coupled to the macOS SDK version.
-  System Swift's SDK is always correct for the running OS.
-- Every macOS tiling WM in nixpkgs (yabai, etc.) uses system toolchains or
-  ships prebuilt binaries. This is the only real path.
-- Nix manages Haskell and distribution. Swift builds itself.
+Use Nix with flakes. Apple Silicon builds also need Apple's command line
+tools. Nix supplies GHC, xmonad and Rust. The Swift build uses the host
+SDK and toolchain. Run these commands from the checkout.
 
-### Why Nix Haskell, not system Haskell
-
-The Haskell side is fully managed by Nix:
-
-- `haskellPackages.ghcWithPackages` provides GHC + all dependencies in one
-  coherent package set. No version conflicts, no `cabal update` surprises.
-- `haskellPackages.xmonad` (v0.18.0) is available — our key library dependency.
-- QuickCheck, aeson, network, mtl, containers — all cached on Hydra.
-- No system Haskell is needed or expected.
-
----
-
-## Nix flake structure
-
-```nix
-# flake.nix
-{
-  description = "mcmonad — mac-native tiling window manager";
-
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-  };
-
-  outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = nixpkgs.legacyPackages.${system};
-
-        # Haskell package set with our dependencies
-        hsPkgs = pkgs.haskellPackages;
-
-        # GHC with all deps pre-wired
-        ghcWithDeps = hsPkgs.ghcWithPackages (hp: [
-          hp.xmonad        # StackSet and friends
-          hp.aeson          # JSON IPC codec
-          hp.network        # Unix socket
-          hp.QuickCheck     # property tests
-          hp.mtl            # ReaderT/StateT
-          hp.containers     # Map, Set
-          hp.bytestring     # IO
-          hp.text           # Text
-        ]);
-      in
-      {
-        packages = {
-          # Haskell binary (pure Nix build)
-          mcmonad = hsPkgs.callCabal2nix "mcmonad" ./haskell { };
-
-          # Swift binary (uses system Swift — impure by necessity)
-          mcmonad-core = pkgs.stdenv.mkDerivation {
-            pname = "mcmonad-core";
-            version = "0.1.0";
-            src = ./core;
-
-            buildPhase = ''
-              # Use system swift via xcrun
-              xcrun swift build -c release \
-                --package-path . \
-                --scratch-path .build
-            '';
-
-            installPhase = ''
-              mkdir -p $out/bin
-              cp .build/release/mcmonad-core $out/bin/
-            '';
-
-            # Impure: requires Xcode CLI Tools on the build machine
-            __impureHostDeps = [
-              "/usr/bin/xcrun"
-              "/usr/bin/swift"
-              "/usr/bin/swiftc"
-              "/Library/Developer/CommandLineTools"
-              "/Applications/Xcode.app"
-            ];
-          };
-
-          default = pkgs.symlinkJoin {
-            name = "mcmonad";
-            paths = [
-              self.packages.${system}.mcmonad
-              self.packages.${system}.mcmonad-core
-            ];
-          };
-        };
-
-        devShells.default = pkgs.mkShell {
-          packages = [
-            # Haskell
-            ghcWithDeps
-            hsPkgs.cabal-install
-            hsPkgs.haskell-language-server
-
-            # Debugging / IPC testing
-            pkgs.jq
-          ];
-
-          # Swift comes from system — just make sure it's findable
-          shellHook = ''
-            echo "mcmonad dev shell"
-            echo "  Swift:   $(swift --version 2>/dev/null | head -1 || echo 'not found — install Xcode CLI Tools')"
-            echo "  GHC:     $(ghc --version)"
-            echo "  cabal:   $(cabal --version | head -1)"
-            echo "  xmonad:  $(ghc-pkg list xmonad | tail -1 | tr -d ' ')"
-          '';
-        };
-      }
-    ) // {
-      homeManagerModules.default = import ./nix/home-manager.nix self;
-    };
-}
+```console
+nix flake check -L
+nix develop -c cabal test --offline --project-dir=haskell all --keep-going --ghc-options=-Werror --test-show-details=direct
+nix build .#mcmonad-app-minimal --out-link result-minimal
+nix build .#mcmonad-app --out-link result-desktop
+nix run .#verify-bundle -- --minimal result-minimal/Applications
+nix run .#verify-bundle -- result-desktop/Applications
 ```
 
----
+For a smaller edit, run `nix build .#mcmonad-kernel` or
+`nix build .#mcmonad-runtime`. The flake checks also build the Haskell
+desktop and, on Darwin, both Swift servers and awake. The
+[macOS workflow](.github/workflows/macos.yml) shows the separate
+supervisor, installation and rollback tests. Its installer test needs
+both built pairs and explicitly includes the slow test.
 
-## Development workflow
+The kernel's finite model compares complete edits on a bounded
+two-window desktop and checks layout answers on two displays. QuickCheck
+generates larger StackSets. The runtime tests use isolated homes and
+private sockets. They cover startup limits, fragmented reads, shutdown,
+recovery, focus and real command ordering. None of these checks makes
+a macOS app accept a requested frame or guarantees that arbitrary Haskell
+code terminates. Native full screen, app size constraints and delayed
+window observations need live tests.
 
-### First-time setup
+## Test in a disposable macOS VM
 
-```bash
-cd ~/Github/mcmonad
+On an Apple Silicon Mac, install Tart, Understudy, `rust-script` and
+`timeout`. Prepare Understudy's English Tahoe `understudy-base` guest and
+build the two pairs above. Run one clone at a time.
 
-# Enter dev shell (or let direnv do it)
-nix develop
-
-# Verify toolchains
-swift --version       # Should be 6.x from Xcode
-ghc --version         # Should be 9.x from Nix
-cabal --version       # From Nix
-ghc-pkg list xmonad   # Should show xmonad-0.18.x
+```console
+nix develop -c rust-script tests/tart/smoke.rs result-minimal/Applications --minimal
+nix develop -c rust-script tests/tart/smoke.rs result-desktop/Applications --compatibility
 ```
 
-### Building mcmonad-core (Swift)
+Grant Accessibility to MCMonadCore in the **guest** when prompted. The
+test checks denial first. It exercises tiling, focus, parking and both
+process restarts. Minimal also checks login job recovery and the absence
+of additional permission prompts. Desktop exercises a native fullscreen
+Space, same-process documents, a settings panel, Calculator, local
+workspace control and both failed and successful config edits.
+The harness stops and removes its named clone. For an unattended test,
+`--guest-password-stdin` accepts the disposable fixture's password on
+a pipe. Keep personal credentials out of the harness.
 
-```bash
-cd core/
-swift build                    # Debug build
-swift build -c release         # Release build
-swift test                     # Run tests (if any)
+## Vendored and upstream inputs
 
-# Binary is at:
-.build/debug/mcmonad-core      # or .build/release/mcmonad-core
+Edit `contrib/<feature>` here. [The root flake](flake.nix) uses those
+paths. [The upstream flake](upstream/flake.nix) selects the matching
+public repositories and pins their revisions in `upstream/flake.lock`.
+Both use the same package definitions. For example, a local checkout of
+a feature can replace one input.
+
+```console
+nix build .#mcmonad-core --override-input launcher path:../mcmonad-contrib-launcher
+nix build ./upstream#mcmonad-app
+nix build ./upstream#mcmonad-app-minimal
 ```
 
-### Building mcmonad (Haskell)
+The public repositories are source inputs, with awake also usable as
+a standalone flake. Haskell libraries under `haskell/` inside a feature
+use the host compiler and runtime. Swift targets under `swift/` use the
+host package manifest. To publish a feature, split only its subtree,
+fast-forward its public `main`, then update the corresponding upstream
+pin. Never publish the parent history to a feature repository.
 
-```bash
-cd haskell/
-cabal build                    # Build library + executable
-cabal test                     # Run QuickCheck properties
-cabal run mcmonad              # Run the WM
-
-# Or via Nix (hermetic):
-nix build .#mcmonad
+```console
+git subtree split --prefix=contrib/launcher
+nix flake update --flake ./upstream launcher
 ```
 
-### Running both together
+When sources agree, the root and upstream versions of each app should
+produce the same store path on the same system. In a downstream Cabal
+project use `(mcmonad.lib.haskellFor hself).mcmonad` inside its Haskell
+package override. This supplies the split dependencies with the caller's
+GHC. A path to `haskell/` alone omits the runtime, kernel and features.
 
-```bash
-# Terminal 1: start the Swift daemon
-cd core && swift run mcmonad-core
+## Compatibility boundaries
 
-# Terminal 2: start the Haskell brain
-cd haskell && cabal run mcmonad
-
-# Or via Nix:
-nix build . && ./result/bin/mcmonad-core &
-./result/bin/mcmonad
-```
-
-### Testing the IPC contract manually
-
-```bash
-# Start mcmonad-core, then connect with socat or nc:
-socat - UNIX-CONNECT:~/.config/mcmonad/core.sock
-
-# Send a command:
-{"cmd":"query-windows"}
-# Receive JSON response with all visible windows
-
-{"cmd":"query-screens"}
-# Receive JSON response with screen geometry
-```
-
-### Running QuickCheck properties
-
-```bash
-cd haskell/
-cabal test
-
-# Or run with more iterations:
-cabal test --test-options="--quickcheck-tests=10000"
-```
-
----
-
-## Nix packaging for distribution
-
-### Build both binaries
-
-```bash
-nix build .               # Builds default (both)
-nix build .#mcmonad       # Haskell only
-nix build .#mcmonad-core  # Swift only
-
-ls -la result/bin/
-# mcmonad        (Haskell binary)
-# mcmonad-core   (Swift binary)
-```
-
-### home-manager integration
-
-Users add to their home-manager config:
-
-```nix
-{
-  imports = [ mcmonad.homeManagerModules.default ];
-
-  services.mcmonad = {
-    enable = true;
-    # mcmonad-core runs as KeepAlive launchd agent
-    # mcmonad runs as KeepAlive launchd agent (depends on core)
-  };
-}
-```
-
-Then `home-manager switch` installs both binaries and creates launchd agents.
-
-### home-manager.nix structure
-
-```nix
-# nix/home-manager.nix
-flake: { config, lib, pkgs, ... }:
-
-let
-  cfg = config.services.mcmonad;
-  pkg = flake.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  homeDir = config.home.homeDirectory;
-in
-{
-  options.services.mcmonad = {
-    enable = lib.mkEnableOption "mcmonad tiling window manager";
-  };
-
-  config = lib.mkIf cfg.enable {
-    # Swift daemon — always running
-    launchd.agents.mcmonad-core = {
-      enable = true;
-      config = {
-        ProgramArguments = [ "${pkg}/bin/mcmonad-core" ];
-        KeepAlive = true;
-        RunAtLoad = true;
-        StandardOutPath = "${homeDir}/Library/Logs/mcmonad-core.log";
-        StandardErrorPath = "${homeDir}/Library/Logs/mcmonad-core.log";
-      };
-    };
-
-    # Haskell brain — also always running, reconnects to core
-    launchd.agents.mcmonad = {
-      enable = true;
-      config = {
-        ProgramArguments = [ "${pkg}/bin/mcmonad" ];
-        KeepAlive = true;
-        RunAtLoad = true;
-        StandardOutPath = "${homeDir}/Library/Logs/mcmonad.log";
-        StandardErrorPath = "${homeDir}/Library/Logs/mcmonad.log";
-      };
-    };
-  };
-}
-```
-
----
-
----
-
-## Project structure recap
-
-```
-mcmonad/
-├── CLAUDE.md                           # Architecture principles
-├── PLAN.md                             # Implementation plan
-├── DEVELOPMENT.md                      # This file
-├── flake.nix                           # Nix flake (both toolchains)
-├── flake.lock
-├── .envrc                              # use flake
-│
-├── core/                               # mcmonad-core (Swift)
-│   ├── Package.swift                   # SPM manifest
-│   └── Sources/...                     # Swift source
-│
-├── haskell/                            # mcmonad (Haskell)
-│   ├── mcmonad.cabal                   # depends on xmonad
-│   ├── src/...                         # Haskell source
-│   ├── app/Main.hs                     # Entry point
-│   └── tests/Properties.hs            # QuickCheck
-│
-└── nix/
-    └── home-manager.nix                # launchd agent config
-```
+- The private socket is `~/.config/mcmonad/core.sock`. Both sides check
+  the peer user. Use one `newEventReader conn` per session and pass it to
+  `readEvent`, `readEventBefore` and `drainReadyEvents` so partial frames
+  have a single owner.
+- The paired apps use protocol **22**. The daemon sends
+  `{"event":"ready","protocolVersion":22}` before the brain issues
+  commands. A custom program must report the same version.
+  `HideWindows` and `ShowWindows` take `[WindowRef]`, encoded as
+  `windows` with a window ID and PID. Focus queries and both forms of
+  reply require a positive 64-bit `id`. Use `queryFocusedWindow` in
+  configs so rollback, duplicates and empty answers are handled for you.
+- The optional [local control API](docs/workspace-control.md) has its
+  own version and socket. Enabling it grants same-user processes the
+  ability to inspect and change workspaces.
+- State readers accept versions 3 and 4. Keep the version 4 `Show`/`Read`
+  record stable. Add optional durable fields to the JSON extras file.
+  Unreadable or incompatible snapshots need a recovery copy before
+  replacement. A saved `(windowId, pid)` can survive a process restart.
+  It does not identify a window across a reboot or login.

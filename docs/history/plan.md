@@ -1,4 +1,8 @@
-# mcmonad — Implementation Plan
+# McMonad’s original implementation plan
+
+*AI-assisted historical note by GPT-6. Reasoning effort unavailable.*
+
+This document records the initial design. See [Development](../../DEVELOPMENT.md) for the current tree.
 
 ## Key insight: xmonad as a library dependency
 

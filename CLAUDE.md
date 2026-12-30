@@ -1,41 +1,24 @@
-# mcmonad
+# McMonad
 
-A mac-native tiling window manager. Two processes:
+`launchd` runs the Rust supervisor in `MCMonad.app`. It starts the
+sibling `MCMonadCore.app` through Launch Services and supervises the
+Haskell executable. The two apps have separate macOS identities. Ship,
+install, verify and roll them back as a pair.
 
-- **mcmonad-core** (Swift 6): A thin, bulletproof daemon that owns all macOS API
-  interaction. Enumerates windows, moves/resizes them, observes events, registers
-  hotkeys, focuses windows. Contains zero window management logic. It is a
-  servant — it does what it's told and reports what it sees.
-
-- **mcmonad** (Haskell): The brain. Owns the StackSet, layouts, manage hooks,
-  configuration-as-code, and the event loop. This IS xmonad, but instead of
-  talking to X11, it talks to mcmonad-core over a Unix socket. Users write
-  Haskell to configure it, just like xmonad. QuickCheck tests verify the model.
-  `catchX` isolates exceptions. `Mod-q` recompiles and restarts.
-
-The IPC boundary between them is the clean split between pure core and IO shell
-— the same architectural principle that makes xmonad reliable, but enforced by
-process isolation.
-
----
-
-## Why two processes
-
-xmonad's reliability comes from separating pure logic from IO. In xmonad, that
-boundary is the X monad. Here, we make it a process boundary:
-
-- **If Haskell crashes**, Swift keeps running. launchd restarts the Haskell
-  process. Swift reconnects. Windows stay where they are.
-- **If Swift crashes**, launchd restarts it. Haskell reconnects and sends the
-  current layout. Sub-second recovery.
-- **No FFI.** Haskell never calls macOS APIs. Swift never runs layout algorithms.
-  Each process does exactly one thing.
-- **Real QuickCheck.** The StackSet is Haskell, tested with actual QuickCheck,
-  not a port or approximation.
-- **Real xmonad config.** Users write Haskell. It compiles. It runs. Just like
-  xmonad.
-
----
+- Swift 6 owns Accessibility, SkyLight, hotkeys and display effects.
+  `MCWindowServer` is shared by `MCMinimal` and `MCDesktop`.
+- Haskell owns the StackSet and decides which window goes where.
+  `kernel/` holds pure transitions and projection. `runtime/` owns the
+  event loop and persistence. `haskell/` composes the desktop and
+  re-exports the Haskell configuration API.
+- Desktop features live under `contrib/`. Edit those sources once.
+  `core/Contrib` and `awake` are compatibility links. Preserve the
+  minimal build with no desktop libraries, compiler or extra prompts.
+  See [Development](DEVELOPMENT.md) for the public input pins and tests.
+- If the brain exits, Swift can accept the next connection. If the
+  server exits, the socket closes and the replacement brain restores
+  the last saved placement. Keep restart attempts bounded and check
+  the identity of a running process before signalling it.
 
 ## Principles of native macOS window management
 
@@ -107,8 +90,8 @@ OmniWM's proven filter for deciding which windows to report:
 - **Some apps resist resizing.** Detect via `AXMinSize == AXMaxSize`.
 - **Write order matters.** Shrinking: size then position. Growing: position then
   size.
-- **Per-app AX threads.** One thread per app prevents a hung app from blocking
-  the layout cycle.
+- **AX availability.** A failed lookup is inconclusive. Distinguish an
+  unavailable observation from a confirmed departure before retiring a tile.
 - **Requires "Displays have separate Spaces" OFF** for multi-monitor.
 - **Accessibility permission required.** Prompt via `AXIsProcessTrustedWithOptions`.
 
@@ -121,7 +104,7 @@ Carbon `RegisterEventHotKey` with `GetApplicationEventTarget()`. Dispatch via
 
 ## Principles of xmonad's correctness
 
-*Why xmonad never crashes. This knowledge lives in mcmonad (Haskell).*
+The kernel uses xmonad's StackSet directly.
 
 ### Pure functional core, IO shell
 
@@ -145,39 +128,35 @@ StackSet
 The `Stack` is a zipper: `{ focus :: !a, up :: [a], down :: [a] }`. Focus is
 tracked by construction. `up` is reversed for O(1) focus operations.
 
-Every window appears exactly once. Enforced by API, verified by QuickCheck.
+A valid managed window has one owner. Check the raw zippers before
+publishing an edit. `W.allWindows` removes duplicates and can hide a
+malformed edit.
 
-### Property-based testing
+### Testing
 
-163+ QuickCheck properties: structural invariants, reversibility, idempotence,
-locality, completeness. Run on random StackSets with arbitrary window/workspace/
-screen counts.
+Run the finite transition model, generated StackSet properties and
+executable replays. Check both profiles on a disposable macOS guest.
+Keep workspace and frame policy testable without opening a real socket.
 
 ### Exception isolation
 
-```haskell
-catchX :: X a -> X a -> X a
-userCodeDef :: a -> X a -> X a
-```
-
-All user code (layouts, hooks) wrapped in exception handlers. A buggy layout
-cannot crash the WM.
+`catchM` rolls a failed synchronous action back to its input state.
+Evaluate a hook's required result before releasing its recovery scope.
+Effects already performed can outlive that rollback. A user hook must
+never consume asynchronous termination meant for the event loop.
 
 ### Transparent restart
 
-`Mod-q`: serialize state → recompile xmonad.hs → exec new binary → read state
-→ resume. Zero interruption.
+The `restart` action saves state, compiles the source, probes the
+program, publishes a protocol stamp and replaces the Haskell process.
+The stock keymap leaves Option-Q free. See `example-configs/reload.hs`.
 
 ### The `windows` function
 
-All state changes flow through one function:
-
-```haskell
-windows :: (WindowSet -> WindowSet) -> X ()
-```
-
-(1) Apply pure transformation, (2) run layouts, (3) send frame commands to
-mcmonad-core, (4) send focus command, (5) run log hook. No other mutation path.
+Route desktop edits through `windows :: (WindowSet -> WindowSet) -> M ()`.
+The kernel checks the proposed StackSet, validates each layout's answer
+and produces a display plan. The runtime sends it, notifies extensions
+and schedules the save. Startup batches the initial enumeration first.
 
 ### Configuration as code
 
@@ -202,18 +181,21 @@ xmonad xmonad.
    over window type, layout type, workspace ID, screen ID, and screen detail.
    We instantiate it with our macOS types.
 
-4. **Exception isolation at every boundary.** `catchM` in Haskell. `do/catch`
-   in Swift. A failing AX call, a buggy layout, a broken manage hook — none
-   crash either process.
+4. **Contain failures at their owner.** A malformed layout gets a safe
+   fallback on its screen. Keep data from window titles, URLs and
+   third-party error text out of ordinary diagnostics.
 
-5. **IPC is the single point of coupling.** JSON-newline over Unix socket.
-   Either process can crash and restart independently.
+5. **IPC uses newline-delimited JSON.** Keep Swift and Haskell protocol
+   versions in sync. Use one reader per connection. Verify peer identity
+   before commands and discard replies belonging to earlier connections.
 
-6. **Configuration is compiled Haskell.** Users write `~/.config/mcmonad/mcmonad.hs`.
-   `Mod-q` recompiles and restarts the Haskell process. Swift stays running.
+6. **Configuration is compiled Haskell.** The desktop compiler reads
+   `~/.config/mcmonad/mcmonad.hs`. The paired executable and its `.proto`
+   file must agree before the launcher can use it.
 
-7. **Nix for tooling.** Flake provides GHC + Swift toolchains, builds both
-   binaries, home-manager module runs Swift daemon via launchd.
+7. **Nix for tooling.** The flake selects Haskell, Rust and feature inputs.
+   The Swift build uses the macOS SDK. Home Manager installs both apps
+   and loads the supervisor under the user's launchd domain.
 
 8. **Screens are roles, not sides.** mcmonad-core decides which attached
    display is primary / secondary / tertiary / aux (from the arrangement,
@@ -278,13 +260,18 @@ xmonad xmonad.
   of that to the brain (`isDeliveryEcho`), and shows a notice. If the core or
   the brain does not answer, the link still opens, in whatever window the
   browser picks.
-- **Focus queries.** The core answers every `query-focused-window`
-  exactly once (a window, or `focused-window-query-empty`); the brain
-  pairs answers with callers in order.
+- **Focus queries.** Every `query-focused-window` has a positive 64-bit
+  ID echoed on both replies, including `focused-window-query-empty`.
+  The allocator outlives a failed hook. Remove only the named callback
+  and retire it before running user code. Never match by arrival order.
+- **Window ownership.** Carry the window number and PID through commands
+  that move, hide, reveal or close a window. A recycled window number
+  alone gives no authority to move the new owner's window.
 
 ## State on disk
 
-`~/.config/mcmonad/mcmonad.state` is a `Show`ed record read with `Read`.
+The minimal profile uses `minimal.state` and its own extras file.
+Desktop state at `~/.config/mcmonad/mcmonad.state` is a `Show`ed record read with `Read`.
 Adding a field to it makes every older brain reject the file, which once
 collapsed every workspace after a rollback. So:
 
@@ -320,7 +307,7 @@ collapsed every workspace after a rollback. So:
   `~/.config/mcmonad/claude.json`; `Launcher/ClaudeAccess.swift`). Both
   consents name OpenAI first and Anthropic as fallback. There is no Messages
   API route, OpenAI's or Anthropic's. What is kept of a question afterwards is
-  a receipt with no text field (`Launcher/AskReceipts.swift`) listing each CLI
+  a receipt with no text field (`contrib/ask/swift/AskReceipts.swift`) listing each CLI
   run: in memory, and one `ASK:` log line unless claude.json's
   `retention.receipts` is `"memory"`.
   (AI-assisted update of this paragraph: model claude-opus-5-5; reasoning
@@ -332,8 +319,8 @@ collapsed every workspace after a rollback. So:
   Extensions; `PermissionAudit` lists it. It disables sleep only while a
   live `awake` beside it holds an unexpired lease. awake (`awake/`, Rust)
   owns every decision about a session; mcmonad-core runs `awake --json`,
-  shows its protocol-1 lines (`Awake/AwakeReport.swift`), and holds the
+  shows its protocol-1 lines (`contrib/awake/swift/AwakeReport.swift`), and holds the
   session's stdin so the session ends when the daemon does.
   (AI-assisted update of this item: model claude-opus-5-5; reasoning
   effort unavailable, not exposed by the harness.)
-- No other explicit permissions needed.
+- Desktop-only integrations do not grant any permission to minimal.

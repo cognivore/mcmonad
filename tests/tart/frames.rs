@@ -1,5 +1,5 @@
-//! A black-box oracle for the default ThreeColMid layout on our 1920×1080
-//! guest. Observe System Events directly, independent of the daemon's logs.
+//! Observe the 1920×1080 guest through System Events, independently of
+//! the layout code and the daemon's logs.
 
 use crate::guest::{wait, Failure, Guest, Run};
 
@@ -7,7 +7,9 @@ use crate::guest::{wait, Failure, Guest, Run};
 pub enum App {
     Terminal,
     TextEdit,
+    OriginalNote,
     Finder,
+    Calculator,
 }
 
 impl App {
@@ -15,8 +17,18 @@ impl App {
         match self {
             Self::Terminal => r#"window 1 of process "Terminal""#,
             Self::TextEdit => r#"window 1 of process "TextEdit""#,
+            Self::OriginalNote => {
+                r#"(first window of process "TextEdit" whose name starts with "mcmonad-note")"#
+            }
             Self::Finder => r#"window "mcmonad-folder" of process "Finder""#,
+            Self::Calculator => r#"window 1 of process "Calculator""#,
         }
+    }
+
+    pub fn frame(self, guest: &Guest) -> Run<Frame> {
+        let window = self.window();
+        let raw = guest.ui(&format!("get {{position of {window}, size of {window}}}"))?;
+        Frame::read(&mut raw.split(", "))
     }
 }
 
@@ -28,10 +40,17 @@ pub enum Slot {
     Right,
     Wide,
     Parked,
+    Master,
+    Stack,
+    StackTop,
+    StackBottom,
+    Fullscreen,
+    Compact,
+    Unchanged(Frame),
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Frame {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
     x: i64,
     y: i64,
     w: i64,
@@ -66,13 +85,28 @@ impl Frame {
             Slot::Middle => (640, 640),
             Slot::Right => (1280, 640),
             Slot::Wide => (640, 1280),
+            Slot::Master => (0, 960),
+            Slot::Stack | Slot::StackTop | Slot::StackBottom => (960, 960),
+            Slot::Fullscreen => return (self.x, self.y, self.w, self.h) == (0, 0, 1920, 1080),
+            Slot::Compact => {
+                return self.x >= 0
+                    && self.y >= 0
+                    && self.w < 720
+                    && self.h < 900
+                    && self.x + self.w <= 1920
+                    && self.y + self.h <= 1080
+            }
+            Slot::Unchanged(frame) => return self == frame,
         };
         // Terminal rounds to whole character cells. The menu bar and Dock
         // take part of the vertical span, but the tile must nearly fill it.
         (self.x - x).abs() <= 2
             && (self.w - width).abs() <= 12
-            && (0..=60).contains(&self.y)
-            && (940..=1080).contains(&(self.y + self.h))
+            && match slot {
+                Slot::StackTop => (0..=60).contains(&self.y) && (470..=570).contains(&(self.y + self.h)),
+                Slot::StackBottom => (470..=570).contains(&self.y) && (940..=1080).contains(&(self.y + self.h)),
+                _ => (0..=60).contains(&self.y) && (940..=1080).contains(&(self.y + self.h)),
+            }
     }
 }
 
@@ -82,12 +116,24 @@ fn difference(raw: &str, focus: Option<App>, slots: &[(App, Slot)]) -> Run<Optio
         Some("Terminal") => Some(App::Terminal),
         Some("TextEdit") => Some(App::TextEdit),
         Some("Finder") => Some(App::Finder),
+        Some("Calculator") => Some(App::Calculator),
         _ => None,
     };
+    let (mut upper_end, mut lower_start) = (None, None);
     for &(app, slot) in slots {
         let frame = Frame::read(&mut fields)?;
         if !frame.fits(slot) {
             return Ok(Some(format!("{app:?} expected {slot:?}, observed {frame:?}")));
+        }
+        match slot {
+            Slot::StackTop => upper_end = Some(frame.y + frame.h),
+            Slot::StackBottom => lower_start = Some(frame.y),
+            _ => (),
+        }
+    }
+    if let (Some(end), Some(start)) = (upper_end, lower_start) {
+        if (end - start).abs() > 20 {
+            return Ok(Some(format!("stack split at {end} and {start}")));
         }
     }
     if fields.next().is_some() {
@@ -119,4 +165,19 @@ fn rejects_visible_slivers_stale_focus_and_missing_frames() {
     assert!(matches!(difference(&ok.replace("1918", "1917"), None, &slots), Ok(Some(_))));
     assert!(difference("TextEdit, 0, 30, 1920", None, &slots).is_err());
     assert!(difference("Terminal, 0, 30, 0, 990", None, &[(Terminal, Parked)]).is_err());
+}
+
+#[test]
+fn tall_requires_halves_and_a_single_right_column_split() {
+    use App::*;
+    use Slot::*;
+    let halves = [(TextEdit, Master), (Terminal, Stack)];
+    let two = "TextEdit, 0, 30, 960, 959, 960, 30, 959, 960";
+    assert!(matches!(difference(two, Some(TextEdit), &halves), Ok(None)));
+    assert!(matches!(difference(&two.replace("960", "640"), None, &halves), Ok(Some(_))));
+    let three = [(Finder, Master), (Terminal, StackTop), (TextEdit, StackBottom)];
+    let ok = "Finder, 0, 30, 960, 959, 960, 30, 959, 480, 960, 510, 960, 479";
+    assert!(matches!(difference(ok, Some(Finder), &three), Ok(None)));
+    assert!(matches!(difference(&ok.replace("510", "550"), None, &three), Ok(Some(_))));
+    assert!(matches!(difference(&ok.replace("480", "960"), None, &three), Ok(Some(_))));
 }

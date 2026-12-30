@@ -5,10 +5,14 @@
 //!
 //!     nix develop -c rust-script tests/tart/smoke.rs result/Applications
 //!
+//! Use --minimal for a Tall build, or --compatibility for extra live cases
+//! with the desktop bundle, including native fullscreen and shared PIDs.
+//!
 //! Authorize MCMonadCore in the disposable guest window. For headless runs
 //! only, pipe the synthetic test account's password to --guest-password-stdin.
 //! Never use a personal password. No other grants are needed.
 
+mod compatibility;
 mod frames;
 mod guest;
 use frames::{expect, App::*, Slot::*};
@@ -61,31 +65,42 @@ fn accessibility(guest: &Guest, password: Option<&[u8]>) -> Run<()> {
     Ok(())
 }
 
+fn permission_request(guest: &Guest) -> Run<bool> {
+    Ok(guest.ui(r#"exists window 1 of process "UserNotificationCenter""#)? == "true"
+        && guest
+            .ui(r#"tell process "UserNotificationCenter" to get value of every static text of window 1"#)?
+            .contains("MCMonadCore"))
+}
+
+fn recording_pane(guest: &Guest) -> Run<bool> {
+    Ok(guest.ui(r#"exists window "Screen & System Audio Recording" of process "System Settings""#)? == "true")
+}
+
 fn dismiss_optional(guest: &Guest) -> Run<()> {
     // Never grant microphone, speech or screen recording for this test.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
-        if guest.ui(r#"exists window 1 of process "UserNotificationCenter""#)? == "true" {
-            let message = guest
-                .ui(r#"tell process "UserNotificationCenter" to get value of every static text of window 1"#)?;
-            if message.contains("MCMonadCore") {
-                let buttons = guest
-                    .ui(r#"tell process "UserNotificationCenter" to get name of every button of window 1"#)?;
-                if let Some(name) =
-                    buttons.split(", ").find(|s| matches!(*s, "Don’t Allow" | "Deny" | "Cancel"))
-                {
-                    guest.ui(&format!(
-                        r#"tell process "UserNotificationCenter" to click button "{name}" of window 1"#
-                    ))?;
-                }
-            }
-        }
-        if guest.ui(r#"exists window "Screen & System Audio Recording" of process "System Settings""#)?
-            == "true"
-        {
-            guest.ui(r#"tell process "System Settings" to click button 1 of window "Screen & System Audio Recording""#)?;
+        if permission_request(guest)? {
+            let buttons =
+                guest.ui(r#"tell process "UserNotificationCenter" to get name of every button of window 1"#)?;
+            let name = buttons
+                .split(", ")
+                .find(|s| matches!(*s, "Don’t Allow" | "Deny" | "Cancel"))
+                .ok_or(Failure::Setup("No safe denial button in the guest permission prompt."))?;
+            guest.ui(&format!(
+                r#"tell process "UserNotificationCenter" to click button "{name}" of window 1"#
+            ))?;
+            wait("permission prompt dismissal", 8, || {
+                Ok(permission_request(guest)?.then(|| "prompt still open".into()))
+            })?;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    if recording_pane(guest)? {
+        guest.ui(
+            r#"tell process "System Settings" to click button 1 of window "Screen & System Audio Recording""#,
+        )?;
     }
     Ok(())
 }
@@ -112,14 +127,39 @@ impl Guest {
     }
 }
 
-fn desktop(guest: &Guest) -> Run<()> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Desktop,
+    Minimal,
+    Compatibility,
+}
+
+fn check_minimal(guest: &Guest) -> Run<()> {
+    let ui = guest.ui(r#"get {count menu bars, count windows} of (first process whose bundle identifier is "com.mcmonad.core")"#)?;
+    if ui != "0, 0" {
+        return Err(Failure::Setup("The minimal core unexpectedly exposed a menu or window."));
+    }
+    if recording_pane(guest)? || permission_request(guest)? {
+        return Err(Failure::Setup("The minimal core requested an optional permission."));
+    }
+    eprintln!("PASS no minimal core menu, window or additional permission prompt");
+    Ok(())
+}
+
+fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
+    let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     guest.exec("Launching the bundled window manager", &["open", "/Applications/MCMonad.app"])?;
     guest.exec("Opening Terminal", &["open", "-a", "Terminal"])?;
-    dismiss_optional(guest)?;
+    if mode != Mode::Minimal {
+        dismiss_optional(guest)?;
+    }
     expect(guest, "Terminal fills the work area", None, &[(Terminal, Full)])?;
+    if mode == Mode::Minimal {
+        check_minimal(guest)?;
+    }
     guest.exec("Creating a blank TextEdit document", &["touch", "/tmp/mcmonad-note.txt"])?;
     guest.exec("Opening TextEdit", &["open", "-a", "TextEdit", "/tmp/mcmonad-note.txt"])?;
-    let first = [(TextEdit, Left), (Terminal, Wide)];
+    let first = [(TextEdit, left), (Terminal, right)];
     expect(guest, "TextEdit tiles beside Terminal", Some(TextEdit), &first)?;
     guest.press(FocusNext)?;
     expect(guest, "focus moves without swapping the tiles", Some(Terminal), &first)?;
@@ -130,18 +170,18 @@ fn desktop(guest: &Guest) -> Run<()> {
     guest.press(ShiftToOne)?;
     expect(guest, "the empty workspace shows neither app", None, &[(Terminal, Parked), (TextEdit, Parked)])?;
     guest.press(ViewOne)?;
-    expect(guest, "workspace 1 recovers both tiles", Some(Terminal), &[(Terminal, Left), (TextEdit, Wide)])?;
+    expect(guest, "workspace 1 recovers both tiles", Some(Terminal), &[(Terminal, left), (TextEdit, right)])?;
 
     guest.exec("Creating a local folder", &["mkdir", "/tmp/mcmonad-folder"])?;
     guest.exec("Opening Finder", &["open", "/tmp/mcmonad-folder"])?;
-    expect(
-        guest,
-        "Finder becomes the middle column",
-        Some(Finder),
-        &[(Terminal, Left), (Finder, Middle), (TextEdit, Right)],
-    )?;
+    let three = if mode == Mode::Minimal {
+        [(Finder, Master), (Terminal, StackTop), (TextEdit, StackBottom)]
+    } else {
+        [(Terminal, Left), (Finder, Middle), (TextEdit, Right)]
+    };
+    expect(guest, "all three apps occupy their layout slots", Some(Finder), &three)?;
     guest.press(ShiftToTwo)?;
-    let pair = [(Terminal, Left), (TextEdit, Wide), (Finder, Parked)];
+    let pair = [(Terminal, left), (TextEdit, right), (Finder, Parked)];
     expect(guest, "shifting Finder returns the pair", Some(Terminal), &pair)?;
     for (which, path) in [("Swift daemon", CORE), ("Haskell brain", BRAIN)] {
         eprintln!("Restarting {which}");
@@ -182,47 +222,56 @@ fn desktop(guest: &Guest) -> Run<()> {
         )?;
         guest.press(ViewOne)?;
         expect(guest, "workspace 1 retains its pair after restart", Some(Terminal), &pair)?;
+        if mode == Mode::Minimal {
+            check_minimal(guest)?;
+        }
+    }
+    if mode == Mode::Compatibility {
+        compatibility::exercise(guest)?;
     }
     Ok(())
 }
 
 fn run() -> Run<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let (apps, mut password) = match args.as_slice() {
-        [apps] => (apps, None),
-        [apps, flag] if flag == "--guest-password-stdin" && !io::stdin().is_terminal() => {
-            let mut bytes = Vec::new();
-            io::stdin()
-                .take(258)
-                .read_to_end(&mut bytes)
-                .map_err(|e| Failure::Io("Reading fixture input", e))?;
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            if bytes.is_empty()
-                || bytes.len() > 256
-                || bytes.iter().any(u8::is_ascii_control)
-                || std::str::from_utf8(&bytes).is_err()
-            {
-                return Err(Failure::Setup(
-                    "Provide one non-empty synthetic guest password on stdin, up to 256 UTF-8 bytes.",
-                ));
-            }
-            (apps, Some(bytes))
+    let usage = "Usage: rust-script tests/tart/smoke.rs result/Applications [--minimal | --compatibility] [--guest-password-stdin]";
+    let mut args = std::env::args().skip(1);
+    let apps = args.next().ok_or(Failure::Setup(usage))?;
+    let mut mode = Mode::Desktop;
+    let mut headless = false;
+    for arg in args {
+        match arg.as_str() {
+            "--minimal" if mode == Mode::Desktop => mode = Mode::Minimal,
+            "--compatibility" if mode == Mode::Desktop => mode = Mode::Compatibility,
+            "--guest-password-stdin" if !headless && !io::stdin().is_terminal() => headless = true,
+            _ => return Err(Failure::Setup(usage)),
         }
-        _ => {
+    }
+    let mut password = if headless {
+        let mut bytes = Vec::new();
+        io::stdin().take(258).read_to_end(&mut bytes).map_err(|e| Failure::Io("Reading fixture input", e))?;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if bytes.is_empty()
+            || bytes.len() > 256
+            || bytes.iter().any(u8::is_ascii_control)
+            || std::str::from_utf8(&bytes).is_err()
+        {
             return Err(Failure::Setup(
-                "Usage: rust-script tests/tart/smoke.rs result/Applications [--guest-password-stdin]",
-            ))
+                "Provide one non-empty synthetic guest password on stdin, up to 256 UTF-8 bytes.",
+            ));
         }
+        Some(bytes)
+    } else {
+        None
     };
-    with_clone(apps, password.is_none(), |guest| {
+    with_clone(&apps, password.is_none(), |guest| {
         let grant = accessibility(guest, password.as_deref());
         if let Some(mut bytes) = password.take() {
             bytes.fill(0);
         }
         grant?;
-        desktop(guest)
+        desktop(guest, mode)
     })
 }
 

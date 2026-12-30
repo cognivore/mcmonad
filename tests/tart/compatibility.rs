@@ -3,7 +3,7 @@
 
 use crate::frames::{expect, App::*, Slot::*};
 use crate::guest::{wait, Failure, Guest, Run};
-use crate::Action::{FocusNext, ViewOne, ViewTwo};
+use crate::Action::{CloseFocused, FocusNext, ViewOne, ViewTwo};
 
 pub fn exercise(guest: &Guest) -> Run<()> {
     fullscreen(guest)?;
@@ -82,7 +82,8 @@ fn documents_and_settings(guest: &Guest) -> Run<()> {
         &[(Terminal, Middle), (SecondNote, Left), (OriginalNote, Right), (Finder, Parked)],
     )?;
     crate::control::exercise(guest, original)?;
-    guest.ui(r#"keystroke "w" using command down"#)?;
+    // Use McMonad's native focus query and close path on two siblings.
+    guest.press(CloseFocused)?;
     wait("only the first TextEdit window", 12, || {
         let count = guest.ui(r#"count windows of process "TextEdit""#)?;
         Ok((process()? != original || count != "1")
@@ -90,7 +91,7 @@ fn documents_and_settings(guest: &Guest) -> Run<()> {
     })?;
     expect(
         guest,
-        "closing the second document leaves the original tiled",
+        "Option-Shift-C closes only the second document of the same process",
         None,
         &[(Terminal, Left), (OriginalNote, Wide), (Finder, Parked)],
     )

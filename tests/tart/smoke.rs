@@ -112,6 +112,7 @@ fn dismiss_optional(guest: &Guest) -> Run<()> {
 
 enum Action {
     FocusNext,
+    CloseFocused,
     ViewOne,
     ViewTwo,
     ShiftToOne,
@@ -123,6 +124,7 @@ impl Guest {
     fn press(&self, action: Action) -> Run<()> {
         self.ui(match action {
             FocusNext => "key code 38 using option down",
+            CloseFocused => "key code 8 using {option down, shift down}",
             ViewOne => "key code 18 using option down",
             ViewTwo => "key code 19 using option down",
             ShiftToOne => "key code 18 using {option down, shift down}",
@@ -151,6 +153,31 @@ fn check_minimal(guest: &Guest) -> Run<()> {
     Ok(())
 }
 
+// A previous bootstrap may have left a file without a loaded login job.
+fn stale_login(guest: &Guest) -> Run<()> {
+    guest
+        .exec("Creating the guest agent directory", &["mkdir", "-p", "/Users/admin/Library/LaunchAgents"])?;
+    guest.exec(
+        "Simulating a plist left by an interrupted install",
+        &["touch", "/Users/admin/Library/LaunchAgents/com.mcmonad.agent.plist"],
+    )?;
+    Ok(())
+}
+
+fn check_login(guest: &Guest) -> Run<()> {
+    let uid = guest
+        .exec("Checking the login user", &["id", "-u", "admin"])?
+        .parse::<std::num::NonZeroU32>()
+        .map_err(|_| Failure::Setup("Expected a non-root guest login."))?;
+    let job = format!("gui/{uid}/com.mcmonad.agent");
+    let details = guest.exec("Checking the login agent", &["launchctl", "print", &job])?;
+    if !details.lines().any(|line| line.trim() == "state = running") {
+        return Err(Failure::Setup("Finder left the window manager outside the login agent."));
+    }
+    eprintln!("PASS Finder starts the launchd job even with a stale plist");
+    Ok(())
+}
+
 fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
@@ -160,6 +187,9 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     } else {
         &["open", "/Applications/MCMonad.app"]
     };
+    if mode == Mode::Minimal {
+        stale_login(guest)?;
+    }
     guest.exec("Launching the bundled window manager", launch)?;
     guest.exec("Opening Terminal", &["open", "-a", "Terminal"])?;
     if mode != Mode::Minimal {
@@ -167,6 +197,7 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     }
     expect(guest, "Terminal fills the work area", None, &[(Terminal, Full)])?;
     if mode == Mode::Minimal {
+        check_login(guest)?;
         check_minimal(guest)?;
     }
     guest.exec("Creating a blank TextEdit document", &["touch", "/tmp/mcmonad-note.txt"])?;

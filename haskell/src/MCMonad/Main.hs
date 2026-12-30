@@ -8,7 +8,7 @@ module MCMonad.Main
 
 import Control.Concurrent (myThreadId, threadDelay)
 import Control.Exception (finally, throwTo)
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forever, guard, unless, void, when)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.List (elemIndex, find)
 import qualified Data.Map.Strict as Map
@@ -27,6 +27,9 @@ import qualified XMonad.StackSet as W
 import MCMonad.Affinity (placeForRoles)
 import MCMonad.Config
 import MCMonad.Core
+import MCMonad.Kernel (canReplace)
+import MCMonad.Kernel.Focus
+    ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
 import MCMonad.Debug (toggleDebugOverlays, setDebugOverlays)
 import MCMonad.IPC
 import MCMonad.Links
@@ -115,7 +118,7 @@ launch cfg = do
                 let ws = buildInitialWindowSet cfg screens
                 in Restored
                     { rsWindowSet   = ws
-                    , rsAffinity    = initialAffinities ws
+                    , rsAffinity    = visibleAffinities ws
                     , rsUnmatched   = existingWindows
                     , rsTimers      = []
                     , rsNextTimerId = 1
@@ -443,13 +446,6 @@ buildInitialWindowSet cfg screens =
     -- Hidden workspaces (not displayed on any screen)
     hiddenWSs = map mkWorkspace hiddenWS
 
--- | Seed the affinity map from the initial screen assignments.
-initialAffinities :: WindowSet -> Map.Map String ScreenId
-initialAffinities ws = Map.fromList
-    [ (W.tag (W.workspace scr), W.screen scr)
-    | scr <- W.current ws : W.visible ws
-    ]
-
 -- ---------------------------------------------------------------------------
 -- Event loop
 
@@ -549,6 +545,7 @@ pairBurst ws pid events =
     case (creates, destroys) of
         ([WindowCreated winfo], [WindowDestroyed wid]) -> do
             oldRef <- findByWindowId wid (W.allWindows ws)
+            guard (canReplace ws oldRef (WindowRef (wiWindowId winfo) (wiPid winfo)))
             return (oldRef, winfo, filter (not . isPaired) events)
         _ -> Nothing
   where
@@ -561,11 +558,6 @@ pairBurst ws pid events =
     isPaired e = isCreateForPid e || isDestroyForPid e
     creates  = filter isCreateForPid events
     destroys = filter isDestroyForPid events
-
--- | Whether a window is managed but on no screen, i.e. it sits on a hidden
--- workspace.
-onHiddenWorkspace :: W.StackSet i l WindowRef sid sd -> WindowRef -> Bool
-onHiddenWorkspace ws w = W.member w ws && w `notElem` visibleScreenWindows ws
 
 -- | Dispatch a single event from the Swift daemon.
 handleEvent :: Bool -> MConfig Layout -> Map.Map Int (M ()) -> Event -> M ()
@@ -724,25 +716,11 @@ handleEvent debug cfg hotkeyIdMap evt = do
                 ws <- gets windowset
                 fi <- gets focusIntent
                 now <- io getCurrentTime
-                -- A layout pass rearranges windows UNDER a stationary
-                -- cursor, which fires enter events indistinguishable
-                -- from real mouse motion. Same discriminator as the AX
-                -- path: an enter for a window we just moved, within the
-                -- settle grace, is our own doing — not the user's hand.
-                let settlingEnter = case fi of
-                        Just i  -> withinSettleWindow now i
-                                       && isSettlingEcho wid pid i
-                        Nothing -> False
-                unless settlingEnter $ do
-                    -- Scoped to displayed workspaces, same rule as the AX
-                    -- focus path: 'W.allWindows' would let the cursor
-                    -- brushing a parked window's 1px corner sliver drag its
-                    -- whole hidden workspace onto this screen.
-                    let mref = findByWindowId wid (visibleScreenWindows ws)
-                    whenJust mref $ \wref ->
-                        -- Only change focus, don't relayout (avoid feedback loop)
-                        when (W.peek ws /= Just wref) $
-                            windows (W.focusWindow wref)
+                -- Rearranging windows underneath a stationary cursor fires
+                -- enter events too. A real entry must name the exact visible
+                -- window, even if macOS has since reused a window number.
+                unless (settlingWindow now (WindowRef wid pid) fi) $
+                    whenJust (resolveFocusedWindow wid pid ws) (windows . const)
 
         UserMouseDown ->
             -- A physical click happened somewhere on the system. This
@@ -870,84 +848,21 @@ handleEvent debug cfg hotkeyIdMap evt = do
 
 -- ---------------------------------------------------------------------------
 -- Focus event dispatch
---
--- 'FocusedWindowChanged' (from AX) and 'FrontAppChanged' (from NSWorkspace
--- / SkyLight 1508) are normally followed because they are the only signals
--- that distinguish multi-window-per-app focus changes, but they fire just
--- as readily for macOS' internal focus-settling bounces as for legitimate
--- user intent. While 'focusIntent' is armed, mcmonad's StackSet is the
--- source of truth and these events are classified against the intent:
---
---   * exact match (wid + pid) — confirmation, no-op.
---   * same app, different window — intra-app focus change (user clicking
---     another window of the target's app); accept it and clear intent.
---   * a window this pass just laid out, inside the settle window — our
---     own echo, no-op.
---   * anything else on a screen — macOS has focused another window;
---     follow it and clear the intent.
---
--- Windows on hidden workspaces never reach this function; see
--- 'followHiddenIfConfirmed'.
---
--- See the 'MCMonad.Core.FocusIntent' note for the full rationale.
 
+-- | Follow a visible window only after ruling out our own focus and frame
+-- echoes. Crossing workspaces also needs the delayed AX confirmation.
 handleFocusedWindowChanged :: Word32 -> Int32 -> M ()
 handleFocusedWindowChanged wid pid = do
     fi <- gets focusIntent
     now <- io getCurrentTime
-    case fi of
-        Just i | isFocusIntentTarget wid pid i ->
-            -- Exact match: AX is confirming our command. StackSet is
-            -- already on this window. Leave intent armed in case more
-            -- divergences follow.
-            return ()
-        Just i | withinSettleWindow now i && isSettlingEcho wid pid i ->
-            -- A window this layout pass moved is reporting focus, and it's
-            -- soon enough after the write to be macOS settling around our
-            -- own AX, not the user. No-op: a secondary monitor's worth
-            -- of settling echoes must not be able to flip the current
-            -- screen. Past the
-            -- settle deadline this guard lapses, so a genuine later switch
-            -- to one of these windows still follows. A real click clears
-            -- the intent outright.
-            return ()
-        Just i | isIntentTargetPid pid i ->
-            -- Same app, different window (the exact-match guard above
-            -- excluded the target's wid). A different window of the
-            -- target's app gained focus — almost certainly the user
-            -- clicking another window in the same app. Accept it and
-            -- clear the intent.
-            applyAndClearIntent
-        Just i | Just _ <- fiTarget i ->
-            -- Cross-app divergence: a different app's window, on a
-            -- screen, reported focus while mcmonad had a target armed and
-            -- the settle window has passed. macOS has moved on (a
-            -- keyboard app switch, a link opening elsewhere); follow it.
-            applyAndClearIntent
-        Just _ ->
-            -- Target-less intent (the user is deliberately viewing an
-            -- empty workspace) and the event is neither a settling echo
-            -- nor inside the grace. There is no window to push macOS
-            -- back onto and no reason left to distrust the event — a
-            -- genuine later switch (Cmd-Tab, Dock click) must be free
-            -- to move the current screen. Follow it.
-            applyAndClearIntent
-        Nothing ->
-            -- No intent armed. AX is authoritative.
-            applyClean
-  where
-    -- Every candidate 'resolveFocusedWindow' can return is already
-    -- displayed and just needs its focus (and, for a focus-dependent
-    -- layout, its frame) brought in line, so this goes through 'windows'.
-    applyClean = do
+    let target = WindowRef wid pid
+    unless (suppressFocusEcho now target fi) $ do
+        modify $ \s -> s { focusIntent = Nothing }
         ws <- gets windowset
         whenJust (resolveFocusedWindow wid pid ws) $ \ws' ->
             if W.currentTag ws' == W.currentTag ws
                 then windows (const ws')
-                else considerNativeFocus (WindowRef wid pid)
-    applyAndClearIntent = do
-        modify $ \s -> s { focusIntent = Nothing }
-        applyClean
+                else considerNativeFocus target
 
 -- | A window on a hidden workspace reported focus. Following it brings
 -- that workspace on screen, so the event alone is not enough:
@@ -965,10 +880,7 @@ followHiddenIfConfirmed :: WindowRef -> M ()
 followHiddenIfConfirmed wr = do
     fi  <- gets focusIntent
     now <- io getCurrentTime
-    let ourEcho = case fi of
-            Just i  -> withinSettleWindow now i && isSettlingEcho (wrWindowId wr) (wrPid wr) i
-            Nothing -> False
-    unless ourEcho $ unlessFocusGuarded $ considerNativeFocus wr
+    unless (settlingWindow now wr fi) $ unlessFocusGuarded $ considerNativeFocus wr
 
 -- An exact native focus notification can precede the destroy for the
 -- window being closed. Keep the old workspace active during this interval
@@ -1017,22 +929,9 @@ handleFrontAppChangedGenuine :: Int32 -> M ()
 handleFrontAppChangedGenuine pid = do
     fi <- gets focusIntent
     now <- io getCurrentTime
-    case fi of
-        Just i | isIntentTargetPid pid i ->
-            -- App-level confirmation. No-op; keep intent armed.
-            return ()
-        Just i | withinSettleWindow now i && isSettlingPidEcho pid i ->
-            -- Front-app echo for an app we just moved a window of — our
-            -- own AX write settling, not a genuine app switch. No-op
-            -- (see 'handleFocusedWindowChanged').
-            -- Time-bounded, so a real Cmd-Tab later still follows.
-            return ()
-        Just _ -> do
-            -- No longer checking for a target: follow any app switch as user intent.
-            modify $ \s -> s { focusIntent = Nothing }
-            confirmFrontAppChange pid
-        Nothing ->
-            confirmFrontAppChange pid
+    unless (suppressAppEcho now pid fi) $ do
+        modify $ \s -> s { focusIntent = Nothing }
+        confirmFrontAppChange pid
 
 -- | Ask whether macOS genuinely has an AX-focused window for @pid@ right
 -- now before following its 'FrontAppChanged' — mirrors AeroSpace's own
@@ -1093,17 +992,6 @@ applyFrontAppChange focused = do
     -- frame yet, making the "already parked" skip in executeHideWindows
     -- miss and re-send a real, visible second park sweep for no reason.
     reassertHiddenWindows
-
--- | Preserve the exact identity learned from the AX focus query. The
--- membership check excludes unmanaged native windows; a managed answer is
--- returned unchanged, so another window sharing its PID cannot replace it.
-confirmedFocusTarget
-    :: WindowRef
-    -> W.StackSet i l WindowRef sid sd
-    -> Maybe WindowRef
-confirmedFocusTarget focused ws
-    | W.member focused ws = Just focused
-    | otherwise           = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Helpers

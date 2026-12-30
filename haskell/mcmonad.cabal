@@ -8,6 +8,7 @@ library
   hs-source-dirs: src
   default-language: GHC2021
   ghc-options: -Wall -Wcompat
+  other-modules: MCMonad.Wire.Instances
   exposed-modules:
     MCMonad.Affinity
     MCMonad
@@ -27,6 +28,7 @@ library
     MCMonad.Compat.XMonadContrib
   build-depends:
     base >= 4.16 && < 5,
+    mcmonad-kernel ^>= 0.1,
     xmonad >= 0.18,
     xmonad-contrib >= 0.18,
     X11,
@@ -110,3 +112,13 @@ test-suite park-retry
   ghc-options: -Wall -threaded
   build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
                  directory, filepath, text
+
+test-suite layout-contract
+  type: exitcode-stdio-1.0
+  main-is: LayoutContract.hs
+  other-modules: Replay
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad, xmonad, aeson, bytestring, containers, network,
+                 process, unix, directory, filepath, text

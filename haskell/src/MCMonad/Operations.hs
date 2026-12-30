@@ -90,15 +90,15 @@ module MCMonad.Operations
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (IOException, catch)
-import Control.Monad (forM, guard, void, unless, when)
+import Control.Exception (Exception(..), IOException, catch, evaluate, throwIO)
+import Control.Monad (forM_, guard, void, unless, when)
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (atomicModifyIORef', readIORef, writeIORef)
 import Data.Int (Int32)
-import Data.List (find, maximumBy, minimumBy, sortBy)
+import Data.List (maximumBy, minimumBy, sortBy)
 import Data.Word (Word32)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Monoid (Endo(..))
@@ -125,6 +125,13 @@ import System.Process (createProcess, shell, readProcessWithExitCode, CreateProc
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
+import qualified MCMonad.Kernel as K
+import MCMonad.Kernel
+    ( placeManaged, raiseOrder, replaceWindowIdentity, stillNative, windowsToPark )
+import MCMonad.Kernel.Affinity (reassignScreens, visibleRoles)
+import MCMonad.Kernel.Geometry
+    ( RepairStep(..), repairStep, maxRepairAttempts, retainRepairs, parkRetry, maxParkRetries
+    , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag )
 import MCMonad.IPC
 import MCMonad.ManageHook (ManageHook, runManageHook)
 import MCMonad.Persistence
@@ -133,296 +140,99 @@ import MCMonad.Persistence
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
     )
 
--- ---------------------------------------------------------------------------
--- The windows function
---
--- This is the single point of truth for all state transitions. Same
--- architecture as xmonad's Operations.windows:
---
---   1. Apply the pure WindowSet transformation
---   2. Hide windows that are no longer visible
---   3. Show windows that became visible
---   4. Run layouts for each visible screen
---   5. Resolve floating window positions
---   6. Send frame assignments to the Swift daemon
---   7. Send focus command
---   8. Update the mapped set
-
--- | Apply a pure transformation to the 'WindowSet', then synchronise
--- all visible state with the Swift daemon.
+-- | Apply one edit, then interpret a complete display plan. The user's
+-- layout sees the new workspace and any sticky moves before it runs.
 windows :: (WindowSet -> WindowSet) -> M ()
-windows f = do
-    old <- gets windowset
-    stickySet <- gets sticky
-
-    -- Record which screen each sticky window is on BEFORE the transformation,
-    -- so we can keep them on the same screen after workspace switches.
-    let stickyScreenMap = if S.null stickySet then M.empty else M.fromList
-            [ (w, W.screen scr)
-            | w <- S.toList stickySet
-            , Just tag <- [W.findTag w old]
-            , scr <- W.current old : W.visible old
-            , W.tag (W.workspace scr) == tag
-            ]
-
-    let ws = f old
-
-    -- 1. Update state immediately + learnedAffinity bookkeeping
-    modify $ \s -> s { windowset = ws
-                     , learnedAffinity = updateAffinities ws (learnedAffinity s) }
-
-    -- 1a. Remember which workspace each role's screen shows, so a screen
-    -- that goes away and comes back gets its workspace back.
-    roles <- gets screenRoles
-    modify $ \s -> s { lastOnRole = M.union
-        (M.fromList [ (r, W.tag (W.workspace scr))
-                    | scr <- W.current ws : W.visible ws
-                    , Just r <- [M.lookup (W.screen scr) roles] ])
-        (lastOnRole s) }
-
-    -- 1b. Sticky: keep sticky windows on their original screen.
-    -- Sticky windows must be floating (same as Sway). When the workspace
-    -- a sticky window was on goes hidden, shift it to whatever workspace
-    -- is now on that screen. Preserve focus if a sticky window was focused.
-    unless (S.null stickySet) $ do
-        ws' <- gets windowset
-        let screenToTag = M.fromList
-                [ (W.screen scr, W.tag (W.workspace scr))
-                | scr <- W.current ws' : W.visible ws'
-                ]
-            ws'' = S.foldl' (\acc w ->
-                case W.findTag w acc of
-                    Just tag
-                        -- Window's workspace is still visible: leave it
-                        | any ((== tag) . W.tag . W.workspace)
-                              (W.current acc : W.visible acc) -> acc
-                        -- Workspace went hidden: move to same screen's new workspace
-                        | otherwise ->
-                            case M.lookup w stickyScreenMap >>= \sid -> M.lookup sid screenToTag of
-                                Just targetTag -> W.shiftWin targetTag w acc
-                                Nothing -> acc  -- screen gone (unplugged), leave hidden
-                    Nothing -> acc
-                ) ws' stickySet
-            -- Preserve focus: if the old focus was a sticky window, re-focus it
-            ws''' = case W.peek old of
-                Just w | S.member w stickySet, W.member w ws'' ->
-                    W.focusWindow w ws''
-                _ -> ws''
-        modify $ \s -> s { windowset = ws''' }
-
-    -- Recompute visibility AFTER sticky adjustments
-    currentAfterSticky <- gets windowset
-
-    -- 1c. A window that stopped floating has a layout's frame now, not
-    -- one of its own.
-    modify $ \s -> s { nativeFloats =
-        stillNative currentAfterSticky (pendingRestore s) (nativeFloats s) }
-    natives <- gets nativeFloats
-    let oldVisible = allVisibleWindows old
-        newVisible = allVisibleWindows currentAfterSticky
-
-    conn <- asks connection
-    prevMapped <- gets mapped
-
-    -- 2. Work out which windows should no longer be visible —
-    --    declaratively, across ALL workspaces, not just the ones that were
-    --    visible last cycle. A window parked on a hidden workspace that
-    --    drifted back on-screen (a prior off-screen clamp, or an app
-    --    re-asserting its own position) is therefore re-parked on the next
-    --    switch, instead of being remembered as "already hidden" forever
-    --    (the bug behind the stuck background). Never hide sticky windows.
-    --    Only fire when the visible set actually changed, so pure
-    --    focus-follows-mouse churn doesn't re-issue hides on every event.
-    --    Sent later, in step 6, after the new frames.
-    let visibleChanged = S.fromList newVisible /= prevMapped
-        toHide = filter (\w -> w `notElem` newVisible && not (S.member w stickySet))
-                        (allManagedWindows currentAfterSticky)
-    io $ logTS $ "WINDOWS: visibleChanged=" ++ show visibleChanged
-        ++ " newVisible=" ++ show (length newVisible)
-        ++ " toHide=" ++ show (map wrWindowId toHide)
-
-    -- 3. Show windows that became visible
-    let toShow = filter (`notElem` oldVisible) newVisible
-
-    -- 4. Run layouts for each visible screen. Lay out
-    --    'currentAfterSticky', not the raw @f old@: step 1b may have
-    --    shifted sticky windows onto the workspaces now displayed, and
-    --    laying out the pre-sticky value would compute frames for a
-    --    stack the state no longer has.
-    allRects <- fmap concat $ forM (screensOf currentAfterSticky) $ \scr -> do
-        currentWS <- gets windowset
-        let wsp  = W.workspace scr
-            tag  = W.tag wsp
-            rect = screenRect (W.screenDetail scr)
-        case W.stack wsp of
-            Nothing -> return []
-            Just st -> do
-                -- Filter out floating windows from the tiled layout
-                let isTiled w = not (M.member w (W.floating currentWS))
-                    tiledStack = W.filter isTiled st
-                case tiledStack of
-                    Nothing -> return []
-                    Just t  -> do
-                        (rects, ml') <- runLayout (wsp { W.stack = Just t }) rect
-                        -- Update layout in the WindowSet if it changed
-                        whenJust ml' $ \l' -> modify $ \s ->
-                            let wset = windowset s
-                                updateWsp w
-                                    | W.tag w == tag = w { W.layout = l' }
-                                    | otherwise      = w
-                                updateScr sc = sc { W.workspace = updateWsp (W.workspace sc) }
-                            in s { windowset = wset
-                                { W.current = updateScr (W.current wset)
-                                , W.visible = map updateScr (W.visible wset)
-                                } }
-                        return rects
-
-    -- 4b. A layout can leave some stack members without a rect (e.g.
-    --     'Full' only lays out the focused window). Step 2's 'toHide'
-    --     won't catch those: it only tracks workspace-level visibility,
-    --     not per-window layout coverage. Left alone, such a window
-    --     just keeps its last frame — a stale ghost that can surface
-    --     on screen behind whatever's focused now. Park any such
-    --     window every pass, same as hidden-workspace windows. Not
-    --     gated on 'visibleChanged' (unlike step 2): who's orphaned can
-    --     change on every focus move even with the visible set
-    --     unchanged, and re-parking an already-parked window is a
-    --     cheap no-op on the daemon side.
-    let laidOutWindows = S.fromList (map fst allRects)
-        orphaned = filter (\w -> w `elem` newVisible
-                              && not (S.member w laidOutWindows)
-                              && not (M.member w (W.floating currentAfterSticky)))
-                          (allManagedWindows currentAfterSticky)
-
-    -- 5. Resolve floating window positions. Native floats (doFloatNative)
-    --    are excluded: mcmonad never writes a frame for them, so there's
-    --    nothing here to resolve on their behalf.
-    currentWS <- gets windowset
-    let floatRects = filter (\(w, _) -> not (M.member w natives)) (resolveFloating currentWS)
-
-    -- 6. Send frame assignments, then show/hide. Placing (and raising)
-    --    the incoming windows before parking the outgoing ones avoids a
-    --    gap where neither covers the screen. Native floats that just
-    --    became visible are a special case: 'executeShowWindows' is a
-    --    no-op by design (it counts on the SetFrames that normally
-    --    follows), but step 5 deliberately excludes natives from
-    --    'floatRects' -- so without this, one would stay stuck at
-    --    wherever 'HideWindows' parked it. Restore it to its own last
-    --    known frame instead of a layout-computed one.
-    let restoredNatives = [ (w, r) | w <- toShow, Just r <- [M.lookup w natives] ]
-        allPositions = allRects ++ floatRects
-        frames = map toFrameAssignment (allPositions ++ restoredNatives)
-    io $ logTS $ "FRAMES: " ++ show [(wrWindowId w, rect_x r, rect_y r, rect_w r, rect_h r) | (w, r) <- allPositions]
-    unless (null frames) $ do
-        -- A genuinely new target frame for a window voids its earlier
-        -- repair count. Re-sending the *same* target (because a sibling
-        -- window's repair triggered this full relayout, not a new
-        -- decision for this window) must not reset it -- otherwise two
-        -- windows that are each individually off-target can keep
-        -- clearing each other's attempt count on every pass and never
-        -- reach 'maxRepairAttempts'.
-        reps <- gets frameRepairs
-        let stillSameTarget fa = (frWant <$> M.lookup (faWindowId fa) reps) == Just (faFrame fa)
-            toClear = [faWindowId fa | fa <- frames, not (stillSameTarget fa)]
-        modify $ \s -> s { frameRepairs = foldr M.delete (frameRepairs s) toClear }
-        io $ sendCommand conn (SetFrames frames)
-
-    let toRaise = raiseOrder (M.keysSet (W.floating currentAfterSticky)) toShow newVisible
-    unless (null toRaise) $
-        io $ sendCommand conn (ShowWindows (map wrWindowId toRaise))
-
-    let toHideAll = windowsToPark visibleChanged toHide orphaned
-    unless (null toHideAll) $
-        io $ sendCommand conn (HideWindows (map wrWindowId toHideAll))
-
-    -- 6b. Store window positions for directional focus navigation
-    modify $ \s -> s { windowRects = M.fromList allPositions }
-
-    -- 7. Focus the top window (if focus changed, or windows were just
-    --    raised) and arm
-    --    'focusIntent' so the event-handler path treats mcmonad's
-    --    StackSet as the source of truth for focus state until macOS
-    --    settles — see the 'FocusIntent' note in 'MCMonad.Core'. We
-    --    overwrite 'focusIntent' unconditionally: a 'Just newFocus' arms
-    --    fresh suppression for the new target; a 'Nothing' (empty
-    --    workspace) correctly clears any stale arming from a prior
-    --    transition.
-    currentWS' <- gets windowset
-    let oldFocus = W.peek old
-        newFocus = W.peek currentWS'
-    when (newFocus /= oldFocus || W.currentTag currentWS' /= W.currentTag old) $
-        modify $ \s -> s { pendingWorkspaceFocus = Nothing
-                         , emptyWorkspaceGuardUntil = Nothing }
-    -- Also after any raise: raising a window makes it its application's
-    -- key window, so bringing up a workspace on another screen that holds
-    -- a second window of the focused application would otherwise leave the
-    -- keyboard there while the StackSet focus has not moved.
-    when (newFocus /= oldFocus || not (null toRaise)) $
-        case newFocus of
-            Just w  -> io $ sendCommand conn (FocusWindow (wrWindowId w) (wrPid w))
-            Nothing -> return ()
-    -- Leaving the current workspace empty -- whether this pass switched
-    -- to one (whichever of 'viewWorkspace', 'W.view', 'W.greedyView',
-    -- etc. a hotkey binding used to get here, they all funnel through
-    -- this one 'windows' primitive) or closed its last window -- arms
-    -- 'emptyWorkspaceGuardUntil'. Either way, a launching app's handoff
-    -- can bounce 'FrontAppChanged' back onto the previous workspace (see
-    -- 'MCMonad.Main.handleFrontAppChanged'/'MCMonad.Main.confirmFrontAppChange').
-    when (isNothing newFocus) $ do
-        nowGuard <- io getCurrentTime
-        modify $ \s -> s { emptyWorkspaceGuardUntil = Just (armEmptyWorkspaceGuard nowGuard) }
-    -- Arm suppression against every window we just wrote a frame for, not
-    -- only 'newFocus'. This pass moved windows on *both* monitors, and the
-    -- AX echoes from the secondary monitor's writes must not be mistaken
-    -- for the user looking over there (see 'FocusIntent'/'fiSettling').
-    -- The timestamp bounds how long those echoes are believed to be ours.
-    nowArm <- io getCurrentTime
+windows edit = do
+    before <- gets $ \s -> K.Snapshot
+        { K.desktop = windowset s
+        , K.mapped = mapped s
+        , K.sticky = sticky s
+        , K.native = nativeFloats s
+        , K.pending = M.keysSet (pendingRestore s)
+        }
+    change <- case K.transition edit before of
+        Left problem -> io $ do
+            let rejected = RejectedEdit problem
+            logTS (displayException rejected)
+            throwIO rejected
+        Right valid -> pure valid
+    let ws = K.destination change
     modify $ \s -> s
-        { focusIntent = armingIntent nowArm (S.fromList newVisible `S.union` S.fromList toHide) newFocus }
-
-    -- 8. Send workspace indicator update (with mode indicator)
-    mode <- gets inputMode
-    let currentTag = W.tag . W.workspace . W.current $ currentWS'
-        indicator = if mode /= "default"
-                    then currentTag ++ " \x2020"  -- † dagger for non-default mode
-                    else currentTag
-    io $ sendCommand conn (SetWorkspaceIndicator indicator)
-
-    -- 9. Warp mouse to center of focused window when screen/workspace changed
-    doWarp <- gets warpOnSwitch
-    when doWarp $ do
-        let oldScreen = W.screen (W.current old)
-            newScreen = W.screen (W.current currentWS')
-            oldTag = W.tag (W.workspace (W.current old))
-            newTag = W.tag (W.workspace (W.current currentWS'))
-        when (oldScreen /= newScreen || oldTag /= newTag) $
-            case newFocus of
-                Just w -> case lookup w allPositions of
-                    Just (Rectangle rx ry rw rh) ->
-                        io $ sendCommand conn (WarpMouse (rx + rw / 2) (ry + rh / 2))
-                    Nothing -> return ()
-                Nothing -> return ()
-
-    -- 10. Update mapped set
-    modify $ \s -> s { mapped = S.fromList newVisible }
-
-    -- 10b. Push overlay/menu snapshot to mcmonad-core. Carries the
-    --      full workspace tree (visible + hidden), each window's
-    --      metadata, the focus indicator, and the current debug
-    --      overlay flag. mcmonad-core caches it for the menubar
-    --      dropdown and — if debug is on — repaints the overlay
-    --      from it.
-    snap <- buildOverlaySnapshot
-    io $ sendCommand conn (SetOverlayState snap)
-
-    -- 11. Persist state so a later restart can restore it.
-    --     Throttled to once per 'saveThrottleSeconds': bursts of
-    --     focus-follows-mouse or rapid keypresses shouldn't fan
-    --     out to a disk write per call. 'restart' bypasses this
-    --     by calling 'saveStateIO' directly before 'exec'.
-    --     Errors inside saveStateIO are caught and logged, so a
-    --     transient disk hiccup never reaches the event loop.
+        { windowset = ws
+        , learnedAffinity = updateAffinities ws (learnedAffinity s)
+        , lastOnRole = M.union (visibleRoles (screenRoles s) ws) (lastOnRole s)
+        , nativeFloats = K.retainedNative change
+        }
+    plan <- K.project tryLayout change
+    forM_ (K.rejected plan) $ \(screen, problem) -> io $ logTS $
+        "Layout failed on " ++ show screen ++ ". " ++ K.explainLayoutFault problem
+        ++ " Showing the focused tile in full for this pass. Check your layout hook."
+    modify $ \s -> s { windowset = K.result plan }
+    applyPlan plan
+    pushOverlaySnapshot
     maybeSaveState
+
+-- The enclosing event's catchM restores the previous state. Stop here
+-- so a caller cannot continue an action that depended on a rejected edit.
+newtype RejectedEdit = RejectedEdit K.Problem deriving Show
+
+instance Exception RejectedEdit where
+    displayException (RejectedEdit why) =
+        "Could not apply this window change. " ++ K.explainProblem why
+        ++ " No display plan was sent. Check the workspace and layout configuration."
+
+-- | Force the bounded part of an untrusted layout answer while catchM can
+-- still isolate that screen. The kernel consumes at most one item beyond
+-- the number of available tiles, even if a layout returns an infinite list.
+tryLayout :: WindowSpace -> Rectangle -> M (Maybe (K.LayoutResult (Layout WindowRef)))
+tryLayout workspace area = userCode $ do
+    answer@(tiles, update) <- runLayout workspace area
+    let limit = 1 + length (W.integrate' (W.stack workspace))
+        forceTiles 0 _ = ()
+        forceTiles _ [] = ()
+        forceTiles n ((w, r):xs) = w `seq` r `seq` forceTiles (n - 1) xs
+        forceLayout (Layout l) = l `seq` ()
+    io $ evaluate (forceTiles limit tiles `seq` maybe () forceLayout update `seq` answer)
+
+-- | Cover the destination, then park the windows that left. Raising can
+-- change an application's key window, so focus must always come last.
+applyPlan :: K.Plan (Layout WindowRef) -> M ()
+applyPlan plan = withConnection $ \conn -> do
+    let send = io . sendCommand conn
+        frames = K.assignments (K.frames plan)
+        ws = K.result plan
+        target = W.peek ws
+    debug <- io (isJust <$> lookupEnv "MCMONAD_DEBUG")
+    when debug $ io $ do
+        logTS $ "WINDOWS: visible=" ++ show (S.size (K.visible plan))
+            ++ " raise=" ++ show (map wrWindowId (K.raise plan))
+            ++ " park=" ++ show (map wrWindowId (K.park plan))
+        logTS $ "FRAMES: " ++ show [(wrWindowId w, r) | (w,r) <- frames]
+    unless (null frames) $
+        send (SetFrames (map toFrameAssignment frames))
+    unless (null (K.raise plan)) $
+        send (ShowWindows (map wrWindowId (K.raise plan)))
+    unless (null (K.park plan)) $
+        send (HideWindows (map wrWindowId (K.park plan)))
+    forM_ (K.focus plan) $ \w -> send (FocusWindow (wrWindowId w) (wrPid w))
+
+    now <- io getCurrentTime
+    when (K.movedFocus plan) $
+        modify $ \s -> s { pendingWorkspaceFocus = Nothing, emptyWorkspaceGuardUntil = Nothing }
+    when (isNothing target) $
+        modify $ \s -> s { emptyWorkspaceGuardUntil = Just (armEmptyWorkspaceGuard now) }
+    modify $ \s -> s
+        { windowRects = K.positions plan
+        , frameRepairs = retainRepairs (K.positions plan) (frameRepairs s)
+        , mapped = K.visible plan
+        , focusIntent = armingIntent now (K.settling plan) target
+        }
+
+    mode <- gets inputMode
+    send (SetWorkspaceIndicator (W.currentTag ws ++ if mode == "default" then "" else " \x2020"))
+    warp <- gets warpOnSwitch
+    when warp $ forM_ (K.warp plan) (send . uncurry WarpMouse)
 
 -- | Persist the current state, at most once per 'saveThrottleSeconds'.
 --
@@ -468,25 +278,6 @@ maybeSaveState = do
 saveThrottleSeconds :: NominalDiffTime
 saveThrottleSeconds = 0.25
 
--- | Every screen that is currently displaying a workspace: the focused
--- one first, then the secondary monitors.
-screensOf :: W.StackSet i l a sid sd -> [W.Screen i l a sid sd]
-screensOf ws = W.current ws : W.visible ws
-
--- | All windows visible on any screen (current + visible), including
--- floating windows.
-allVisibleWindows :: WindowSet -> [WindowRef]
-allVisibleWindows ws =
-    concatMap (W.integrate' . W.stack . W.workspace) (screensOf ws)
-
--- | Every managed window across all workspaces — current, visible, and
--- hidden. Used to hide declaratively: anything here that is not in
--- 'allVisibleWindows' should be parked off-screen.
-allManagedWindows :: WindowSet -> [WindowRef]
-allManagedWindows ws =
-    concatMap (W.integrate' . W.stack)
-              (map W.workspace (W.current ws : W.visible ws) ++ W.hidden ws)
-
 -- | Re-send the park command for every managed window that should not be
 -- on screen. macOS un-parks hidden windows in bulk during native-fullscreen
 -- Space transitions: each corner-parked window is silently re-constrained
@@ -502,48 +293,10 @@ reassertHiddenWindows :: M ()
 reassertHiddenWindows = do
     ws <- gets windowset
     stickySet <- gets sticky
-    let visible = allVisibleWindows ws
-        toHide = filter (\w -> w `notElem` visible && not (S.member w stickySet))
-                        (allManagedWindows ws)
+    let toHide = K.hiddenWindows stickySet ws
     unless (null toHide) $ do
         conn <- asks connection
         io $ sendCommand conn (HideWindows (map wrWindowId toHide))
-
--- | How many times in one second a hidden window is parked again for
--- reporting itself on screen.
-maxParkRetries :: Int
-maxParkRetries = 5
-
--- | Whether to park the hidden windows again for one that has just reported
--- itself on screen, given how often that was done for it already: the new
--- count, or 'Nothing' to leave it.
---
--- Parking a window that cannot be moved makes it report its frame, and a
--- report is what a window is parked for. With a window in native
--- fullscreen that went round a hundred times a second for as long as the
--- fullscreen Space was showing. A window left alone here is parked again
--- by the next front-app change, screen change or workspace switch.
-parkRetry :: UTCTime -> Maybe ParkRetries -> Maybe ParkRetries
-parkRetry now asked = case asked of
-    Just r | diffUTCTime now (prSince r) < 1 ->
-        if prAsked r < maxParkRetries then Just r { prAsked = prAsked r + 1 } else Nothing
-    _ -> Just (ParkRetries now 1)
-
--- | Is this frame parked: on every screen, what shows of it is at most a
--- two-point sliver in one dimension (or nothing)? This is the same rule
--- mcmonad-core applies (@isAlreadyParked@ in
--- @core\/Sources\/MCMonadCore\/IPC\/ParkGeometry.swift@), and the two have
--- to agree: the brain uses it to decide whether a hidden window has drifted
--- back on screen and needs re-parking, the core to decide whether a re-sent
--- park still needs a write. It says nothing about /which/ corner, because
--- the core picks whichever bottom corner hides the window best for the
--- current arrangement (left edge of a leftmost screen, right edge of a
--- rightmost one, and a one-point row on a neighbour for a screen with a
--- neighbour on each side).
-frameIsParked :: [Rectangle] -> Rectangle -> Bool
-frameIsParked screenRects r = all sliver screenRects
-  where
-    sliver sr = let (w, h) = overlapSides r sr in w <= 2 || h <= 2
 
 -- | Decide what to do about a window whose frame is off the one we last
 -- asked for. Called from a SetFrames readback ('WindowFrameDefied'), from
@@ -562,77 +315,28 @@ frameIsParked screenRects r = all sliver screenRects
 -- genuinely refuses cannot loop forever.
 repairFrame :: Word32 -> Int32 -> Rectangle -> Rectangle -> M ()
 repairFrame wid pid want actual = do
-    reps <- gets frameRepairs
-    let attempts = maybe 0 frAttempts (M.lookup wid reps)
-        keep r = modify $ \s -> s { frameRepairs = M.insert wid r (frameRepairs s) }
-    case repairStep want actual attempts of
-        RepairForget -> do
-            modify $ \s -> s { frameRepairs = M.delete wid (frameRepairs s) }
-            when (attempts > 0) $
-                io $ logTS $ "REPAIR: " ++ show wid ++ " settled after "
-                           ++ show attempts ++ " attempt(s)"
-        RepairDone ->
-            io $ logTS $ "REPAIR: " ++ show wid ++ " still off after "
-                       ++ show attempts ++ " attempt(s); giving up"
-        RepairResend -> do
-            io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
-            windows id
-            -- 'windows' clears any tracking entry for a window it just sent
-            -- a frame for, so the attempt count is kept *after* it runs,
-            -- not before, or it would be wiped by the very call that
-            -- records it.
-            keep (FrameRepair pid want (attempts + 1))
-
--- | What to do with a window whose readback found it off its wanted frame.
-data RepairStep
-    = RepairForget   -- ^ position and size both match: the layout landed, drop the entry
-    | RepairDone     -- ^ already re-sent the maximum number of times: leave it
-    | RepairResend   -- ^ position and/or size are off: re-send the frame
-    deriving (Eq, Show)
-
--- | How many times a frame is re-sent for a single layout decision before
--- a window that keeps refusing it is left alone.
-maxRepairAttempts :: Int
-maxRepairAttempts = 3
-
--- | The repair step for a wanted frame, the observed frame, and how many
--- times the frame has already been re-sent for this layout decision.
---
--- Position and size are treated symmetrically: a window can refuse a
--- cross-display position write outright, with no later event ever
--- correcting it, so a defiance of position alone has to be actively
--- re-sent the same as a defiance of size.
-repairStep :: Rectangle -> Rectangle -> Int -> RepairStep
-repairStep want actual attempts
-    | sameSize && samePosition = RepairForget
-    | attempts >= maxRepairAttempts = RepairDone
-    | otherwise = RepairResend
-  where
-    samePosition = abs (rect_x want - rect_x actual) < 1.5
-                && abs (rect_y want - rect_y actual) < 1.5
-    sameSize = abs (rect_w want - rect_w actual) < 1.5
-            && abs (rect_h want - rect_h actual) < 1.5
+    -- Swift rereads a defied frame after a grace period. A newer plan can
+    -- have parked the window, reused its id or replaced the target by then.
+    current <- gets (M.lookup (WindowRef wid pid) . windowRects)
+    when (current == Just want) $ do
+        attempts <- gets (maybe 0 frAttempts . M.lookup wid . frameRepairs)
+        case repairStep want actual attempts of
+            RepairForget -> do
+                modify $ \s -> s { frameRepairs = M.delete wid (frameRepairs s) }
+                when (attempts > 0) $ io $ logTS $
+                    "REPAIR: " ++ show wid ++ " settled after " ++ show attempts ++ " attempt(s)"
+            RepairDone ->
+                io $ logTS $ "REPAIR: " ++ show wid ++ " still off after "
+                           ++ show attempts ++ " attempt(s); giving up"
+            RepairResend -> do
+                io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
+                let next = FrameRepair pid want (attempts + 1)
+                modify $ \s -> s { frameRepairs = M.insert wid next (frameRepairs s) }
+                windows id
 
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.
 toFrameAssignment :: (WindowRef, Rectangle) -> FrameAssignment
 toFrameAssignment (wr, rect) = FrameAssignment (wrWindowId wr) (wrPid wr) rect
-
--- | Resolve floating window positions. Converts RationalRect (0..1 fractions)
--- to absolute screen coordinates based on the screen the window is on.
-resolveFloating :: WindowSet -> [(WindowRef, Rectangle)]
-resolveFloating ws =
-    [ (w, absoluteRect)
-    | (w, W.RationalRect rx ry rw rh) <- M.toList (W.floating ws)
-    -- Only include floating windows that are visible on some screen
-    , w `elem` allVisibleWindows ws
-    , let screenR = findScreenForWindow w ws
-          absoluteRect = Rectangle
-              { rect_x = fromRational rx * rect_w screenR + rect_x screenR
-              , rect_y = fromRational ry * rect_h screenR + rect_y screenR
-              , rect_w = fromRational rw * rect_w screenR
-              , rect_h = fromRational rh * rect_h screenR
-              }
-    ]
 
 -- ---------------------------------------------------------------------------
 -- Overlay / menubar snapshot
@@ -736,67 +440,11 @@ attributeIgnoredWindows ignored ws target facts =
           , not (frameIsParked (map snd screens) fr)
           , homeOf fr == nearest ]
   where
-    screens = [ (W.screen s, screenRect (W.screenDetail s)) | s <- screensOf ws ]
+    screens = [ (W.screen s, screenRect (W.screenDetail s)) | s <- W.screens ws ]
     nearest = fst (minimumBy (comparing (\(_, r) -> originDist2 r target)) screens)
     homeOf fr = fst (maximumBy (comparing (\(_, r) -> rectOverlapArea fr r)) screens)
     originDist2 a b =
         (rect_x a - rect_x b) ^ (2 :: Int) + (rect_y a - rect_y b) ^ (2 :: Int)
-
--- | Per-axis extent of the overlap of two rects (0 where they don't meet).
-overlapSides :: Rectangle -> Rectangle -> (Double, Double)
-overlapSides a b = (axis rect_x rect_w, axis rect_y rect_h)
-  where
-    axis pos len = max 0 (min (pos a + len a) (pos b + len b) - max (pos a) (pos b))
-
--- | Area of the intersection of two rects (0 if they don't overlap).
-rectOverlapArea :: Rectangle -> Rectangle -> Double
-rectOverlapArea a b =
-    let x1 = max (rect_x a) (rect_x b)
-        y1 = max (rect_y a) (rect_y b)
-        x2 = min (rect_x a + rect_w a) (rect_x b + rect_w b)
-        y2 = min (rect_y a + rect_h a) (rect_y b + rect_h b)
-    in max 0 (x2 - x1) * max 0 (y2 - y1)
-
--- | Find the screen rectangle for a given window. Falls back to the current
--- screen if the window is not found on any screen.
-findScreenForWindow :: WindowRef -> WindowSet -> Rectangle
-findScreenForWindow w ws =
-    case find (windowOnScreen w) (W.current ws : W.visible ws) of
-        Just scr -> screenRect (W.screenDetail scr)
-        Nothing  -> screenRect (W.screenDetail (W.current ws))
-  where
-    windowOnScreen win scr =
-        win `elem` W.integrate' (W.stack (W.workspace scr))
-
--- | The currently-displayed screen whose rect has the greatest overlap
--- with a given frame -- e.g. the landing position of a completed window
--- drag. Falls back to the current screen if the frame overlaps no
--- display (shouldn't normally happen: AppKit constrains window frames to
--- the display union).
-screenAt :: Rectangle -> W.StackSet String l a ScreenId ScreenDetail
-         -> W.Screen String l a ScreenId ScreenDetail
-screenAt r ws = case sortBy (comparing (Down . overlapArea)) (screensOf ws) of
-    (best:_) -> best
-    []       -> W.current ws
-  where
-    overlapArea scr = rectOverlapArea r (screenRect (W.screenDetail scr))
-
--- | The workspace tag to reassign @wr@ to, if @rect@ (its new frame) lands
--- on a different screen than the workspace it's currently in -- e.g. a
--- drag that crossed screens. 'Nothing' if it's already on the right one
--- (including if @wr@ isn't a member of @ws@ at all), so callers can treat
--- it as "nothing to do" directly. Shared by every place a window's frame
--- can change out from under mcmonad's own bookkeeping: an Option-drag
--- ('MCMonad.Main' \/ @WindowDragCompleted@) and, for native floats, any
--- AX frame change at all ('MCMonad.Main' \/ @WindowFrameChanged@), since
--- those are real native windows a user can drag by their own title bar.
-crossedScreenTag :: Eq a => a -> Rectangle -> W.StackSet String l a ScreenId ScreenDetail
-                 -> Maybe String
-crossedScreenTag wr rect ws = do
-    cur <- W.findTag wr ws
-    let dropTag = W.tag (W.workspace (screenAt rect ws))
-    guard (cur /= dropTag)
-    pure dropTag
 
 -- ---------------------------------------------------------------------------
 -- Window lifecycle
@@ -890,63 +538,6 @@ pruneReclaims now m
         . M.toList $ fresh
   where
     fresh = M.filter (\(_, at) -> diffUTCTime now at <= reclaimOriginTTL) m
-
--- | Insert a window, apply the manage hook's transform, then the
--- destroy/recreate route. The route runs last, so it wins when both apply;
--- with no origin it is 'id'.
---
--- A recognized origin also overrides a hook decision that would delete
--- the window outright (e.g. 'MCMonad.ManageHook.doIgnore'): an origin
--- means this isn't a window the hook is seeing for the first time, it's
--- one mcmonad already managed, continuing under a new identity, so a
--- rule meant for genuinely new windows must not be able to drop it. The
--- shiftWin route below can't undo that deletion on its own -- it's a
--- no-op on a window that isn't present -- so the reinsertion has to
--- happen before it runs.
-placeManaged
-    :: WindowRef
-    -> Maybe String
-    -> (W.StackSet String l WindowRef ScreenId ScreenDetail
-        -> W.StackSet String l WindowRef ScreenId ScreenDetail)
-    -> W.StackSet String l WindowRef ScreenId ScreenDetail
-    -> W.StackSet String l WindowRef ScreenId ScreenDetail
-placeManaged wr originTag transform ws =
-    maybe id (`W.shiftWin` wr) originTag (reinstateIfDropped (transform (W.insertUp wr ws)))
-  where
-    reinstateIfDropped ws'
-        | isJust originTag && not (W.member wr ws') = W.insertUp wr ws'
-        | otherwise = ws'
-
--- | The windows to bring to the front after a pass, last on top, given
--- the floating windows, the windows that just came on screen and all
--- visible windows. Nothing is raised unless something came on screen:
--- raising on every pass moves keyboard focus between an application's
--- windows. When something did, the new tiled windows go up first and
--- then every visible floating window, new or not, so that a float that
--- was already there (a sticky one, say) is not buried by the tiles that
--- just arrived.
-raiseOrder :: Ord a => S.Set a -> [a] -> [a] -> [a]
-raiseOrder floats shown visible
-    | null shown = []
-    | otherwise  = filter (not . isFloat) shown ++ filter isFloat visible
-  where isFloat = (`S.member` floats)
-
--- | The native floats that still are: those the window set floats, and
--- those a restore still holds to float again. A window leaves the rest by
--- any of several routes (sunk by a hotkey, destroyed, dropped by a hook),
--- and one left behind here is sent its old frame on top of the layout's
--- every time its workspace is shown.
-stillNative :: Ord a => W.StackSet i l a sid sd -> M.Map a pending -> M.Map a r -> M.Map a r
-stillNative ws pending = M.filterWithKey $ \w _ ->
-    M.member w (W.floating ws) || M.member w pending
-
--- | Windows to park after a pass. Orphans (windows a layout left without a
--- rect) are always parked; the windows leaving the visible set only when
--- that set changed.
-windowsToPark :: Bool -> [WindowRef] -> [WindowRef] -> [WindowRef]
-windowsToPark visibleChanged leaving orphaned
-    | visibleChanged = leaving ++ orphaned
-    | otherwise = orphaned
 
 -- | Manage a new window: run the manage hook, insert it into the current
 -- workspace, and apply any hook-specified transformations (float, shift, etc.).
@@ -1085,7 +676,7 @@ restorePlacement wi = do
                 -- sits wherever its app left it. Park it explicitly
                 -- (same reasoning as the routed case in 'manage').
                 ws' <- gets windowset
-                unless (wr `elem` allVisibleWindows ws') reassertHiddenWindows
+                unless (wr `elem` visibleScreenWindows ws') reassertHiddenWindows
                 return True
         _ -> return False
 
@@ -1160,31 +751,6 @@ unmanage w = do
         -- hundreds before this used the full delete.
         windows (W.delete w)
 
--- | Replace every occurrence of one window with another across every
--- workspace, preserving exact stack position and floating geometry —
--- unlike removing and reinserting, which loses position. The two refs
--- are taken as a given correspondence; this does not look for or
--- validate one itself.
-replaceWindowIdentity
-    :: Ord a => a -> a
-    -> W.StackSet String l a ScreenId ScreenDetail
-    -> W.StackSet String l a ScreenId ScreenDetail
-replaceWindowIdentity old new ws
-    | old == new = ws
-    | otherwise = (W.mapWorkspace replaceInWorkspace ws)
-        { W.floating = case M.lookup old (W.floating ws) of
-            Just rect -> M.insert new rect (M.delete old (W.floating ws))
-            Nothing   -> W.floating ws
-        }
-  where
-    replaceInWorkspace wsp = wsp { W.stack = fmap replaceInStack (W.stack wsp) }
-    replaceInStack stk = stk
-        { W.focus = sub (W.focus stk)
-        , W.up    = map sub (W.up stk)
-        , W.down  = map sub (W.down stk)
-        }
-    sub w = if w == old then new else w
-
 -- | Collapse a destroy immediately followed by a create for the same
 -- process into one state transition and one relayout, instead of the
 -- destroy's removal and the create's insertion each pushing their own
@@ -1199,8 +765,9 @@ replaceWindowIdentity old new ws
 handleManagedReplacement :: WindowRef -> WindowInfo -> M ()
 handleManagedReplacement old winfo = do
     ws <- gets windowset
-    when (W.member old ws) $ do
-        let new = WindowRef (wiWindowId winfo) (wiPid winfo)
+    let new = WindowRef (wiWindowId winfo) (wiPid winfo)
+    isNative <- gets (M.member old . nativeFloats)
+    when (not isNative && K.canReplace ws old new) $ do
         modify $ \s -> s
             { sticky = if S.member old (sticky s)
                            then S.insert new (S.delete old (sticky s))
@@ -1848,56 +1415,6 @@ rescreen newScreens = do
             -- nothing, and the screens are also reported when the active
             -- macOS Space changes, which un-parks windows silently.
             reassertHiddenWindows
-
--- | The pure half of 'rescreen': map the new @(ScreenId, ScreenDetail)@
--- list onto the existing workspaces. 'Nothing' when there are no
--- screens to assign to.
---
--- Generic over the workspace/window types so the properties can drive
--- it directly.
-reassignScreens
-    :: (Eq i, Eq sid, Ord sid)
-    => [(sid, sd)]
-    -> W.StackSet i l a sid sd
-    -> Maybe (W.StackSet i l a sid sd)
-reassignScreens newDetails ws = case assigned of
-    []           -> Nothing
-    (firstScr:_) ->
-        let newCurrent = case find ((== oldCurrentSid) . W.screen) assigned of
-                Just scr -> scr
-                Nothing  -> firstScr   -- focused monitor was unplugged
-        in Just ws { W.current = newCurrent
-                   , W.visible = filter ((/= W.screen newCurrent) . W.screen)
-                                        assigned
-                   , W.hidden  = newHidden
-                   }
-  where
-    liveSids      = S.fromList (map fst newDetails)
-    oldScreens    = screensOf ws
-    oldCurrentSid = W.screen (W.current ws)
-    heldBySid     = M.fromList [ (W.screen s, W.workspace s) | s <- oldScreens ]
-
-    -- Workspaces whose monitor disappeared, then the hidden pool.
-    -- Orphans first: they were on a screen a moment ago, so they are the
-    -- better candidates for a newly-appeared one.
-    orphans = [ W.workspace s | s <- oldScreens
-              , not (W.screen s `S.member` liveSids) ]
-    pool    = orphans ++ W.hidden ws
-
-    -- Walk the new screen list, giving each id back its own workspace
-    -- where possible and drawing from the pool otherwise.
-    (assigned, newHidden) = assign newDetails pool
-    assign []               leftover = ([], leftover)
-    assign ((sid, sd):rest) leftover =
-        case M.lookup sid heldBySid of
-            Just wsp ->
-                let (done, rest') = assign rest leftover
-                in (W.Screen wsp sid sd : done, rest')
-            Nothing -> case leftover of
-                (wsp:leftover') ->
-                    let (done, rest') = assign rest leftover'
-                    in (W.Screen wsp sid sd : done, rest')
-                [] -> assign rest []   -- no workspace to spare
 
 -- ---------------------------------------------------------------------------
 -- Viewing workspaces by learnedAffinity

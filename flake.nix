@@ -16,7 +16,8 @@
       in
       {
         packages = rec {
-          mcmonad = hsPkgs.callCabal2nix "mcmonad" ./haskell { };
+          mcmonad-kernel = hsPkgs.callCabal2nix "mcmonad-kernel" ./kernel { };
+          mcmonad = hsPkgs.callCabal2nix "mcmonad" ./haskell { inherit mcmonad-kernel; };
 
           # GHC with the mcmonad library available — used by recompile
           # so users can compile ~/.config/mcmonad/mcmonad.hs
@@ -26,6 +27,20 @@
             hp.xmonad-contrib
           ]);
 
+          default = if pkgs.stdenv.isDarwin then
+            pkgs.symlinkJoin {
+              name = "mcmonad";
+              paths = [
+                self.packages.${system}.mcmonad
+                self.packages.${system}.mcmonad-core
+              ];
+            }
+          else
+            self.packages.${system}.mcmonad;
+
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin (let
+          inherit (self.packages.${system}) mcmonad mcmonad-ghc;
+        in rec {
           mcmonad-core = pkgs.stdenv.mkDerivation {
             pname = "mcmonad-core";
             version = "0.1.0";
@@ -141,23 +156,18 @@
 
           awake = inputs.awake.packages.${system}.default;
 
-          default = if pkgs.stdenv.isDarwin then
-            pkgs.symlinkJoin {
-              name = "mcmonad";
-              paths = [
-                self.packages.${system}.mcmonad
-                self.packages.${system}.mcmonad-core
-              ];
-            }
-          else
-            self.packages.${system}.mcmonad;
-
           # Built without the later inbox; `mcmonad-app.override { later = …; }`
           # (services.mcmonad.later in home-manager) builds it in.
           mcmonad-app = pkgs.callPackage ./nix/app-bundle.nix {
             inherit mcmonad mcmonad-core mcmonad-ghc awake;
             later = null;
           };
+        });
+
+        checks = {
+          kernel = self.packages.${system}.mcmonad-kernel;
+          brain = self.packages.${system}.mcmonad;
+          projection = import ./proof { inherit pkgs; kernel = self.checks.${system}.kernel; };
         };
 
         apps.verify-bundle = {

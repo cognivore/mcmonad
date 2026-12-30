@@ -4,7 +4,7 @@
 -- the default config in an isolated home, with this process in the
 -- daemon's place on the other end of the socket.
 module Replay
-    ( replayMain
+    ( replayMain, replayWith
     , Brain
     , event
     , sendMessage
@@ -21,7 +21,7 @@ import Data.Aeson.Types (Pair, parseMaybe)
 import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Text (Text)
-import MCMonad (mcmonad, defaultConfig)
+import MCMonad (Layout, MConfig, mcmonad, defaultConfig)
 import Network.Socket
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
 import System.Environment (getArgs, getEnvironment, getExecutablePath)
@@ -37,8 +37,12 @@ newtype Brain = Brain Handle
 -- | Run a replay. The optional binary argument runs the same assertions
 -- against the user's compiled config.
 replayMain :: String -> (Brain -> IO ()) -> IO ()
-replayMain name replay = getArgs >>= \args -> case args of
-    ["--test-child"] -> mcmonad defaultConfig
+replayMain = replayWith defaultConfig
+
+-- | Run a config-specific test against the real event loop.
+replayWith :: MConfig Layout -> String -> (Brain -> IO ()) -> IO ()
+replayWith config name replay = getArgs >>= \args -> case args of
+    ["--test-child"] -> mcmonad config
     [] -> do
         self <- getExecutablePath
         isolated name replay (proc self ["--test-child"])

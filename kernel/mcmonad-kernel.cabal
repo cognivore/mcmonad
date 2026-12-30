@@ -1,0 +1,31 @@
+cabal-version: 3.0
+name:          mcmonad-kernel
+version:       0.1.0.0
+build-type:    Simple
+synopsis:      Pure StackSet transitions and macOS window projections
+
+common defaults
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  build-depends:
+    base >= 4.16 && < 5,
+    containers,
+    time,
+    xmonad >= 0.18
+
+library
+  import: defaults
+  hs-source-dirs: src
+  exposed-modules:
+    MCMonad.Kernel
+    MCMonad.Kernel.Types
+    MCMonad.Kernel.Affinity
+    MCMonad.Kernel.Focus
+    MCMonad.Kernel.Geometry
+
+test-suite finite-model
+  import: defaults
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: tests
+  build-depends: mcmonad-kernel

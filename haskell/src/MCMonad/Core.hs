@@ -34,8 +34,7 @@ module MCMonad.Core
     , LayoutClass(..)
     , SomeMessage, Message, fromMessage, someMessage
       -- * Layout messages (re-exported from xmonad)
-    , Resize(..), IncMasterN(..)
-    , ChangeLayout(..)
+    , Resize, IncMasterN, ChangeLayout
       -- * Geometry
     , Rectangle(..)
     , FrameRepair(..)
@@ -66,19 +65,15 @@ import Control.Exception (SomeException, catch)
 import Control.Monad (guard)
 import Control.Monad.Reader
 import Control.Monad.State.Strict
-import Data.Aeson (FromJSON(..), ToJSON(..), (.=), (.:))
-import qualified Data.Aeson as Aeson
 import Data.IORef (IORef)
 import Data.Int (Int32)
-import Data.List (find)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
-import qualified Data.Set as Set
 import Data.Text (Text)
-import Data.Time.Clock (UTCTime, NominalDiffTime, addUTCTime)
+import Data.Time.Clock (UTCTime)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import Data.Time.LocalTime (getZonedTime)
-import Data.Typeable (Typeable, cast)
+import Data.Typeable (Typeable)
 import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 import System.IO (Handle, hPutStrLn, stderr)
@@ -86,6 +81,14 @@ import Text.Read (Lexeme(..), Read(..), ReadPrec, lexP, parens, (+++))
 import qualified XMonad.Core as XMonad
 import qualified XMonad.Layout as XMonad (Resize(..), IncMasterN(..), ChangeLayout(..))
 import qualified XMonad.StackSet as W
+
+import MCMonad.Kernel.Types
+import MCMonad.Kernel.Affinity
+    ( ScreenRole(..), roleName, parseRole, AffinityRule(..), ViewMode(..)
+    , updateAffinities, visibleAffinities )
+import MCMonad.Kernel.Focus
+import MCMonad.Kernel.Geometry (FrameRepair(..), ParkRetries(..))
+import MCMonad.Wire.Instances ()
 
 -- ---------------------------------------------------------------------------
 -- Logging
@@ -99,28 +102,6 @@ logTS :: String -> IO ()
 logTS msg = do
     t <- getZonedTime
     hPutStrLn stderr (formatTime defaultTimeLocale "%H:%M:%S%3Q " t ++ msg)
-
--- ---------------------------------------------------------------------------
--- Window identifier for macOS
-
--- | A reference to a macOS window, identified by its CGWindowID and owning PID.
---
--- This is the *only* identity mcmonad uses. The CGWindowID is assigned by
--- macOS's WindowServer and is stable for the lifetime of the WindowServer
--- session — which spans Mod-q recompiles, mcmonad-core daemon restarts,
--- launchd kicks, and any other restart of mcmonad's own processes. The
--- PID is stable for the lifetime of the owning app. Together they
--- uniquely identify a live window.
---
--- On logout / reboot, the WindowServer dies and the apps die with it.
--- The windows that come back after login are *new* objects in new
--- processes with new identities. mcmonad does not attempt to bridge
--- across that gap; the manage hook is the sole mechanism for placing
--- newly-created windows on workspaces.
-data WindowRef = WindowRef
-    { wrWindowId :: !Word32
-    , wrPid      :: !Int32
-    } deriving (Eq, Ord, Show, Read, Generic)
 
 -- | Cached subset of 'MCMonad.IPC.WindowInfo' kept per managed window,
 -- so 'MCMonad.Operations.windows' can build snapshots without making
@@ -263,116 +244,6 @@ data StateSnapshot = StateSnapshot
       -- records where every window belongs, confirmed or not.
     }
 
-instance FromJSON WindowRef where
-    parseJSON = Aeson.withObject "WindowRef" $ \v ->
-        WindowRef <$> v .: "windowId" <*> v .: "pid"
-
-instance ToJSON WindowRef where
-    toJSON (WindowRef wid pid) =
-        Aeson.object ["windowId" .= wid, "pid" .= pid]
-
--- Hashable-like hashing for use as Map keys. WindowRef already derives Ord,
--- which is sufficient for Map/Set usage.
-
--- ---------------------------------------------------------------------------
--- Screen types
-
--- | Screen identifier.
-newtype ScreenId = S Int
-    deriving (Eq, Ord, Show, Read, Enum, Num, Integral, Real)
-
--- | Physical screen geometry.
-data ScreenDetail = SD { screenRect :: !Rectangle }
-    deriving (Eq, Show, Read)
-
--- ---------------------------------------------------------------------------
--- Screen roles and affinity rules
---
--- What they mean and how they resolve is documented in "MCMonad.Affinity";
--- the types live here because 'MState' carries them.
-
--- | What a screen is /for/. Assigned per display by mcmonad-core (from the
--- arrangement, or by the user in the launcher); the brain sees the role
--- next to each screen's geometry and never left or right.
-data ScreenRole
-    = Primary
-    | Secondary
-    | Tertiary
-    | AuxPrimary
-    | AuxSecondary
-    | AuxTertiary
-    deriving (Eq, Ord, Show, Read, Enum, Bounded)
-
--- | Wire spelling, shared with mcmonad-core.
-roleName :: ScreenRole -> String
-roleName Primary      = "primary"
-roleName Secondary    = "secondary"
-roleName Tertiary     = "tertiary"
-roleName AuxPrimary   = "aux-primary"
-roleName AuxSecondary = "aux-secondary"
-roleName AuxTertiary  = "aux-tertiary"
-
-parseRole :: String -> Maybe ScreenRole
-parseRole s = case [ r | r <- [minBound .. maxBound], roleName r == s ] of
-    (r:_) -> Just r
-    []    -> Nothing
-
--- | One line of an affinity configuration ('MCMonad.Config.affinity').
-data AffinityRule
-    = Pin ScreenRole [String]
-      -- ^ These workspaces belong to this role; to 'Primary' while its
-      -- screen is not attached.
-    | SplitAcross [ScreenRole] [String]
-      -- ^ These workspaces are cut into as many contiguous chunks as
-      -- there are roles and dealt out in order; with only some roles
-      -- attached the /last/ chunks take the attached roles and the
-      -- earlier chunks return to 'Primary'.
-    deriving (Eq, Show)
-
--- | How a workspace is viewed ('MCMonad.Config.viewMode').
-data ViewMode
-    = Affine   -- ^ On its role's screen, focus following (the default).
-    | Classic  -- ^ xmonad's greedy view: onto the screen the user is on.
-    deriving (Eq, Show)
-
--- ---------------------------------------------------------------------------
--- Geometry
-
--- | A rectangle in macOS screen coordinates (origin top-left, doubles).
-data Rectangle = Rectangle
-    { rect_x :: !Double
-    , rect_y :: !Double
-    , rect_w :: !Double
-    , rect_h :: !Double
-    } deriving (Eq, Show, Read, Generic)
-
--- | A window whose SetFrames readback found it off the frame we asked for.
--- 'frAttempts' counts how many times the size has been re-sent for that
--- layout decision, capped at 'MCMonad.Operations.maxRepairAttempts' so a
--- window that permanently refuses the size eventually stops being retried.
--- See 'MCMonad.Operations.repairFrame'.
-data FrameRepair = FrameRepair
-    { frPid      :: !Int32
-    , frWant     :: !Rectangle
-    , frAttempts :: !Int
-    } deriving (Show)
-
--- | How often a hidden window has been parked again after reporting itself
--- on screen, in the second that began when it first did. See
--- 'MCMonad.Operations.parkRetry'.
-data ParkRetries = ParkRetries
-    { prSince :: !UTCTime
-    , prAsked :: !Int
-    } deriving (Eq, Show)
-
-instance FromJSON Rectangle where
-    parseJSON = Aeson.withObject "Rectangle" $ \v ->
-        Rectangle <$> v .: "x" <*> v .: "y" <*> v .: "w" <*> v .: "h"
-
-instance ToJSON Rectangle where
-    toJSON (Rectangle x y w h) =
-        Aeson.object ["x" .= x, "y" .= y, "w" .= w, "h" .= h]
-
 -- ---------------------------------------------------------------------------
 -- Message system
 
@@ -458,7 +329,7 @@ instance Read (Layout a) where
 -- The WindowSet — xmonad's StackSet instantiated with our types
 
 -- | The complete window manager state: all workspaces, screens, and windows.
-type WindowSet = W.StackSet String (Layout WindowRef) WindowRef ScreenId ScreenDetail
+type WindowSet = Desktop (Layout WindowRef)
 
 -- | A single workspace.
 type WindowSpace = W.Workspace String (Layout WindowRef) WindowRef
@@ -733,297 +604,3 @@ withConnection f = asks connection >>= f
 -- | Access the current window set.
 withWindowSet :: (WindowSet -> M a) -> M a
 withWindowSet f = gets windowset >>= f
-
--- ---------------------------------------------------------------------------
--- Affinity tracking
-
--- | Record current workspace-to-screen associations. Visible workspaces
--- get their screen recorded; hidden workspaces retain their previous affinity.
-updateAffinities :: Ord i => W.StackSet i l a sid sd -> Map.Map i sid -> Map.Map i sid
-updateAffinities ws existing =
-    Map.union (visibleAffinities ws) existing
-
--- | The screen each currently visible workspace is shown on.
-visibleAffinities :: Ord i => W.StackSet i l a sid sd -> Map.Map i sid
-visibleAffinities ws = Map.fromList
-    [ (W.tag (W.workspace scr), W.screen scr)
-    | scr <- W.current ws : W.visible ws
-    ]
-
--- ---------------------------------------------------------------------------
--- Focus resolution
---
--- This pure helper translates a precise AX-derived @(wid, pid)@ signal
--- from Swift into a state transition on the 'WindowSet'. A PID-only
--- front-app notification is first refined by querying macOS for this exact
--- identity; it must not reconstruct a window choice from the PID.
-
--- | Windows on every screen's workspace — current *and* secondary
--- monitors — but never a hidden workspace.
---
--- macOS-originated focus events fire for an enormous number of reasons
--- we can't disambiguate from the user's intent: a background tab
--- repaint, a network callback, an app deactivating as a side effect of
--- *our own* 'FocusWindow' command. The 'NSWorkspace' frontmost-app
--- notification fires when an app activates, including as the immediate
--- side effect of macOS opening a new window of that app.
---
--- The hidden-workspace exclusion is load-bearing and permanent: an
--- early version used 'W.allWindows', which let a window on a hidden
--- workspace claim focus and silently dragged that whole workspace onto
--- the current screen via 'W.focusWindow''s implicit 'view' call.
--- Nothing about a spurious AX event should be able to change *what is
--- displayed*.
---
--- Including the secondary screens, by contrast, cannot rearrange
--- anything: those workspaces are already on those monitors, so
--- 'W.focusWindow' only moves which screen is 'W.current'. That is
--- precisely "the active workspace follows window focus" — click a
--- window on the other monitor and mcmonad's notion of "here" follows
--- your eyes.
---
--- This scope was tried once before and reverted, because AX bounce
--- cascades used to be indistinguishable from user intent and would
--- yank the current screen across monitors (the
--- Mod-j-cycles-out-to-the-other-screen bug; the
--- new-Ghostty-tab-lands-on-the-wrong-screen bug). 'FocusIntent' is
--- what makes it safe now: while mcmonad has an outstanding
--- 'FocusWindow' command, contradicting events are pushed back rather
--- than believed, and the intent is only disarmed by 'UserMouseDown' —
--- an actual physical click — or by the command settling.
-visibleScreenWindows :: W.StackSet i l a sid sd -> [a]
-visibleScreenWindows ws =
-    concatMap (W.integrate' . W.stack . W.workspace)
-              (W.current ws : W.visible ws)
-
--- | Resolve focus from a precise AX focused-window-changed event.
---
--- Returns the updated StackSet when the target window is on some
--- screen's workspace and isn't already focused; 'Nothing' otherwise
--- (no-op).
---
--- This is the path that fixes the multi-window-per-app focus bug: the
--- AX observer reports the *exact* CGWindowID the user activated, so we
--- never have to guess among windows that share a PID. Because the
--- signal is exact, it is also the path allowed to move the current
--- screen — clicking a window on the secondary monitor makes that
--- monitor current. See 'visibleScreenWindows' for why hidden
--- workspaces stay out of reach.
---
--- Polymorphic in the StackSet type parameters so the test suite (which
--- uses @Int@ for the layout slot) can exercise this directly.
-resolveFocusedWindow
-    :: (Eq i, Eq sid)
-    => Word32 -> Int32
-    -> W.StackSet i l WindowRef sid sd
-    -> Maybe (W.StackSet i l WindowRef sid sd)
-resolveFocusedWindow wid pid ws =
-    case find match (visibleScreenWindows ws) of
-        Just wr | W.peek ws /= Just wr -> Just (W.focusWindow wr ws)
-        _                              -> Nothing
-  where
-    match w = wrWindowId w == wid && wrPid w == pid
-
--- ---------------------------------------------------------------------------
--- macOS focus authority
---
--- When 'MCMonad.Operations.windows' commits a focus change, it tells
--- mcmonad-core which window macOS should focus by sending a 'FocusWindow'
--- IPC command. macOS then runs the four-step SLPS focus protocol and may
--- fire any number of follow-up notifications:
---
---   * AX 'kAXFocusedWindowChangedNotification' for the new window
---     (confirmation),
---   * AX 'kAXFocusedWindowChangedNotification' for the *previously*-focused
---     window because the previous app briefly regains focus during macOS'
---     own focus-settling (bounce),
---   * AX 'kAXFocusedWindowChangedNotification' for an unrelated third-app
---     window because some other AX observer fired during the settling
---     cascade (spurious cross-app divergence),
---   * NSWorkspace 'didActivateApplicationNotification' for the new app
---     (confirmation),
---   * NSWorkspace 'didActivateApplicationNotification' for the previously-
---     focused app (bounce).
---
--- Cases 2, 3, and 5 are all macOS-side noise: mcmonad already told macOS
--- exactly which window we want focused. The 'follow whatever AX says' rule
--- treats this noise as user intent and walks the StackSet focus straight
--- onto whichever bounce-target arrived last, which manifests to the user
--- as "focus blinks onto the new window then snaps back to the previous one".
---
--- The fix: while a 'FocusIntent' is armed, mcmonad's StackSet is the
--- source of truth. Three dispatch arms:
---
---   * Exact target match (wid + pid) — AX is confirming our command.
---     No-op; keep the intent armed in case more bounces follow.
---   * Same app, different window (wid mismatch, pid match) — almost
---     certainly the user clicking another window of the target's app.
---     Accept the change and clear the intent; this preserves the
---     multi-window-per-app precision the AX path exists for.
---   * Any other window that is on a screen — macOS has focused something
---     else. Outside the settle window below this is taken at its word and
---     followed. Earlier versions pushed macOS back onto the target a
---     bounded number of times; that also fought every deliberate keyboard
---     switch, and the settle window turned out to be what actually
---     separates noise from intent.
---   * A window on a hidden workspace — see
---     'MCMonad.Main.followHiddenIfConfirmed'. Following it brings a whole
---     workspace on screen, and applications re-announce parked windows
---     that are nowhere near the front, so it is followed only after macOS
---     confirms that window is the focused one.
---
--- 'FrontAppChanged' has no window id, so it is never taken at its word:
--- 'MCMonad.Main.confirmFrontAppChange' asks macOS for the focused window
--- and follows only if it belongs to the reported app.
---
--- LOAD-BEARING ESCAPE HATCH. The settle window is not sufficient. AX
--- cannot tell a legitimate mouse click on another app's window apart
--- from a focus-settling bounce echo for the previously-focused app —
--- both arrive at the handler as cross-app divergent 'FocusedWindowChanged'
--- \/ 'FrontAppChanged' events. Without a separate channel, a mouse click
--- on a window this pass just laid out is swallowed as a settling echo
--- and has to be repeated. The disambiguator is the
--- physical mouse-down event surfaced over IPC as 'UserMouseDown'
--- (CGEventTap on .leftMouseDown\/.rightMouseDown\/.otherMouseDown in
--- core; the handler in 'MCMonad.Main' clears 'focusIntent'
--- unconditionally on receipt, so the very next AX\/NSWorkspace event
--- flows through 'resolveFocusedWindow' or the confirmed exact-window path as
--- authoritative). DO NOT remove the 'UserMouseDown' arm without
--- supplying an equivalent out-of-band physical-input channel — without
--- one, the "mouse clicks need to be repeated" regression returns.
-
--- | The focus mcmonad most recently told macOS to land on, plus the
--- windows whose focus echoes are, for a short while, known to be ours.
-data FocusIntent = FocusIntent
-    { fiTarget             :: !(Maybe WindowRef)
-      -- ^ The window the arming 'MCMonad.Operations.windows' pass told
-      -- macOS to focus — or 'Nothing' when the pass landed on an EMPTY
-      -- workspace. 'Nothing' is a real, defensible focus state, not the
-      -- absence of one: macOS cannot focus "no window", so after an
-      -- empty-workspace view the OS keyboard focus necessarily stays on
-      -- some other screen's window, and that window's ambient
-      -- re-assertion events keep arriving. When viewing an empty
-      -- workspace used to clear the intent outright, the first such
-      -- event sailed through 'MCMonad.Core.resolveFocusedWindow' and
-      -- yanked the current screen back across monitors — the
-      -- "jumped to an empty workspace, pressed a view key, everything
-      -- happened on the wrong screen" bug. A target-less intent keeps
-      -- the settling suppression alive for those echoes while making
-      -- no claim about which window is focused.
-    , fiSettling           :: !(Set WindowRef)
-      -- ^ Every window the 'MCMonad.Operations.windows' pass that armed
-      -- this intent wrote a frame for — the whole visible set across
-      -- *all* screens, not just 'fiTarget'.
-      --
-      -- Those AX writes make macOS emit 'FocusedWindowChanged' \/
-      -- 'FrontAppChanged' echoes for windows on the *other* monitor. With
-      -- only 'fiTarget' to check against, each echo read as a cross-app
-      -- divergence, flowed through to 'resolveFocusedWindow'
-      -- and dragged the current screen onto the other monitor — the
-      -- Opt-h\/l\/j "focus jumps to the wrong screen while I resize" bug.
-      -- An event whose window is in this set is our own settling echo:
-      -- no-op it. A genuine
-      -- click on any of these windows still lands, because a physical
-      -- 'UserMouseDown' clears the whole intent first (see the note below).
-    , fiSettleUntil        :: !UTCTime
-      -- ^ The 'fiSettling' membership only suppresses events until this
-      -- deadline (arming time + 'settleGrace'). macOS emits a layout
-      -- write's focus echoes in a burst within a few hundred ms; anything
-      -- for the same window *later* is a genuine user action (a keyboard
-      -- Cmd-Tab to an app that lives only on the other monitor) and must
-      -- still be allowed to move the current screen. Without the deadline,
-      -- a stale settling set — refreshed only by the next layout pass or a
-      -- physical click — would swallow such a switch indefinitely.
-    } deriving (Eq, Show)
-
--- | How long a layout pass's settling echoes are believed to be ours.
--- Comfortably covers the macOS AX-settle burst (the core's DEFIED
--- re-verify uses 500ms) while staying short enough that a deliberate
--- keyboard app-switch a beat later is treated as genuine intent.
-settleGrace :: NominalDiffTime
-settleGrace = 0.6
-
--- | How long a 'suppressFrontAppUntil' guard lasts. Comfortably covers
--- the observed ~100ms gap between closing a window and macOS reporting
--- its own choice of what to activate next, while staying short enough
--- that a deliberate app switch shortly after closing the last window on
--- a workspace is still treated as genuine intent.
-killChurnGrace :: NominalDiffTime
-killChurnGrace = 0.5
-
--- | Fallback cap on an 'emptyWorkspaceGuardUntil' guard, for the rare
--- case neither of its usual disarm triggers fires. Generous: a slow
--- app launch's handoff bounce has been observed taking ~700ms on its
--- own, well short of this.
-emptyWorkspaceSpawnGrace :: NominalDiffTime
-emptyWorkspaceSpawnGrace = 5
-
--- | Deadline for a guard armed @grace@ seconds from now.
-armGuardUntil :: NominalDiffTime -> UTCTime -> UTCTime
-armGuardUntil grace now = addUTCTime grace now
-
--- | Deadline for a fresh 'suppressFrontAppUntil' guard, armed now.
-armKillChurnSuppression :: UTCTime -> UTCTime
-armKillChurnSuppression = armGuardUntil killChurnGrace
-
--- | Deadline for a fresh 'emptyWorkspaceGuardUntil' guard, armed now.
-armEmptyWorkspaceGuard :: UTCTime -> UTCTime
-armEmptyWorkspaceGuard = armGuardUntil emptyWorkspaceSpawnGrace
-
--- | Should an incoming 'MCMonad.IPC.FrontAppChanged' be read as noise
--- rather than genuine intent, per either 'suppressFrontAppUntil' or
--- 'emptyWorkspaceGuardUntil'?
-shouldSuppressFrontApp :: UTCTime -> Maybe UTCTime -> Bool
-shouldSuppressFrontApp _   Nothing         = False
-shouldSuppressFrontApp now (Just deadline) = now <= deadline
-
--- | Build a fresh intent from the focus 'MCMonad.Operations.windows'
--- just committed, plus the set of windows it wrote frames for (for
--- 'fiSettling') and the wall-clock @now@ the pass ran (for the settle
--- deadline).
---
--- ALWAYS arms — including for 'Nothing' (an empty workspace). The old
--- behavior, clearing the intent on an empty view, left zero
--- suppression at exactly the moment macOS focus is guaranteed to be
--- pointing at another screen's window (see 'fiTarget'). The result is
--- still wrapped in 'Maybe' because 'MCMonad.Core.MState' stores
--- @Maybe FocusIntent@ and a physical 'UserMouseDown' genuinely clears
--- it.
-armingIntent :: UTCTime -> Set WindowRef -> Maybe WindowRef -> Maybe FocusIntent
-armingIntent now settling target =
-    Just (FocusIntent target settling (addUTCTime settleGrace now))
-
--- | Does an incoming @FocusedWindowChanged wid pid@ exactly match the
--- intent's target? Used to recognise AX confirmation echoes.
-isFocusIntentTarget :: Word32 -> Int32 -> FocusIntent -> Bool
-isFocusIntentTarget wid pid i = fiTarget i == Just (WindowRef wid pid)
-
--- | Does an incoming event's PID match the intent's target PID? Used
--- two ways: to recognise NSWorkspace confirmation echoes (target's app
--- is re-activated), and to recognise intra-app AX divergence (the
--- target's app is reporting focus on a *different* window of itself,
--- which we treat as a user click and accept).
-isIntentTargetPid :: Int32 -> FocusIntent -> Bool
-isIntentTargetPid pid i = maybe False ((== pid) . wrPid) (fiTarget i)
-
--- | Is an incoming @FocusedWindowChanged wid pid@ an echo of a window
--- this layout pass just moved? Such an event is macOS settling around
--- our own AX write — never user intent — so the handler no-ops it.
--- This is what stops a
--- secondary-monitor window's settling echo from dragging the current
--- screen across displays.
-isSettlingEcho :: Word32 -> Int32 -> FocusIntent -> Bool
-isSettlingEcho wid pid i = Set.member (WindowRef wid pid) (fiSettling i)
-
--- | Is an incoming @FrontAppChanged pid@ an echo of an app we just
--- moved a window of? The PID-only signal can't name a window, so match
--- on any settling window sharing the pid.
-isSettlingPidEcho :: Int32 -> FocusIntent -> Bool
-isSettlingPidEcho pid i = any ((== pid) . wrPid) (Set.toList (fiSettling i))
-
--- | Is @now@ still inside this intent's settle window? The settling-echo
--- predicates only apply while this holds; past the deadline a matching
--- event is a genuine later user action, not our write's echo.
-withinSettleWindow :: UTCTime -> FocusIntent -> Bool
-withinSettleWindow now i = now <= fiSettleUntil i
-

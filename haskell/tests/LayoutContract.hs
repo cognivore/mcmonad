@@ -1,0 +1,103 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Run a broken user layout, then a legal partial one, through actual
+-- socket dispatch. A failed edit must send nothing and leave focus intact.
+module Main where
+
+import Control.Monad (forM_, unless)
+import Data.Aeson
+import Data.Aeson.Types (parseMaybe)
+import Data.List (sort)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
+import Data.Text (Text)
+import Data.Word (Word32)
+import MCMonad
+    ( Layout(..), LayoutClass(..), MConfig(..), Rectangle(..), WindowRef(..)
+    , defaultConfig, windows )
+import qualified XMonad.StackSet as W
+
+import Replay
+
+data Custom a = Custom deriving (Show, Read)
+
+instance LayoutClass Custom WindowRef where
+    pureLayout _ area stack = case wrWindowId w of
+        1 -> [(w, narrow), (w, area)]
+        2 -> [(w, narrow), (WindowRef 1 999, area)]
+        3 -> repeat (w, narrow)
+        4 -> [(w, error "The user layout did not compute its frame.")]
+        5 -> [(w, area { rect_w = 0/0 })]
+        _ -> [(w, narrow)]
+      where
+        w = W.focus stack
+        narrow = area { rect_w = 600 }
+
+main :: IO ()
+main = replayWith config "layout contract" replay
+  where
+    config = defaultConfig
+        { layoutHook = Layout Custom
+        , mcKeys = const (Map.singleton (0, 0) (windows duplicate))
+        }
+    duplicate ws = ws { W.hidden = W.workspace (W.current ws) : W.hidden ws }
+
+command :: Object -> Maybe Text
+command = parseMaybe (.: "cmd")
+
+replay :: Brain -> IO ()
+replay brain = do
+    _ <- startEmpty brain
+    forM_ [1..6 :: Word32] $ \wid -> do
+        event brain "window-created"
+            [ "windowId" .= wid, "pid" .= (42 :: Int)
+            , "hasFullscreenButton" .= True, "frame" .= screenFrame ]
+        cmds <- through brain ((== Just "set-overlay-state") . command)
+        let names = mapMaybe command cmds
+            frames = mapMaybe (parseMaybe (.: "frames")) cmds :: [[Object]]
+            frame o = (,) <$> o .: "windowId" <*> (o .: "frame" >>= (.: "w"))
+            placements = traverse (traverse (parseMaybe frame)) frames
+            width = if wid == 6 then 600 else 1200 :: Double
+            parked = concat [ ids | o <- cmds, command o == Just "hide-windows"
+                                   , Just ids <- [parseMaybe (.: "windowIds") o] ]
+            hiding = ["hide-windows" | wid > 1]
+            expected = ["set-frames", "show-windows"] ++ hiding ++
+                       ["focus-window", "set-workspace-indicator", "set-overlay-state"]
+        unless (names == expected && placements == Just [[(wid, width)]]
+                                  && sort parked == [1..wid-1]) $
+            fail ("Wrong frame authority or command order for window " ++ show wid
+                  ++ ". Got " ++ show (names, placements, parked))
+    -- Use a command with a dedicated response as an ordering barrier.
+    event brain "hotkey-pressed" ["hotkeyId" .= (0 :: Int)]
+    event brain "menu-toggle-debug" []
+    direct <- through brain ((== Just "set-debug-overlays") . command)
+    unless (mapMaybe command direct == ["set-debug-overlays"]) $
+        fail "An invalid workspace edit emitted display commands before rejection."
+    event brain "menu-view-workspace" ["tag" .= ("1" :: Text)]
+    final <- through brain ((== Just "set-overlay-state") . command)
+    let sent = concat (mapMaybe (parseMaybe (.: "frames")) final) :: [Object]
+    unless (mapMaybe (parseMaybe (.: "windowId")) sent == [6 :: Int]) $
+        fail "The invalid edit disturbed the last usable workspace."
+    -- A delayed readback can name a superseded target, a different PID
+    -- reusing the number, or a tile now parked by this partial layout.
+    let target = Rectangle 0 0 600 800
+        wrong = Rectangle 20 0 600 800
+        readback :: Word32 -> Int -> Rectangle -> Rectangle -> IO ()
+        readback wid pid want got = event brain "window-frame-defied"
+            ["windowId" .= wid, "pid" .= pid, "want" .= want, "frame" .= got]
+        resends n = do
+            event brain "menu-toggle-debug" []
+            replies <- through brain ((== Just "set-debug-overlays") . command)
+            let count = length (filter ((== Just "set-frames") . command) replies)
+            unless (count == n) $
+                fail ("Expected " ++ show n ++ " frame retries but observed " ++ show count)
+    readback 6 99 target wrong
+    readback 6 42 wrong target
+    readback 5 42 target wrong
+    resends 0
+    forM_ [1..4 :: Int] $ \_ -> readback 6 42 target wrong
+    resends 3
+    readback 6 42 target target
+    readback 6 42 target wrong
+    resends 1
+    putStrLn "Layout contract replay passed."

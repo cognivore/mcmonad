@@ -1,0 +1,317 @@
+-- | Turn a StackSet edit into a display plan. The only callback is a
+-- layout for a single screen. It cannot determine which windows float,
+-- which workspaces are visible, or which application receives focus.
+module MCMonad.Kernel
+    ( module MCMonad.Kernel.Types
+    , Snapshot(..), Transition, transition, destination, retainedNative
+    , Problem(..), explainProblem
+    , LayoutResult, Plan(..), Frames, assignments, project
+    , LayoutFault(..), explainLayoutFault
+    , hiddenWindows, raiseOrder, windowsToPark, stillNative
+    , canReplace, replaceWindowIdentity, placeManaged
+    ) where
+
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as M
+import Data.Maybe (isJust, mapMaybe)
+import Data.Set (Set)
+import qualified Data.Set as S
+import Data.Word (Word32)
+import qualified XMonad.StackSet as W
+
+import MCMonad.Kernel.Focus (visibleScreenWindows)
+import MCMonad.Kernel.Geometry (absoluteFrame, validFrame)
+import MCMonad.Kernel.Types
+
+type Frame = (WindowRef, Rectangle)
+type Workspace l = W.Workspace String l WindowRef
+type LayoutResult l = ([Frame], Maybe l)
+
+-- | The previous pass and the policies relevant to this edit. At startup
+-- the old desktop may already have stacks despite no window being mapped.
+data Snapshot l = Snapshot
+    { desktop :: !(Desktop l)
+    , mapped :: !(Set WindowRef)
+    , sticky :: !(Set WindowRef)
+    , native :: !(Map WindowRef Rectangle)
+    , pending :: !(Set WindowRef)
+    }
+
+-- | Only 'transition' can produce an edit with unique workspace, screen and
+-- window ownership and usable floating frames. Keep the fields private.
+data Transition l = Transition
+    { previous :: !(Snapshot l)
+    , proposed :: !(Desktop l)
+    , natives :: !(Map WindowRef Rectangle)
+    , floats :: ![Frame]
+    }
+
+destination :: Transition l -> Desktop l
+destination = proposed
+
+retainedNative :: Transition l -> Map WindowRef Rectangle
+retainedNative = natives
+
+-- | Reasons an edit cannot be published. Never retain a workspace name,
+-- title or layout payload in the diagnostic.
+data Problem = DuplicateWorkspace | DuplicateScreen !ScreenId
+             | DuplicateWindow !Word32 | InvalidScreen !ScreenId
+             | InvalidFloat !WindowRef
+    deriving (Eq, Show)
+
+explainProblem :: Problem -> String
+explainProblem DuplicateWorkspace =
+    "Two workspaces have the same tag. Each layout needs a unique workspace."
+explainProblem (DuplicateScreen screen) =
+    "Screen " ++ show screen ++ " occurs twice. Each screen must own exactly one workspace."
+explainProblem (DuplicateWindow wid) =
+    "Window number " ++ show wid ++ " occurs twice. The daemon can address only one owner."
+explainProblem (InvalidScreen screen) =
+    "Screen " ++ show screen ++ " cannot host a layout. Its frame is non-finite or has a negative size."
+explainProblem (InvalidFloat w) =
+    "The floating frame for window " ++ show (wrWindowId w)
+    ++ " is non-finite or has a negative size. It cannot be applied."
+
+-- | Check the raw edit before a sticky move can collapse duplicate slots.
+-- W.allWindows removes duplicates, so inspect the raw zippers. On a valid
+-- StackSet, shifting and focusing a sticky window preserve unique ownership.
+transition :: (Desktop l -> Desktop l) -> Snapshot l -> Either Problem (Transition l)
+transition edit old = do
+    unique (const DuplicateWorkspace) (map W.tag (W.workspaces edited))
+    unique DuplicateScreen (map W.screen (W.screens edited))
+    unique DuplicateWindow [ wrWindowId w | wsp <- W.workspaces edited, w <- members wsp ]
+    mapM_ checkScreen (W.screens edited)
+    mapM_ checkFrame floating
+    mapM_ checkFrame (M.toList kept)
+    pure (Transition old ws kept floating)
+  where
+    edited = edit (desktop old)
+    ws = followSticky (sticky old) (desktop old) edited
+    screens = W.screens ws
+    kept = retain ws (pending old) (native old)
+    homes = M.fromList [ (w, W.screenDetail s) | s <- screens, w <- members (W.workspace s) ]
+    floating =
+        [ (w, absoluteFrame home rect)
+        | (w, rect) <- M.toList (W.floating ws)
+        , M.notMember w kept, Just home <- [M.lookup w homes] ]
+    checkScreen s
+        | validFrame (screenRect (W.screenDetail s)) = Right ()
+        | otherwise = Left (InvalidScreen (W.screen s))
+    checkFrame (w, r)
+        | validFrame r = Right ()
+        | otherwise = Left (InvalidFloat w)
+
+unique :: Ord a => (a -> Problem) -> [a] -> Either Problem ()
+unique problem = go S.empty
+  where
+    go _ [] = Right ()
+    go seen (x:xs)
+        | S.member x seen = Left (problem x)
+        | otherwise = go (S.insert x seen) xs
+
+members :: W.Workspace i l a -> [a]
+members = W.integrate' . W.stack
+
+-- | A sticky window moves with its display only if its old workspace
+-- disappeared. If the display went away there is no replacement there.
+followSticky :: Set WindowRef -> Desktop l -> Desktop l -> Desktop l
+followSticky pins before after
+    | S.null pins = after
+    | Just w <- W.peek before, S.member w pins, W.member w moved = W.focusWindow w moved
+    | otherwise = moved
+  where
+    homes = M.fromList [ (w, W.screen s) | s <- W.screens before, w <- members (W.workspace s) ]
+    shown = M.fromList [ (W.screen s, W.tag (W.workspace s)) | s <- W.screens after ]
+    moved = S.foldl' move after pins
+    move ws w
+        | Just tag <- W.findTag w ws, tag `notElem` M.elems shown
+        , Just target <- M.lookup w homes >>= (`M.lookup` shown) = W.shiftWin target w ws
+        | otherwise = ws
+
+-- | The constructor is private. Every frame belongs to exactly one of
+-- a tiled window on its own display, a visible float, or a native float
+-- being restored. Preserving that order also preserves IPC write order.
+newtype Frames = Frames [Frame] deriving (Eq, Show)
+
+assignments :: Frames -> [Frame]
+assignments (Frames xs) = xs
+
+data Plan l = Plan
+    { result :: !(Desktop l)
+    , frames :: !Frames
+    , positions :: !(Map WindowRef Rectangle)
+    , raise :: ![WindowRef]
+    , park :: ![WindowRef]
+    , focus :: !(Maybe WindowRef)
+    , movedFocus :: !Bool
+    , warp :: !(Maybe (Double, Double))
+    , visible :: !(Set WindowRef)
+    , settling :: !(Set WindowRef)
+    , rejected :: ![(ScreenId, LayoutFault)]
+    }
+
+-- | A rejected screen keeps its previous layout state and displays its
+-- focused tile in full for this pass. Empty output is a legitimate layout.
+data LayoutFault = LayoutUnavailable | ForeignTile !WindowRef
+                 | DuplicateTile !WindowRef | InvalidTile !WindowRef
+    deriving (Eq, Show)
+
+explainLayoutFault :: LayoutFault -> String
+explainLayoutFault LayoutUnavailable =
+    "The configured layout failed before it supplied frames. Exception text is withheld."
+explainLayoutFault (ForeignTile w) =
+    "The layout targeted window " ++ show (wrWindowId w) ++ " outside its tiled stack."
+explainLayoutFault (DuplicateTile w) =
+    "The layout supplied more than one frame for window " ++ show (wrWindowId w) ++ "."
+explainLayoutFault (InvalidTile w) =
+    "The layout gave window " ++ show (wrWindowId w) ++ " a non-finite frame or a negative size."
+
+-- | The callback receives only a nonempty tiled stack. The real interpreter
+-- runs the user's layout in M. Pure callers may use Identity. Request order
+-- follows StackSet screen order, beginning with the focused display.
+project :: Applicative f
+        => (Workspace l -> Rectangle -> f (Maybe (LayoutResult l)))
+        -> Transition l -> f (Plan l)
+project arrange change = finish <$> traverse render (W.screens ws)
+  where
+    ws = proposed change
+    prior = previous change
+    old = desktop prior
+    oldVisible = S.fromList (visibleScreenWindows old)
+    onScreen = visibleScreenWindows ws
+    nowVisible = S.fromList onScreen
+    incoming = filter (`S.notMember` oldVisible) onScreen
+    hidden = hiddenWindows (sticky prior) ws
+    floating = W.floating ws
+    toRaise = raiseOrder (M.keysSet floating) incoming onScreen
+    newFocus = W.peek ws
+    changed = newFocus /= W.peek old
+    switched = W.currentTag ws /= W.currentTag old
+    screenChanged = W.screen (W.current ws) /= W.screen (W.current old)
+
+    render screen = case W.stack wsp >>= W.filter (`M.notMember` floating) of
+        Nothing -> pure ([], Nothing, Nothing)
+        Just tiled -> decide tiled <$> arrange (wsp { W.stack = Just tiled }) area
+      where
+        wsp = W.workspace screen
+        area = screenRect (W.screenDetail screen)
+        decide tiled reply = case checkTiles tiled reply of
+            Left fault -> ([(W.focus tiled, area)], Nothing, Just (W.screen screen, fault))
+            Right (rects, update) -> (rects, (W.tag wsp,) <$> update, Nothing)
+
+    finish responses = Plan
+        { result = if M.null updates then ws else W.mapWorkspace updateLayout ws
+        , frames = Frames (placed ++ restored)
+        , positions = known
+        , raise = toRaise
+        , park = windowsToPark (nowVisible /= mapped prior) hidden orphaned
+        , focus = if changed || not (null toRaise) then newFocus else Nothing
+        , movedFocus = changed || switched
+        , warp = if switched || screenChanged
+                   then center <$> (newFocus >>= (`M.lookup` known)) else Nothing
+        , visible = nowVisible
+        , settling = S.union nowVisible (S.fromList hidden)
+        , rejected = mapMaybe (\(_, _, issue) -> issue) responses
+        }
+      where
+        updates = M.fromList (mapMaybe (\(_, update, _) -> update) responses)
+        updateLayout wsp = wsp { W.layout = M.findWithDefault (W.layout wsp) (W.tag wsp) updates }
+        placed = concat [ xs | (xs, _, _) <- responses ] ++ floats change
+        known = M.fromList placed
+        restored = [ (w, r) | w <- incoming, M.member w floating
+                            , Just r <- [M.lookup w (natives change)] ]
+        orphaned = [ w | w <- onScreen, M.notMember w floating, M.notMember w known ]
+        center (Rectangle x y w h) = (x + w / 2, y + h / 2)
+
+-- | A layout may omit tiles (Full does), but never name a window twice
+-- or name one from another stack. Checking the first violation bounds
+-- consumption to at most one more output than there are input tiles.
+checkTiles :: W.Stack WindowRef -> Maybe (LayoutResult l) -> Either LayoutFault (LayoutResult l)
+checkTiles _ Nothing = Left LayoutUnavailable
+checkTiles stack (Just answer@(xs, _)) = go S.empty xs
+  where
+    allowed = S.fromList (W.integrate stack)
+    go _ [] = Right answer
+    go seen ((w, r):rest)
+        | S.notMember w allowed = Left (ForeignTile w)
+        | S.member w seen = Left (DuplicateTile w)
+        | not (validFrame r) = Left (InvalidTile w)
+        | otherwise = go (S.insert w seen) rest
+
+hiddenWindows :: Set WindowRef -> Desktop l -> [WindowRef]
+hiddenWindows pins ws = [ w | wsp <- W.hidden ws, w <- members wsp, S.notMember w pins ]
+
+-- | The windows to bring to the front after a pass, last on top, given
+-- the floating windows, the windows that just came on screen and all
+-- visible windows. Nothing is raised unless something came on screen:
+-- raising on every pass moves keyboard focus between an application's
+-- windows. When something did, the new tiled windows go up first and
+-- then every visible floating window, new or not, so that a float that
+-- was already there (a sticky one, say) is not buried by the tiles that
+-- just arrived.
+raiseOrder :: Ord a => S.Set a -> [a] -> [a] -> [a]
+raiseOrder floatSet shown displayed
+    | null shown = []
+    | otherwise  = filter (not . isFloat) shown ++ filter isFloat displayed
+  where isFloat = (`S.member` floatSet)
+
+-- | Retain the frame of a native float during a lazy restore but forget
+-- it as soon as the user sinks the live window into the layout.
+stillNative :: Ord a => W.StackSet i l a sid sd -> M.Map a pending -> M.Map a r -> M.Map a r
+stillNative ws waiting = retain ws (M.keysSet waiting)
+
+retain :: Ord a => W.StackSet i l a sid sd -> Set a -> Map a r -> Map a r
+retain ws waiting = M.filterWithKey $ \w _ ->
+    M.member w (W.floating ws) || S.member w waiting
+
+-- | Windows to park after a pass. Orphans (windows a layout left without a
+-- rect) are always parked; the windows leaving the visible set only when
+-- that set changed.
+windowsToPark :: Bool -> [WindowRef] -> [WindowRef] -> [WindowRef]
+windowsToPark visibleChanged leaving orphaned
+    | visibleChanged = leaving ++ orphaned
+    | otherwise = orphaned
+
+-- | A recognized replacement returns to its original workspace, even if
+-- a hook would ignore a genuinely new window of the same application.
+placeManaged
+    :: WindowRef
+    -> Maybe String
+    -> (Desktop l -> Desktop l)
+    -> Desktop l
+    -> Desktop l
+placeManaged wr originTag transform ws =
+    maybe id (`W.shiftWin` wr) originTag (reinstateIfDropped (transform (W.insertUp wr ws)))
+  where
+    reinstateIfDropped ws'
+        | isJust originTag && not (W.member wr ws') = W.insertUp wr ws'
+        | otherwise = ws'
+
+-- | Only a fresh window of the same application can inherit a slot. An
+-- exact re-offer is harmless. A create for its live sibling is unrelated.
+canReplace :: Desktop l -> WindowRef -> WindowRef -> Bool
+canReplace ws old new =
+    wrPid old == wrPid new && W.member old ws &&
+    (old == new || all (all ((/= wrWindowId new) . wrWindowId) . members) (W.workspaces ws))
+
+-- | A replacement keeps the exact stack slot and floating geometry. A
+-- duplicate create for an existing window cannot claim another slot.
+replaceWindowIdentity
+    :: Ord a => a -> a
+    -> W.StackSet String l a ScreenId ScreenDetail
+    -> W.StackSet String l a ScreenId ScreenDetail
+replaceWindowIdentity old new ws
+    | old == new || W.member new ws || not (W.member old ws) = ws
+    | otherwise = (W.mapWorkspace replaceInWorkspace ws)
+        { W.floating = case M.lookup old (W.floating ws) of
+            Just rect -> M.insert new rect (M.delete old (W.floating ws))
+            Nothing   -> W.floating ws
+        }
+  where
+    replaceInWorkspace wsp = wsp { W.stack = fmap replaceInStack (W.stack wsp) }
+    replaceInStack stk = stk
+        { W.focus = sub (W.focus stk)
+        , W.up    = map sub (W.up stk)
+        , W.down  = map sub (W.down stk)
+        }
+    sub w = if w == old then new else w

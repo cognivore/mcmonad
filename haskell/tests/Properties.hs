@@ -85,8 +85,15 @@ instance Arbitrary TestStackSet where
 -- INVARIANT: helper
 invariant :: TestStackSet -> Bool
 invariant ss =
-    let allWins = W.allWindows ss
-    in length allWins == length (L.nub allWins)  -- no duplicates
+    -- W.allWindows already removes duplicates. Inspect every raw zipper,
+    -- including both sides of its focus and all hidden workspaces.
+    let ids = [ wrWindowId w | wsp <- W.workspaces ss, w <- W.integrate' (W.stack wsp) ]
+    in length ids == Set.size (Set.fromList ids)
+
+-- A WindowServer number is unique even across PID changes. Generate only
+-- plausible fresh insertions here. The kernel checks collisions separately.
+freshWindow :: WindowRef -> TestStackSet -> Bool
+freshWindow w x = wrWindowId w `notElem` map wrWindowId (W.allWindows x)
 
 -- === STRUCTURAL INVARIANTS ===
 
@@ -172,7 +179,7 @@ prop_greedyView_invariant x = forAll (elements (map W.tag $ W.workspaces x)) $ \
 -- === INSERT / DELETE ===
 
 prop_insertUp_invariant :: WindowRef -> TestStackSet -> Property
-prop_insertUp_invariant w x = not (W.member w x) ==> invariant (W.insertUp w x)
+prop_insertUp_invariant w x = freshWindow w x ==> invariant (W.insertUp w x)
 
 prop_insert_delete :: WindowRef -> TestStackSet -> Property
 prop_insert_delete w x = not (W.member w x) ==> W.delete w (W.insertUp w x) == x
@@ -1266,7 +1273,7 @@ withMember :: (WindowRef -> WindowRef -> TestStackSet -> Property) -> WindowRef 
 withMember k new x =
     not (null (W.allWindows x)) ==>
         forAll (elements (W.allWindows x)) $ \old ->
-            old /= new && not (W.member new x) ==> k old new x
+            freshWindow new x ==> k old new x
 
 prop_replaceWindowIdentity_invariant :: WindowRef -> TestStackSet -> Property
 prop_replaceWindowIdentity_invariant = withMember $ \old new x ->
@@ -1836,6 +1843,19 @@ prop_pairBurst_needs_both_halves ss =
             , isNothing (pairBurst ss pid [created, other, destroyed])
             ]
 
+-- A duplicate create for a live sibling cannot inherit the closing
+-- window's place. The ordinary handlers will dispose of just the old one.
+prop_pairBurst_keeps_live_sibling :: Bool
+prop_pairBurst_keeps_live_sibling =
+    let old = WindowRef 1 42
+        sibling = WindowRef 2 42
+        ss = W.insertUp old (W.insertUp sibling fixture3)
+        created = WindowCreated (mkWindowInfo 2 42)
+        destroyed = WindowDestroyed 1
+    in isNothing (pairBurst ss 42 [created, destroyed])
+       && isNothing (pairBurst ss 42 [destroyed, created])
+       && replaceWindowIdentity old sibling ss == ss
+
 -- Events not belonging to the pairing are handed back, untouched
 prop_pairBurst_keeps_unrelated_events :: TestStackSet -> Property
 prop_pairBurst_keeps_unrelated_events ss =
@@ -2178,6 +2198,7 @@ allProperties =
 
     , ("burst: destroy/create pair in either order",  property prop_pairBurst_pairs_either_order)
     , ("burst: pairing needs both halves",            property prop_pairBurst_needs_both_halves)
+    , ("burst: a repeated create cannot duplicate a sibling", property prop_pairBurst_keeps_live_sibling)
     , ("burst: unrelated events are kept",            property prop_pairBurst_keeps_unrelated_events)
 
     , ("overlap area is symmetric",                   property prop_rectOverlapArea_symmetric)

@@ -16,8 +16,8 @@ jobs:
       - uses: cachix/install-nix-action@v30
         with:
           nix_path: nixpkgs=channel:nixpkgs-unstable
-      - name: Build and test Haskell (QuickCheck)
-        run: nix build .#mcmonad
+      - name: Test the kernel, configuration API, socket replays and Lean model
+        run: nix flake check -L
 
   build-macos:
     runs-on: macos-26

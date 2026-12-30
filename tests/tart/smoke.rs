@@ -8,6 +8,11 @@
 //! Use --minimal for a Tall build, or --compatibility for extra live cases
 //! with the desktop bundle, including native fullscreen, shared PIDs and
 //! a configured hotkey reload after both a bad and a corrected edit.
+//! Add --upgrade-from old/Applications to test a Finder replacement.
+//! Pass a trusted McMonad.pkg as the first argument to upgrade through
+//! macOS Installer in the guest instead. Supply two builds of the same
+//! profile with different Swift executables. Only the old build gets
+//! an Accessibility grant.
 //!
 //! Authorize MCMonadCore in the disposable guest window. For headless runs
 //! only, pipe the synthetic test account's password to --guest-password-stdin.
@@ -18,9 +23,11 @@ mod configuration;
 mod control;
 mod frames;
 mod guest;
+mod upgrade;
 use frames::{expect, App::*, Slot::*};
-use guest::{wait, with_clone, Failure, Guest, Run};
+use guest::{wait, with_clone, Failure, Guest, Run, Upgrade};
 use std::io::{self, IsTerminal, Read};
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 const CORE: &str = "/Applications/MCMonadCore[.]app/Contents/MacOS/mcmonad-core";
@@ -164,21 +171,40 @@ fn stale_login(guest: &Guest) -> Run<()> {
     Ok(())
 }
 
-fn check_login(guest: &Guest) -> Run<()> {
+fn login_job(guest: &Guest) -> Run<String> {
     let uid = guest
         .exec("Checking the login user", &["id", "-u", "admin"])?
-        .parse::<std::num::NonZeroU32>()
+        .parse::<NonZeroU32>()
         .map_err(|_| Failure::Setup("Expected a non-root guest login."))?;
     let job = format!("gui/{uid}/com.mcmonad.agent");
     let details = guest.exec("Checking the login agent", &["launchctl", "print", &job])?;
     if !details.lines().any(|line| line.trim() == "state = running") {
         return Err(Failure::Setup("Finder left the window manager outside the login agent."));
     }
-    eprintln!("PASS Finder starts the launchd job even with a stale plist");
-    Ok(())
+    Ok(details)
 }
 
-fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
+fn app_pid(guest: &Guest, path: &str) -> Run<NonZeroU32> {
+    guest
+        .exec("Identifying the bundled process", &["pgrep", "-x", "-f", path])?
+        .parse()
+        .map_err(|_| Failure::Setup("Expected exactly one app process."))
+}
+
+// A socket pathname and a new PID can both precede registration.
+// The brain logs its screens only after registering the hotkeys
+// and receiving a reply to its subsequent query-windows request.
+fn handshakes(guest: &Guest) -> Run<u32> {
+    guest
+        .exec(
+            "Counting completed startup handshakes",
+            &["grep", "-c", "mcmonad: screens ", "/Users/admin/Library/Logs/mcmonad.log"],
+        )?
+        .parse()
+        .map_err(|_| Failure::Setup("Missing the brain's startup count."))
+}
+
+fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
     // keeps it on brain restarts without changing the guest's launchd domain.
@@ -197,13 +223,25 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     }
     expect(guest, "Terminal fills the work area", None, &[(Terminal, Full)])?;
     if mode == Mode::Minimal {
-        check_login(guest)?;
+        login_job(guest)?;
+        eprintln!("PASS Finder starts the launchd job even with a stale plist");
         check_minimal(guest)?;
+    }
+    if let Some(target) = upgrade_to {
+        upgrade::exercise(guest, target)?;
+        if mode == Mode::Minimal {
+            check_minimal(guest)?;
+        } else {
+            dismiss_optional(guest)?;
+        }
     }
     guest.exec("Creating a blank TextEdit document", &["touch", "/tmp/mcmonad-note.txt"])?;
     guest.exec("Opening TextEdit", &["open", "-a", "TextEdit", "/tmp/mcmonad-note.txt"])?;
     let first = [(TextEdit, left), (Terminal, right)];
     expect(guest, "TextEdit tiles beside Terminal", Some(TextEdit), &first)?;
+    if upgrade_to.is_some() {
+        eprintln!("PASS the upgraded pair tiles a fresh app with the original Accessibility grant");
+    }
     guest.press(FocusNext)?;
     expect(guest, "focus moves without swapping the tiles", Some(Terminal), &first)?;
     guest.press(ShiftToTwo)?;
@@ -228,32 +266,14 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     expect(guest, "shifting Finder returns the pair", Some(Terminal), &pair)?;
     for (which, path) in [("Swift daemon", CORE), ("Haskell brain", BRAIN)] {
         eprintln!("Restarting {which}");
-        let pid = || {
-            guest
-                .exec("Identifying the bundled process", &["pgrep", "-x", "-f", path])?
-                .parse::<std::num::NonZeroU32>()
-                .map_err(|_| Failure::Setup("Expected exactly one app process."))
-        };
-        // A socket pathname and a new PID can both precede registration.
-        // The brain logs its screens only after registering the hotkeys
-        // and receiving a reply to its subsequent query-windows request.
-        let handshakes = || {
-            guest
-                .exec(
-                    "Counting completed startup handshakes",
-                    &["grep", "-c", "mcmonad: screens ", "/Users/admin/Library/Logs/mcmonad.log"],
-                )?
-                .parse::<u32>()
-                .map_err(|_| Failure::Setup("Missing the brain's startup count."))
-        };
-        let started = handshakes()?;
-        let old = pid()?;
+        let started = handshakes(guest)?;
+        let old = app_pid(guest, path)?;
         guest.exec("Stopping one bundled process", &["pkill", "-TERM", "-x", "-f", path])?;
         wait("the launcher to replace the stopped process", 20, || {
-            Ok((pid()? == old).then(|| "the old PID".into()))
+            Ok((app_pid(guest, path)? == old).then(|| "the old PID".into()))
         })?;
         wait("the restarted brain and daemon to reconnect", 20, || {
-            let count = handshakes()?;
+            let count = handshakes(guest)?;
             Ok((count <= started).then(|| format!("no handshake after start {started}")))
         })?;
         guest.press(ViewTwo)?;
@@ -276,20 +296,66 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     Ok(())
 }
 
-fn run() -> Run<()> {
-    let usage = "Usage: rust-script tests/tart/smoke.rs result/Applications [--minimal | --compatibility] [--guest-password-stdin]";
-    let mut args = std::env::args().skip(1);
-    let apps = args.next().ok_or(Failure::Setup(usage))?;
+struct Options {
+    initial: String,
+    upgrade_to: Option<String>,
+    mode: Mode,
+    headless: bool,
+}
+
+fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
+    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
+    let path = |arg: &String| !arg.is_empty() && !arg.starts_with("--");
+    let apps = args.next().filter(path).ok_or(Failure::Setup(usage))?;
+    let mut upgrade_from = None;
     let mut mode = Mode::Desktop;
     let mut headless = false;
-    for arg in args {
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--minimal" if mode == Mode::Desktop => mode = Mode::Minimal,
-            "--compatibility" if mode == Mode::Desktop => mode = Mode::Compatibility,
+            "--compatibility" if mode == Mode::Desktop && upgrade_from.is_none() => {
+                mode = Mode::Compatibility
+            }
+            "--upgrade-from" if mode != Mode::Compatibility && upgrade_from.is_none() => {
+                upgrade_from = Some(args.next().filter(path).ok_or(Failure::Setup(usage))?);
+            }
             "--guest-password-stdin" if !headless && !io::stdin().is_terminal() => headless = true,
             _ => return Err(Failure::Setup(usage)),
         }
     }
+    let (initial, upgrade_to) = match upgrade_from {
+        Some(old) => (old, Some(apps)),
+        None if apps.ends_with(".pkg") => return Err(Failure::Setup(usage)),
+        None => (apps, None),
+    };
+    Ok(Options { initial, upgrade_to, mode, headless })
+}
+
+#[test]
+fn upgrade_grants_only_the_old_pair_and_requires_a_finder_launch() {
+    let parse = |args: &[&str]| options(args.iter().map(|s| s.to_string()));
+    let old = "previous release/Applications";
+    let new = "next release/Applications";
+    let upgrade = parse(&[new, "--upgrade-from", old]).unwrap();
+    assert_eq!(upgrade.initial, old);
+    assert_eq!(upgrade.upgrade_to.as_deref(), Some(new));
+    assert_eq!(upgrade.mode, Mode::Desktop);
+    let package = "next release/McMonad Preview.pkg";
+    assert_eq!(parse(&[package, "--upgrade-from", old]).unwrap().upgrade_to.as_deref(), Some(package));
+    assert!(parse(&[package]).is_err());
+    assert_eq!(parse(&[new, "--minimal", "--upgrade-from", old]).unwrap().mode, Mode::Minimal);
+    assert_eq!(parse(&[new, "--upgrade-from", old, "--minimal"]).unwrap().mode, Mode::Minimal);
+    assert!(parse(&[new, "--compatibility"]).unwrap().upgrade_to.is_none());
+    assert!(parse(&[new, "--upgrade-from", old, "--compatibility"]).is_err());
+    assert!(parse(&[new, "--compatibility", "--upgrade-from", old]).is_err());
+    assert!(parse(&[new, "--upgrade-from", old, "--upgrade-from", old]).is_err());
+    assert!(parse(&[new, "--upgrade-from", "--minimal"]).is_err());
+    assert!(parse(&[new, "--upgrade-from"]).is_err());
+}
+
+fn run() -> Run<()> {
+    let Options { initial, upgrade_to, mode, headless } = options(std::env::args().skip(1))?;
+    let upgrade_to = upgrade_to.as_deref().map(Upgrade::read).transpose()?;
     let mut password = if headless {
         let mut bytes = Vec::new();
         io::stdin().take(258).read_to_end(&mut bytes).map_err(|e| Failure::Io("Reading fixture input", e))?;
@@ -309,13 +375,13 @@ fn run() -> Run<()> {
     } else {
         None
     };
-    with_clone(&apps, password.is_none(), |guest| {
+    with_clone(&initial, password.is_none(), |guest| {
         let grant = accessibility(guest, password.as_deref());
         if let Some(mut bytes) = password.take() {
             bytes.fill(0);
         }
         grant?;
-        desktop(guest, mode)
+        desktop(guest, mode, upgrade_to)
     })
 }
 

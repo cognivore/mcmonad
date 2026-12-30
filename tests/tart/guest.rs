@@ -106,6 +106,38 @@ pub fn wait(goal: &'static str, seconds: u64, mut probe: impl FnMut() -> Run<Opt
 
 pub struct Guest(String);
 
+const CORE_FILE: &str = "/Applications/MCMonadCore.app/Contents/MacOS/mcmonad-core";
+
+#[derive(Clone, Copy)]
+pub enum Upgrade<'a> {
+    Finder(&'a str),
+    Package { directory: &'a str, name: &'a str },
+}
+
+impl<'a> Upgrade<'a> {
+    pub fn read(source: &'a str) -> Run<Self> {
+        let path = Path::new(source);
+        if !source.ends_with(".pkg") {
+            require_pair(source)?;
+            return Ok(Self::Finder(source));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|_| path.is_file())
+            .ok_or(Failure::Setup("Supply a flat McMonad .pkg file for the guest Installer upgrade."))?;
+        let directory = path.parent().and_then(Path::to_str).filter(|p| !p.is_empty()).unwrap_or(".");
+        Ok(Self::Package { directory, name })
+    }
+}
+
+fn installer<'a>(uid: &str, package: &'a str) -> Run<Vec<&'a str>> {
+    let uid = uid.parse::<u32>().map_err(|_| Failure::Setup("Expected the guest agent's numeric UID."))?;
+    let mut args = if uid == 0 { vec![] } else { vec!["/usr/bin/sudo", "-n"] };
+    args.extend(["/usr/sbin/installer", "-pkg", package, "-target", "/"]);
+    Ok(args)
+}
+
 impl Guest {
     pub fn exec(&self, op: &'static str, argv: &[&str]) -> Run<String> {
         run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
@@ -199,13 +231,22 @@ impl Guest {
             self.exec("Looking for Finder", &["pgrep", "-x", "Finder"])?;
             Ok(None)
         })?;
+        self.push(apps, "/Applications")?;
+        self.verify()
+    }
+
+    fn push(&self, apps: &str, destination: &'static str) -> Run<()> {
         // Tar preserves the relative symlinks in the Nix-built bundle.
         run(
             "Installing both app bundles",
             "180",
-            &["understudy", "vm", "push", &self.0, apps, "/Applications", "MCMonad.app", "MCMonadCore.app"],
+            &["understudy", "vm", "push", &self.0, apps, destination, "MCMonad.app", "MCMonadCore.app"],
             None,
-        )?;
+        )
+        .map(drop)
+    }
+
+    fn verify(&self) -> Run<()> {
         self.exec(
             "Verifying the Swift app",
             &["codesign", "--verify", "--deep", "--strict", "/Applications/MCMonadCore.app"],
@@ -215,6 +256,74 @@ impl Guest {
             &["codesign", "--verify", "--strict", "/Applications/MCMonad.app/Contents/MacOS/mcmonad"],
         )?;
         Ok(())
+    }
+
+    fn different_core(&self, other: &str) -> Run<()> {
+        match self.exec("Comparing the two Swift executables", &["cmp", "-s", CORE_FILE, other]) {
+            Err(Failure::Tool(_, status)) if status.code() == Some(1) => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(Failure::Setup(
+                "The Swift executables are identical. Use distinct builds to test Accessibility retention.",
+            )),
+        }
+    }
+
+    // Stage the entire transfer before disturbing either live bundle.
+    pub fn stage_upgrade(&self, upgrade: Upgrade) -> Run<()> {
+        match upgrade {
+            Upgrade::Finder(apps) => {
+                self.push(apps, "/tmp/mcmonad-new")?;
+                self.different_core("/tmp/mcmonad-new/MCMonadCore.app/Contents/MacOS/mcmonad-core")
+            }
+            Upgrade::Package { directory, name } => {
+                // Understudy passes the final arguments to tar. Follow a
+                // Nix result link and select only this one literal filename.
+                run(
+                    "Copying the selected package to the guest",
+                    "180",
+                    &[
+                        "understudy",
+                        "vm",
+                        "push",
+                        &self.0,
+                        directory,
+                        "/tmp/mcmonad-new",
+                        "-h",
+                        "--no-recursion",
+                        &format!("./{name}"),
+                    ],
+                    None,
+                )?;
+                self.exec("Saving the original guest core", &["cp", CORE_FILE, "/tmp/mcmonad-old-core"])?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn replace_pair(&self, upgrade: Upgrade) -> Run<()> {
+        if let Upgrade::Package { name, .. } = upgrade {
+            let uid = self.exec("Identifying the guest agent user", &["/usr/bin/id", "-u"])?;
+            let package = format!("/tmp/mcmonad-new/{name}");
+            let args = installer(&uid, &package)?;
+            run(
+                "Installing the package on the disposable guest",
+                "180",
+                &[&["tart", "exec", &self.0][..], &args].concat(),
+                None,
+            )?;
+            self.verify()?;
+            return self.different_core("/tmp/mcmonad-old-core");
+        }
+        self.exec("Reserving space for the old bundles", &["mkdir", "/tmp/mcmonad-old"])?;
+        self.exec(
+            "Moving both live bundles aside",
+            &["mv", "/Applications/MCMonad.app", "/Applications/MCMonadCore.app", "/tmp/mcmonad-old"],
+        )?;
+        self.exec(
+            "Installing the new pair at the same paths",
+            &["mv", "/tmp/mcmonad-new/MCMonad.app", "/tmp/mcmonad-new/MCMonadCore.app", "/Applications"],
+        )?;
+        self.verify()
     }
 
     fn stop(&self, child: &mut Child) -> Run<()> {
@@ -231,12 +340,27 @@ impl Guest {
     }
 }
 
-pub fn with_clone(apps: &str, interactive: bool, test: impl FnOnce(&Guest) -> Run<()>) -> Run<()> {
+#[test]
+fn installer_is_noninteractive_and_targets_only_the_guest_root() {
+    let package = "/tmp/mcmonad-new/test release.pkg";
+    let direct = ["/usr/sbin/installer", "-pkg", package, "-target", "/"];
+    assert_eq!(installer("0", package).unwrap(), direct);
+    assert_eq!(installer("501", package).unwrap(), [&["/usr/bin/sudo", "-n"][..], &direct].concat());
+    assert!(installer("", package).is_err());
+    assert!(installer("0\n501", package).is_err());
+}
+
+fn require_pair(apps: &str) -> Run<()> {
     for app in ["MCMonad.app", "MCMonadCore.app"] {
         if !Path::new(apps).join(app).is_dir() {
             return Err(Failure::Setup("Supply the Applications directory containing both McMonad bundles."));
         }
     }
+    Ok(())
+}
+
+pub fn with_clone(apps: &str, interactive: bool, test: impl FnOnce(&Guest) -> Run<()>) -> Run<()> {
+    require_pair(apps)?;
     let name = format!("mcmonad-{}", run("Naming the clone", "5", &["uuidgen"], None)?);
     let names =
         run("Listing local Tart images", "20", &["tart", "list", "--quiet", "--source", "local"], None)?;

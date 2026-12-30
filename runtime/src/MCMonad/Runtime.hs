@@ -7,6 +7,7 @@ module MCMonad.Runtime
     ) where
 
 import Control.Concurrent (myThreadId, threadDelay)
+import Control.Exception (bracket)
 import Control.Monad (forever, guard, unless, void, when)
 import Data.IORef (newIORef)
 import Data.List (find)
@@ -17,6 +18,7 @@ import Data.Int (Int32)
 import Data.Word (Word32, Word64)
 import Data.Time.Clock (getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
+import System.IO (hClose)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitSuccess)
 import System.Posix.Signals (Handler(..), installHandler, sigINT, sigTERM)
@@ -74,21 +76,18 @@ launchWith profile extensions cfg = do
         exitSuccess
 
     -- 1. Connect to mcmonad-core
-    conn <- connectToCore
+    bracket connectToCore (hClose . connHandle) (runConnected profile extensions cfg)
+
+runConnected :: Profile -> Extensions -> MConfig Layout -> Connection -> IO ()
+runConnected profile extensions cfg conn = do
     reader <- newEventReader conn
 
-    -- 2. Wait for Ready event. Whatever else arrives during the startup
-    --    handshake is kept and replayed once state exists — see
-    --    'waitForEvent'.
-    ((), deferred1) <- waitForEvent reader $ \ev -> case ev of
-        Ready -> Just ()
-        _     -> Nothing
+    -- 2. Wait for Ready. Replay other events once state exists.
+    deferred1 <- awaitReady reader
 
     -- 3. Query screen geometry
     sendCommand conn QueryScreens
-    (screens, deferred2) <- waitForEvent reader $ \ev -> case ev of
-        ScreensChanged scs -> Just scs
-        _                  -> Nothing
+    (screens, deferred2) <- awaitScreens reader
 
     -- 4. Build the hotkey map and register hotkeys
     let keyMap    = mcKeys cfg cfg
@@ -103,9 +102,7 @@ launchWith profile extensions cfg = do
 
     -- 5. Query existing windows
     sendCommand conn QueryWindows
-    (existingWindows, deferred3) <- waitForEvent reader $ \ev -> case ev of
-        QueryWindowsResponse ws -> Just ws
-        _                       -> Nothing
+    (existingWindows, deferred3) <- awaitWindows reader
 
     -- 6. Check debug mode
     debug <- maybe False (const True) <$> lookupEnv "MCMONAD_DEBUG"
@@ -372,20 +369,6 @@ restoreSnapshot profile cfg screens existingWindows = do
 
 -- ---------------------------------------------------------------------------
 -- Initialisation helpers
-
--- | Block until an event the projection accepts arrives. Every other
--- event that arrived first is returned too, in order, so the caller can
--- replay it once state exists. The old per-message waiters discarded
--- those: a 'ScreensChanged' or a sweep-adopted 'WindowCreated' landing
--- during the startup handshake was simply lost.
-waitForEvent :: EventReader -> (Event -> Maybe a) -> IO (a, [Event])
-waitForEvent reader pick = go []
-  where
-    go acc = do
-        ev <- readEvent reader
-        case pick ev of
-            Just x  -> return (x, reverse acc)
-            Nothing -> go (ev : acc)
 
 -- | Build the initial 'WindowSet' from config and screen info.
 buildInitialWindowSet :: MConfig Layout -> [ScreenInfo] -> WindowSet

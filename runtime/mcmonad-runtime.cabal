@@ -22,6 +22,7 @@ library
     MCMonad.Wire.Control
   other-modules:
     MCMonad.Runtime.Lines
+    MCMonad.Runtime.Startup
     MCMonad.Runtime.Action
     MCMonad.Runtime.Profile
     MCMonad.Runtime.Snapshot
@@ -61,7 +62,8 @@ test-suite minimal
 test-suite socket
   type: exitcode-stdio-1.0
   main-is: Socket.hs
-  hs-source-dirs: tests
+  hs-source-dirs: tests src
+  other-modules: MCMonad.Runtime.Startup MCMonad.Runtime.Lines
   default-language: GHC2021
   ghc-options: -Wall -Wcompat -threaded
   build-depends: base, mcmonad-runtime, bytestring, network

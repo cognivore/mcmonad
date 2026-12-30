@@ -1,18 +1,22 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PackageImports #-}
 
 -- Exercise the same single reader as startup, focus timing and burst pairing.
 module Main where
 
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, newMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (bracket, finally, throwIO)
+import Control.Exception (bracket, finally, throwIO, try)
 import Control.Monad (forM_, replicateM_, unless)
 import qualified Data.ByteString as BS
 import Data.List (isInfixOf)
 import GHC.Clock (getMonotonicTimeNSec)
-import MCMonad.IPC
+import "mcmonad-runtime" MCMonad.IPC
+import qualified MCMonad.Runtime.Lines as Lines
+import qualified MCMonad.Runtime.Startup as Startup
 import Network.Socket
-import Network.Socket.ByteString (sendAll)
-import System.IO (BufferMode(..), IOMode(..), hClose, hSetBuffering)
+import Network.Socket.ByteString (recv, sendAll)
+import System.IO (BufferMode(..), Handle, IOMode(..), hClose, hSetBuffering)
 import System.IO.Error (isEOFError, tryIOError)
 import System.Timeout (timeout)
 
@@ -23,17 +27,133 @@ main = do
     bounded "burst did not yield" bursts
     bounded "malformed input or EOF stalled" failures
     bounded "an 8 MiB event stalled" limits
+    bounded "peer ownership or cleanup stalled" peers
+    bounded "silent startup ignored cancellation" cancellation
+    bounded "interleaved startup stalled" interleaved
+    forM_ stages $ \(stage, response) ->
+        bounded ("startup limits stalled for " ++ show stage) (handshakeLimits stage response)
+    putStrLn "Core peer checks and startup event, byte and time limits passed."
     putStrLn "Socket fragmentation, deadlines, burst ordering, EOF and size limits passed."
 
 bounded :: String -> IO a -> IO a
 bounded label action = timeout 5_000_000 action >>= maybe (fail label) pure
 
+startupFailure :: Startup.Failure -> IO a -> IO ()
+startupFailure expected action = do
+    result <- try action
+    case result of
+        Left actual | actual == expected -> pure ()
+                    | otherwise -> fail ("Wrong startup failure. " ++ show actual)
+        Right _ -> fail ("Missing startup failure. " ++ show expected)
+
+peers :: IO ()
+peers = do
+    startupFailure Startup.UnverifiedPeer (Startup.verifyOwner 0 Nothing)
+    -- The synthetic dial sees the real peer credentials of a Unix stream.
+    -- EOF on the other end witnesses closure without waiting for GC.
+    let check run = bracket (socketPair AF_UNIX Stream defaultProtocol)
+            (\(client, peer) -> close client `finally` close peer) $ \(client, peer) -> do
+                (_, Just uid, _) <- getPeerCredential client
+                _ <- run uid client
+                bytes <- recv peer 1
+                unless (BS.null bytes) $ fail "Unverified connection sent data before closing"
+    check $ \uid client -> bracket
+        (Startup.openCore uid (pure client) (const (pure ()))) hClose (const (pure ()))
+    check $ \uid client -> startupFailure Startup.DifferentUser $
+        Startup.openCore (if uid == 0 then 1 else 0) (pure client) (const (pure ()))
+    check $ \uid client -> rejected False "simulated failure" $
+        Startup.openCore uid (pure client) (const (fail "simulated failure"))
+
+stages :: [(Startup.Stage, BS.ByteString)]
+stages =
+    [ (Startup.Greeting, ready)
+    , (Startup.Screens, "{\"response\":\"screens\",\"screens\":[]}")
+    , (Startup.Windows, "{\"response\":\"windows\",\"windows\":[]}")
+    ]
+
+pick :: Startup.Stage -> Event -> Maybe ()
+pick Startup.Greeting Ready = Just ()
+pick Startup.Screens (QueryScreensResponse []) = Just ()
+pick Startup.Screens (ScreensChanged []) = Just ()
+pick Startup.Windows (QueryWindowsResponse []) = Just ()
+pick _ _ = Nothing
+
+interleaved :: IO ()
+interleaved = do
+    run response "" 1 $ \case
+        [WindowDestroyed 3, WindowDestroyed 4] -> True
+        _ -> False
+    run initial response 2 $ \case
+        [WindowDestroyed 3, QueryScreensResponse [screen], WindowDestroyed 4] -> siScreenId screen == 1
+        _ -> False
+    run response change 1 $ \case
+        [WindowDestroyed 3, ScreensChanged [screen], WindowDestroyed 4] -> siScreenId screen == 3
+        _ -> False
+  where
+    screens n = ",\"screens\":[{\"screenId\":" <> n
+             <> ",\"role\":\"primary\",\"frame\":{\"x\":0,\"y\":0,\"w\":800,\"h\":600}}]}\n"
+    response = "{\"response\":\"screens\"" <> screens "1"
+    initial  = "{\"event\":\"screens-changed\"" <> screens "2"
+    change   = "{\"event\":\"screens-changed\"" <> screens "3"
+    destroy n = "{\"event\":\"window-destroyed\",\"windowId\":" <> n <> "}\n"
+    run first later expected matches = pair $ \peer reader -> do
+        sendAll peer $ destroy "1" <> ready <> "\n" <> destroy "2" <> first
+                    <> destroy "3" <> later <> destroy "4"
+                    <> "{\"response\":\"windows\",\"windows\":[]}\n" <> destroy "5"
+        shutdown peer ShutdownSend
+        before <- awaitReady reader
+        (displays, middle) <- awaitScreens reader
+        (_, after) <- awaitWindows reader
+        tailEvent <- readEvent reader
+        unless (map siScreenId displays == [expected]) $ fail "Wrong initial display response"
+        case (before, middle, tailEvent) of
+            ([WindowDestroyed 1], [WindowDestroyed 2], WindowDestroyed 5) | matches after -> pure ()
+            _ -> fail "A startup projection dropped, reordered or over-read an event"
+
+cancellation :: IO ()
+cancellation = pairWith Lines.new $ \_ reader -> do
+    now <- getMonotonicTimeNSec
+    result <- timeout 50_000 (Lines.next reader (Lines.Before (now + 3_000_000_000)))
+    ended <- getMonotonicTimeNSec
+    unless (result == Nothing && ended < now + 2_000_000_000) $
+        fail "A silent core held up cancellation until the full startup deadline"
+
+handshakeLimits :: Startup.Stage -> BS.ByteString -> IO ()
+handshakeLimits stage response = do
+    let count = Startup.eventLimit
+        bytes = Startup.byteLimit
+        small = "{}\n"
+        large = BS.replicate (bytes `div` 2 - 3) 32 <> small
+        many = BS.concat (replicate count small)
+        decode = either fail pure . decodeEvent
+        takeReply reader = Startup.waitForEvent stage reader decode (pick stage)
+        fits prefix expected = pairWith Lines.new $ \peer reader -> do
+            (_, queued) <- writing (sendAll peer (prefix <> response <> "\n")) (takeReply reader)
+            unless (length queued == expected) $ fail "The exact handshake limit lost a deferred event"
+        exceeds prefix bound n size = pairWith Lines.new $ \peer reader ->
+            writing (sendAll peer prefix) $
+                startupFailure (Startup.Exhausted stage bound n size) (takeReply reader)
+    fits many count
+    exceeds (many <> small) Startup.Events (count + 1) (3 * (count + 1))
+    fits (large <> large) 2
+    exceeds (large <> BS.drop 2 large <> small) Startup.Bytes 3 (bytes + 1)
+    pairWith Lines.new $ \peer reader -> do
+        sendAll peer (small <> "{\"event\":\"PRIVATE")
+        now <- getMonotonicTimeNSec
+        let due = now + 100_000_000
+        startupFailure (Startup.Exhausted stage Startup.Time 1 3) $
+            Startup.waitUntil stage due reader decode (pick stage)
+        ended <- getMonotonicTimeNSec
+        unless (ended >= due) $ fail "Startup timed out before its deadline"
+
 pair :: (Socket -> EventReader -> IO a) -> IO a
-pair run = bracket (socketPair AF_UNIX Stream defaultProtocol) release $ \(client, peer) ->
+pair = pairWith $ \h -> newMVar () >>= newEventReader . Connection h
+
+pairWith :: (Handle -> IO reader) -> (Socket -> reader -> IO a) -> IO a
+pairWith open run = bracket (socketPair AF_UNIX Stream defaultProtocol) release $ \(client, peer) ->
     bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
         hSetBuffering h LineBuffering
-        lock <- newMVar ()
-        reader <- newEventReader (Connection h lock)
+        reader <- open h
         run peer reader
   where
     release (client, peer) = close client `finally` close peer

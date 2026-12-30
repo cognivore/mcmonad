@@ -88,7 +88,11 @@ canRead h wait n = case wait of
         now <- getMonotonicTimeNSec
         if now >= deadline then pure False else do
             let ms = 1 + (deadline - now - 1) `div` 1_000_000
-            onEnd (closed n) (hWaitForInput h (fromIntegral ms))
+            -- Darwin's timed wait can defer cancellation until it returns.
+            -- Revisit the absolute deadline between short waits so a silent
+            -- core cannot delay termination for the entire startup budget.
+            ready <- onEnd (closed n) (hWaitForInput h (fromIntegral (min ms 250)))
+            if ready then pure True else canRead h wait n
   where
     onEnd action op = catchJust (\e -> if isEOFError e then Just () else Nothing) op (const action)
 

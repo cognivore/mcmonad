@@ -11,6 +11,7 @@ module MCMonad.IPC
     , sendCommand
     , EventReader, newEventReader
     , readEvent, readEventBefore
+    , awaitReady, awaitScreens, awaitWindows
     , decodeEvent
     , eventLogSummary
     , drainReadyEvents
@@ -38,7 +39,7 @@ module MCMonad.IPC
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (withMVar, newMVar)
-import Control.Exception (IOException, catch)
+import Control.Exception (IOException, try)
 import Data.Aeson ((.=), (.:), (.:?), (.!=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
@@ -52,9 +53,12 @@ import GHC.Generics (Generic)
 import Network.Socket
 import System.Directory (getHomeDirectory)
 import System.FilePath ((</>))
-import System.IO (hSetBuffering, BufferMode(..), hFlush, IOMode(..))
+import System.IO (hFlush)
+import System.IO.Error (ioeGetErrorType)
+import System.Posix.User (getEffectiveUserID)
 
 import qualified MCMonad.Runtime.Lines as Lines
+import qualified MCMonad.Runtime.Startup as Startup
 import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), WindowRef(..), Timer(..), ScreenRole, parseRole, logTS)
 import qualified MCMonad.Wire.Control as Control
 
@@ -621,31 +625,28 @@ instance Aeson.FromJSON Event where
 connectToCore :: IO Connection
 connectToCore = do
     home <- getHomeDirectory
-    let sockPath = home </> ".config" </> "mcmonad" </> "core.sock"
-    go sockPath (500 * 1000)  -- start at 500 ms
+    owner <- getEffectiveUserID
+    lock <- newMVar ()
+    let address = SockAddrUnix (home </> ".config" </> "mcmonad" </> "core.sock")
+        acquire = Startup.openCore (fromIntegral owner) (socket AF_UNIX Stream defaultProtocol)
+                                   (\sock -> connect sock address)
+    handle <- go acquire 500_000
+    pure (Connection handle lock)
   where
     maxDelay = 30 * 1000 * 1000  -- 30 s ceiling
 
-    go sockPath delay = do
-        result <- tryConnect sockPath
+    -- Retry unavailable sockets. A missing or different peer identity
+    -- fails startup instead of waiting indefinitely on the wrong daemon.
+    go acquire delay = do
+        result <- try @IOException acquire
         case result of
-            Right conn -> return conn
+            Right handle -> pure handle
             Left err   -> do
                 logTS $
-                    "mcmonad: waiting for core socket (" ++ show err ++ "), retrying in "
-                    ++ show (delay `div` 1000000) ++ "s"
+                    "mcmonad: waiting for core socket (" ++ show (ioeGetErrorType err) ++ "), retrying in "
+                    ++ show (delay `div` 1000) ++ "ms"
                 threadDelay delay
-                go sockPath (min (delay * 2) maxDelay)
-
-    tryConnect :: FilePath -> IO (Either IOException Connection)
-    tryConnect sockPath =
-        (do sock <- socket AF_UNIX Stream defaultProtocol
-            connect sock (SockAddrUnix sockPath)
-            hdl <- socketToHandle sock ReadWriteMode
-            hSetBuffering hdl LineBuffering
-            lock <- newMVar ()
-            return $ Right $ Connection hdl lock
-        ) `catch` (\e -> return (Left e))
+                go acquire (min (delay * 2) maxDelay)
 
 -- | Send a command to the Swift daemon as a JSON line.
 sendCommand :: Connection -> Command -> IO ()
@@ -677,6 +678,28 @@ readEvent reader@(EventReader input) =
 readEventBefore :: EventReader -> Word64 -> IO (Maybe Event)
 readEventBefore (EventReader input) deadline =
     Lines.next input (Lines.Before deadline) >>= traverse parseEvent
+
+-- | Keep each intervening event for replay once the desktop exists.
+awaitReady :: EventReader -> IO [Event]
+awaitReady (EventReader input) = snd <$> Startup.waitForEvent Startup.Greeting input parseEvent pick
+  where
+    pick Ready = Just ()
+    pick _ = Nothing
+
+-- | Either the initial display notification or the explicit query response
+-- can arrive first. Preserve later changes in their original stream order.
+awaitScreens :: EventReader -> IO ([ScreenInfo], [Event])
+awaitScreens (EventReader input) = Startup.waitForEvent Startup.Screens input parseEvent pick
+  where
+    pick (ScreensChanged screens) = Just screens
+    pick (QueryScreensResponse screens) = Just screens
+    pick _ = Nothing
+
+awaitWindows :: EventReader -> IO ([WindowInfo], [Event])
+awaitWindows (EventReader input) = Startup.waitForEvent Startup.Windows input parseEvent pick
+  where
+    pick (QueryWindowsResponse windows) = Just windows
+    pick _ = Nothing
 
 parseEvent :: BS.ByteString -> IO Event
 parseEvent = either fail pure . decodeEvent

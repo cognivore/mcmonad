@@ -2,7 +2,14 @@
 { pkgs }:
 name: src:
 let
-  main = if builtins.readFileType src == "directory" then "${src}/main.rs" else src;
+  directory = builtins.readFileType src == "directory";
+  tree = pkgs.lib.fileset.toSource {
+    root = ../scripts;
+    fileset = pkgs.lib.fileset.unions [ src ../scripts/build_id.rs ];
+  };
+  main = if directory then "${tree}/${baseNameOf src}/main.rs"
+    else if src == ../scripts/verify-bundle.rs then "${tree}/${baseNameOf src}"
+    else src;
 in
 derivation {
   inherit name;

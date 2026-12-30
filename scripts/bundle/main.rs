@@ -1,5 +1,7 @@
 #!/usr/bin/env rust-script
 //! Turn Nix build products into a relocatable pair of macOS applications.
+#[path = "../build_id.rs"]
+pub mod build_id;
 mod ghc;
 mod macho;
 
@@ -112,7 +114,9 @@ fn build() -> Result {
     let contents = app.join("Contents");
     let core = apps.join("MCMonadCore.app");
     let resources = contents.join("Resources");
-    fs::create_dir_all(&resources)?;
+    let build = build_id::BuildId::parse(env::var("buildId")?.as_bytes())?;
+    build.write(&contents)?;
+    build.write(&core.join("Contents"))?;
     let brain = contents.join("MacOS/mcmonad");
     let stamp = run(Command::new(&brain).arg("--protocol-version"))?;
     let version = stamp

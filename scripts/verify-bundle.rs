@@ -1,5 +1,7 @@
 #!/usr/bin/env rust-script
 //! Run from the checkout. Try the same compiler and libraries a standalone user gets.
+pub mod build_id;
+
 use std::env;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -92,6 +94,9 @@ fn verify(apps: &Path, work: &Path, profile: Profile) -> Check {
                 .arg(bundle),
         )?;
     }
+    build_id::BuildId::pair(&app, &core.join("Contents"))
+        .map_err(|e| Failure::File("match both app builds", e))?
+        .ok_or(Failure::Invalid("Neither app carries a build identifier. Rebuild the release pair."))?;
     if app.join("Resources/minimal").is_file() != (profile == Profile::Minimal) {
         return Err(Failure::Invalid("The supervisor marker and requested build profile differ. Verify the intended pair of apps."));
     }

@@ -22,7 +22,7 @@ let
       LSMinimumSystemVersion = "14.0";
     } // extra));
 
-  files = {
+  products = {
     "${app}/Info.plist" = plist "app" "MCMonad" "mcmonad-launcher" { LSUIElement = true; };
     "${app}/MacOS/mcmonad-launcher" = rust "mcmonad-launcher" ../scripts/launcher;
     "${app}/MacOS/mcmonad" = "${mcmonad}/bin/mcmonad";
@@ -56,11 +56,13 @@ let
 in
 assert lib.assertMsg (desktop == (awake != null) && (desktop || later == null))
   "The desktop requires its compiler and awake. The minimal bundle cannot install helpers.";
-derivation {
+derivation rec {
   inherit system builder version;
+  # Seal the same identifier into both siblings, independent of installation path.
+  buildId = builtins.hashString "sha256" (builtins.toJSON [ system version builder files compiler ]);
   mcmonadProfile = if desktop then "desktop" else "minimal";
   name = (if desktop then "MCMonad" else "MCMonad-minimal") + "-${version}";
-  files = pkgs.linkFarm "mcmonad-files" files;
+  files = pkgs.linkFarm "mcmonad-files" products;
   compiler = if desktop then mcmonad-ghc else "";
   PATH = lib.makeBinPath [ pkgs.darwin.cctools pkgs.coreutils ] + ":/usr/bin:/bin";
   __impureHostDeps = [ "/usr/bin/codesign" "/usr/bin/xcrun" ];

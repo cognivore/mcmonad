@@ -58,6 +58,18 @@
         "type": "github"
       }
     },
+    "i3": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/i3",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/i3",
+        "type": "path"
+      },
+      "parent": []
+    },
     "index": {
       "flake": false,
       "locked": {
@@ -158,6 +170,18 @@
       },
       "parent": []
     },
+    "palinchron": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/palinchron",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/palinchron",
+        "type": "path"
+      },
+      "parent": []
+    },
     "query": {
       "flake": false,
       "locked": {
@@ -176,6 +200,7 @@
         "awake": "awake",
         "capture": "capture",
         "flake-utils": "flake-utils",
+        "i3": "i3",
         "index": "index",
         "later": "later",
         "launcher": "launcher",
@@ -184,10 +209,14 @@
         "nixpkgs": "nixpkgs",
         "notice": "notice",
         "overlay": "overlay",
+        "palinchron": "palinchron",
         "query": "query",
         "search": "search",
+        "sway": "sway",
+        "system": "system",
         "timer": "timer",
-        "voice": "voice"
+        "voice": "voice",
+        "xmonad": "xmonad"
       }
     },
     "search": {
@@ -198,6 +227,30 @@
       },
       "original": {
         "path": "./contrib/search",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "sway": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/sway",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/sway",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "system": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/system",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/system",
         "type": "path"
       },
       "parent": []
@@ -237,6 +290,18 @@
       },
       "original": {
         "path": "./contrib/voice",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "xmonad": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/xmonad",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/xmonad",
         "type": "path"
       },
       "parent": []

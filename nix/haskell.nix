@@ -9,9 +9,17 @@ let
     name = "mcmonad-${feature}-haskell";
     path = "${inputs.${feature}}/haskell";
   }) ({ inherit mcmonad-runtime; } // deps);
-  libraries = {
+  libraries = rec {
+    mcmonad-i3 = contrib "i3" { };
+    mcmonad-launcher = contrib "launcher" { };
     mcmonad-links = contrib "links" { };
+    mcmonad-menu = contrib "menu" { };
+    mcmonad-overlay = contrib "overlay" { };
+    mcmonad-palinchron = contrib "palinchron" { };
+    mcmonad-sway = contrib "sway" { inherit mcmonad-i3 mcmonad-system; };
+    mcmonad-system = contrib "system" { };
     mcmonad-timer = contrib "timer" { };
+    mcmonad-xmonad = contrib "xmonad" { };
   };
 
   mcmonad = callCabal2nix "mcmonad" ../haskell (libraries // { inherit mcmonad-runtime; });

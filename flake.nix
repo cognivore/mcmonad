@@ -10,6 +10,7 @@
     # Source inputs can be replaced independently with a Git revision.
     ask = { url = "path:./contrib/ask"; flake = false; };
     capture = { url = "path:./contrib/capture"; flake = false; };
+    i3 = { url = "path:./contrib/i3"; flake = false; };
     index = { url = "path:./contrib/index"; flake = false; };
     later = { url = "path:./contrib/later"; flake = false; };
     launcher = { url = "path:./contrib/launcher"; flake = false; };
@@ -17,10 +18,14 @@
     menu = { url = "path:./contrib/menu"; flake = false; };
     notice = { url = "path:./contrib/notice"; flake = false; };
     overlay = { url = "path:./contrib/overlay"; flake = false; };
+    palinchron = { url = "path:./contrib/palinchron"; flake = false; };
     query = { url = "path:./contrib/query"; flake = false; };
     search = { url = "path:./contrib/search"; flake = false; };
+    sway = { url = "path:./contrib/sway"; flake = false; };
+    system = { url = "path:./contrib/system"; flake = false; };
     timer = { url = "path:./contrib/timer"; flake = false; };
     voice = { url = "path:./contrib/voice"; flake = false; };
+    xmonad = { url = "path:./contrib/xmonad"; flake = false; };
   };
 
   outputs = inputs@{ self, nixpkgs, flake-utils, ... }:

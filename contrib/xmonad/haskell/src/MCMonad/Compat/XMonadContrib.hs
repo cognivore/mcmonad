@@ -25,7 +25,6 @@ module MCMonad.Compat.XMonadContrib
 import Data.Typeable (Typeable)
 import qualified Graphics.X11.Xlib as X11
 import qualified XMonad.Core as XMonad
-import qualified XMonad.StackSet as W
 
 import MCMonad.Core
     ( LayoutClass(..), Layout(..)

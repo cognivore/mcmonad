@@ -9,11 +9,12 @@ module MCMonad.Main
 import Control.Applicative ((<|>))
 
 import MCMonad.Config (MConfig(..))
-import MCMonad.Core (Layout)
+import MCMonad.Core (Layout, SnapshotPoint(..))
 import MCMonad.Debug (setDebugOverlays)
-import MCMonad.Desktop (desktopEvent, publishDesktop)
 import MCMonad.IPC (Command(SetLinkBrowsers, SetOcrIndex))
 import MCMonad.Links (linkEvent)
+import MCMonad.Menu (menuEvent, pushIndicator)
+import MCMonad.Overlay (overlayEvent, pushOverlaySnapshot)
 import MCMonad.Runtime (Extensions(..), confirmedFocusTarget, onHiddenWorkspace, pairBurst)
 import qualified MCMonad.Runtime as Runtime
 import MCMonad.Timer (pushTimers, timerEvent)
@@ -28,6 +29,9 @@ launch cfg = Runtime.launch desktop cfg
     desktop = Extensions
         { configure = [SetOcrIndex (ocrIndex cfg), SetLinkBrowsers (linkBrowsers cfg)]
         , startup = pushTimers >> setDebugOverlays False
-        , snapshot = publishDesktop
-        , onEvent = \e -> desktopEvent e <|> timerEvent e <|> linkEvent (linkBrowsers cfg) e
+        , snapshot = publish
+        , onEvent = \e -> menuEvent e <|> overlayEvent e <|> timerEvent e
+                     <|> linkEvent (linkBrowsers cfg) e
         }
+    publish WindowSnapshot = pushOverlaySnapshot
+    publish Indicator = pushIndicator

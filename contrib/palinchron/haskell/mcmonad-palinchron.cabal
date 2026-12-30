@@ -1,0 +1,17 @@
+cabal-version: 3.0
+name:          mcmonad-palinchron
+version:       0.1.0.0
+build-type:    Simple
+synopsis:      Letter workspaces and the four-layer numeric palette for McMonad
+
+library
+  hs-source-dirs: src
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  exposed-modules:
+    MCMonad.Palinchron
+  build-depends:
+    base >= 4.16 && < 5,
+    mcmonad-runtime ^>= 0.1,
+    xmonad >= 0.18,
+    containers

@@ -8,18 +8,11 @@ library
   hs-source-dirs: src
   default-language: GHC2021
   ghc-options: -Wall -Wcompat
-  other-modules:
-    MCMonad.Desktop
-    MCMonad.System
   exposed-modules:
     MCMonad
     MCMonad.Config
-    MCMonad.Debug
     MCMonad.Main
     MCMonad.Operations
-    MCMonad.Layout.I3Tree
-    MCMonad.Sway
-    MCMonad.Compat.XMonadContrib
   reexported-modules:
     mcmonad-runtime:MCMonad.Affinity,
     mcmonad-runtime:MCMonad.Config.Keys,
@@ -28,20 +21,26 @@ library
     mcmonad-runtime:MCMonad.Layout,
     mcmonad-runtime:MCMonad.ManageHook,
     mcmonad-runtime:MCMonad.Persistence,
-    mcmonad-links:MCMonad.Links
+    mcmonad-links:MCMonad.Links,
+    mcmonad-overlay:MCMonad.Debug,
+    mcmonad-i3:MCMonad.Layout.I3Tree,
+    mcmonad-sway:MCMonad.Sway,
+    mcmonad-xmonad:MCMonad.Compat.XMonadContrib
   build-depends:
     base >= 4.16 && < 5,
     mcmonad-runtime ^>= 0.1,
-    mcmonad-timer ^>= 0.1,
+    mcmonad-i3 ^>= 0.1,
+    mcmonad-launcher ^>= 0.1,
     mcmonad-links ^>= 0.1,
+    mcmonad-menu ^>= 0.1,
+    mcmonad-overlay ^>= 0.1,
+    mcmonad-palinchron ^>= 0.1,
+    mcmonad-sway ^>= 0.1,
+    mcmonad-system ^>= 0.1,
+    mcmonad-timer ^>= 0.1,
+    mcmonad-xmonad ^>= 0.1,
     xmonad >= 0.18,
-    xmonad-contrib >= 0.18,
-    X11,
-    containers,
-    directory,
-    filepath,
-    process,
-    unix
+    containers
 
 executable mcmonad
   main-is: Main.hs

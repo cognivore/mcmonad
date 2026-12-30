@@ -55,7 +55,7 @@ module MCMonad.Sway
 
 import Control.Monad (when)
 import Data.Bits ((.|.))
-import Data.List (findIndex, sort, sortBy)
+import Data.List (sort, sortBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
@@ -63,13 +63,12 @@ import qualified Data.Set as Set
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.Config (MConfig(..), Modifiers, shiftMask, controlMask)
+import MCMonad.Runtime.Config (MConfig(..), Modifiers, shiftMask)
 import MCMonad.Config.Keys
 import MCMonad.Layout.I3Tree (I3Layout(..), I3Msg(..), SplitDir(..))
 import MCMonad.IPC (sendCommand, Command(..))
-import MCMonad.Operations
-    ( windows, sendMessage, kill, spawn, withFocused, screenWorkspace
-    , restart )
+import MCMonad.Runtime.Operations (windows, sendMessage, kill, withFocused)
+import MCMonad.System (spawn, restart)
 
 -- ---------------------------------------------------------------------------
 -- The combinator
@@ -413,15 +412,13 @@ cycleGlobal dir = do
 findNext :: Direction -> String -> [String] -> Maybe String
 findNext _ _ []  = Nothing
 findNext _ _ [_] = Nothing  -- only one entry, nowhere to go
-findNext dir current tags =
-    case findIndex (== current) tags of
-        Nothing -> Just (tags !! 0)  -- current not in list, go to first
-        Just ix ->
-            let n = length tags
-                ix' = case dir of
-                    Next -> (ix + 1) `mod` n
-                    Prev -> (ix - 1) `mod` n
-            in Just (tags !! ix')
+findNext dir current tags@(first : _) =
+    let ring = case dir of
+            Next -> tags
+            Prev -> reverse tags
+    in case dropWhile (/= current) (ring ++ take 1 ring) of
+        _ : adjacent : _ -> Just adjacent
+        _ -> Just first
 
 -- ---------------------------------------------------------------------------
 -- Affinity helpers

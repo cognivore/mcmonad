@@ -1,10 +1,7 @@
--- | Full desktop integration. The tiling runtime can run without this.
-module MCMonad.Desktop
-    ( buildOverlaySnapshot, pushOverlaySnapshot, attributeIgnoredWindows
-    , showWindowPicker, showSpotlight, desktopEvent, publishDesktop
+module MCMonad.Overlay
+    ( overlayEvent, buildOverlaySnapshot, pushOverlaySnapshot, attributeIgnoredWindows
     ) where
 
-import Control.Monad (when)
 import Data.Int (Int32)
 import Data.List (maximumBy, minimumBy)
 import qualified Data.Map.Strict as M
@@ -16,40 +13,16 @@ import qualified XMonad.StackSet as W
 import MCMonad.Core
 import MCMonad.Debug (toggleDebugOverlays)
 import MCMonad.IPC
-import MCMonad.Runtime.Operations
-    ( frameIsParked, rectOverlapArea, focusWindowAnywhere, revealing, viewWorkspace )
+import MCMonad.Runtime.Operations (frameIsParked, rectOverlapArea)
 
-desktopEvent :: Event -> Maybe (M ())
-desktopEvent MenuToggleDebug = Just toggleDebugOverlays
-desktopEvent (MenuFocusWindow wid pid) = Just $ do
-    let w = WindowRef wid pid
-    known <- gets (W.member w . windowset)
-    when known $ revealing $ focusWindowAnywhere w
-desktopEvent (MenuViewWorkspace tag) = Just $ do
-    known <- gets (any ((== tag) . W.tag) . W.workspaces . windowset)
-    when known $ revealing $ viewWorkspace tag
-desktopEvent (IgnoredAttributionQuery frame facts) = Just $ do
+overlayEvent :: Event -> Maybe (M ())
+overlayEvent MenuToggleDebug = Just toggleDebugOverlays
+overlayEvent (IgnoredAttributionQuery frame facts) = Just $ do
     ws <- gets windowset
     ignored <- gets ignoredWindows
     let wids = attributeIgnoredWindows ignored ws frame facts
     withConnection $ \conn -> io $ sendCommand conn (IgnoredAttributionReply frame wids)
-desktopEvent _ = Nothing
-
-publishDesktop :: SnapshotPoint -> M ()
-publishDesktop WindowSnapshot = pushOverlaySnapshot
-publishDesktop Indicator = do
-    tag <- gets (W.currentTag . windowset)
-    mode <- gets inputMode
-    let indicator = tag ++ if mode == "default" then "" else " \x2020"
-    withConnection $ \conn -> io $ sendCommand conn (SetWorkspaceIndicator indicator)
-
--- ---------------------------------------------------------------------------
--- Overlay / menubar snapshot
---
--- Snapshot of the WindowSet pushed to mcmonad-core on every 'windows'
--- call. The core daemon caches it for the menubar workspace tree and,
--- when 'debugOverlays' is on, repaints the per-screen overlay layer
--- from it.
+overlayEvent _ = Nothing
 
 -- | Build a fresh 'OverlaySnapshot' from the current 'MState'. Pure
 -- with respect to IPC — emits no commands; the caller decides where
@@ -150,24 +123,3 @@ attributeIgnoredWindows ignored ws target facts =
     homeOf fr = fst (maximumBy (comparing (\(_, r) -> rectOverlapArea fr r)) screens)
     originDist2 a b =
         (rect_x a - rect_x b) ^ (2 :: Int) + (rect_y a - rect_y b) ^ (2 :: Int)
-
--- | Open the fuzzy window-search dropdown. The daemon owns the picker
--- UI; a selection returns as a 'MCMonad.IPC.MenuFocusWindow' event,
--- which reuses the menubar dropdown's focus-and-jump path.
-showWindowPicker :: M ()
-showWindowPicker = do
-    conn <- asks connection
-    io $ sendCommand conn ShowWindowPicker
-
--- | Open the Spotlight launcher in a given mode: @"command"@ (the command
--- runner + app launcher + voice), @"window"@ (fuzzy window search) or
--- @"new-window"@ (@"command"@ with a @!@ typed: one more window of an app, on
--- this workspace). The
--- daemon owns the UI and cycles modes on @Tab@; a window selection comes
--- back as a 'MCMonad.IPC.MenuFocusWindow' event (same focus-and-jump path
--- as 'showWindowPicker'), while app launch and timers are handled entirely
--- daemon-side.
-showSpotlight :: String -> M ()
-showSpotlight mode = do
-    conn <- asks connection
-    io $ sendCommand conn (ShowSpotlight mode)

@@ -536,7 +536,7 @@ renderTree focused barH (Container Tabbed _weights children) rect
             barResults =
                 [ (w, rect { rect_y = rect_y rect + barH * fromIntegral j
                            , rect_h = barH })
-                | (j, (_, c)) <- zip [0..] nonFocused
+                | (j, (_, c)) <- zip [0::Int ..] nonFocused
                 , w <- treeWindows c
                 ]
             -- Focused child fills the rest

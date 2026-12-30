@@ -1,0 +1,17 @@
+cabal-version: 3.0
+name:          mcmonad-i3
+version:       0.1.0.0
+build-type:    Simple
+synopsis:      Split and tabbed tree layouts for McMonad
+
+library
+  hs-source-dirs: src
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  exposed-modules:
+    MCMonad.Layout.I3Tree
+  build-depends:
+    base >= 4.16 && < 5,
+    mcmonad-runtime ^>= 0.1,
+    xmonad >= 0.18,
+    containers

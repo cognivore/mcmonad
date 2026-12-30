@@ -85,7 +85,8 @@ module MCMonad.Operations
     , crossedScreenTag
     ) where
 
-import MCMonad.Desktop
+import MCMonad.Launcher
+import MCMonad.Overlay
 import MCMonad.Runtime.Operations
 import MCMonad.System
 import MCMonad.Timer

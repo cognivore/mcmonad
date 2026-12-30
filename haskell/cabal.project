@@ -1,5 +1,13 @@
 packages: .
           ../kernel
           ../runtime
-          ../contrib/timer/haskell
+          ../contrib/i3/haskell
+          ../contrib/launcher/haskell
           ../contrib/links/haskell
+          ../contrib/menu/haskell
+          ../contrib/overlay/haskell
+          ../contrib/palinchron/haskell
+          ../contrib/sway/haskell
+          ../contrib/system/haskell
+          ../contrib/timer/haskell
+          ../contrib/xmonad/haskell

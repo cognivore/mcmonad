@@ -5,13 +5,14 @@
 module Main where
 
 import Control.Concurrent.MVar (newMVar)
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString.Char8 as BS
 import Data.IORef (newIORef)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
+import qualified Data.Text as Text
 import MCMonad.Core (Connection(..), MConf(..), WindowRef, Timer(..))
 import MCMonad.Persistence (SerialState(..))
 import System.FilePath ((</>))
@@ -100,4 +101,28 @@ testDesktop brain = do
     expect "journal event order"
         ["started","snoozed","cancelled","fired","dismissed","jumped","started","cancelled"::Text]
         (mapMaybe (parseMaybe (.: "event")) rows)
-    putStrLn "Full desktop startup, timer commands, state and journal passed."
+
+    -- Drive the real key map. A count alone would not detect exchanged
+    -- palette columns or commands connected to the wrong launcher mode.
+    let triple o = (,,) <$> o .: "modifiers" <*> o .: "keyCode" <*> o .: "id"
+        keys = mapMaybe (parseMaybe triple) registered :: [(Int,Int,Int)]
+        press mods code =
+            case [i | (m, k, i) <- keys, m == mods, k == code] of
+                [i] -> event brain "hotkey-pressed" ["hotkeyId" .= i]
+                _ -> fail ("Missing or duplicate desktop binding " ++ show (mods, code))
+    forM_ [(0x800, "command"), (0xa00, "window"), (0x1800, "new-window")] $
+        \(mask, mode) -> do
+            press mask 0x23
+            replies <- waitFor "show-spotlight"
+            expect "launcher mode" [mode :: Text] (mapMaybe (parseMaybe (.: "mode")) replies)
+    let visit mask code workspace = do
+            press mask code
+            replies <- waitFor "reveal"
+            expect "workspace indicator" [workspace :: Text] (mapMaybe (parseMaybe (.: "tag")) replies)
+    visit 0x800 0x00 "a"
+    forM_ [(0x1b00, "rrgmrgmrgm"), (0xb00, "bbfabfabfa"),
+           (0x1300, "yycwycwycw"), (0x1a00, "ppotpotpot")] $
+        \(mask, colours) ->
+            forM_ (zip3 colours ['0'..'9'] [0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5b,0x5c]) $
+                \(c, digit, code) -> visit mask code (Text.pack [c, digit])
+    putStrLn "Desktop startup, timer journal, launcher and 40 palette bindings passed."

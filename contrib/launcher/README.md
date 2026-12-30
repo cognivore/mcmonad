@@ -16,5 +16,14 @@ this checkout to compile it with its host and run the Swift tests.
 nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input launcher "path:$PWD"
 ```
 
+`MCMonad.Launcher` opens the native picker and selects a starting mode.
+The Swift panel owns catalog ranking, keyboard and voice interaction,
+and approval for each search.
+Build the Haskell library separately with
+
+```
+nix build github:cognivore/mcmonad/elegance#mcmonad-launcher --override-input launcher "path:$PWD"
+```
+
 The corresponding directory in McMonad is
 https://github.com/cognivore/mcmonad/tree/elegance/contrib/launcher

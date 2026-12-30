@@ -27,6 +27,8 @@ library
     MCMonad.Runtime.Profile
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile
+    MCMonad.Wire.Command
+    MCMonad.Wire.Event
     MCMonad.Wire.Instances
   build-depends:
     base >= 4.16 && < 5,

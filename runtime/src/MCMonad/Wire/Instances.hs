@@ -8,6 +8,7 @@ module MCMonad.Wire.Instances () where
 
 import Data.Aeson (FromJSON(..), ToJSON(..), (.=), (.:))
 import qualified Data.Aeson as Aeson
+import MCMonad.Kernel.Geometry (validFrame)
 import MCMonad.Kernel.Types (WindowRef(..), Rectangle(..))
 
 instance FromJSON WindowRef where
@@ -19,8 +20,10 @@ instance ToJSON WindowRef where
         Aeson.object ["windowId" .= wid, "pid" .= pid]
 
 instance FromJSON Rectangle where
-    parseJSON = Aeson.withObject "Rectangle" $ \v ->
-        Rectangle <$> v .: "x" <*> v .: "y" <*> v .: "w" <*> v .: "h"
+    parseJSON = Aeson.withObject "Rectangle" $ \v -> do
+        frame <- Rectangle <$> v .: "x" <*> v .: "y" <*> v .: "w" <*> v .: "h"
+        if validFrame frame then pure frame
+        else fail "A usable rectangle needs finite edges and nonnegative dimensions"
 
 instance ToJSON Rectangle where
     toJSON (Rectangle x y w h) =

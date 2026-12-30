@@ -22,6 +22,7 @@ import System.Timeout (timeout)
 
 main :: IO ()
 main = do
+    bounded "invalid input or missing displays stalled" admission
     bounded "fragmented or coalesced input stalled" fragments
     bounded "timed focus stalled" deadline
     bounded "burst did not yield" bursts
@@ -77,6 +78,37 @@ pick Startup.Screens (QueryScreensResponse []) = Just ()
 pick Startup.Screens (ScreensChanged []) = Just ()
 pick Startup.Windows (QueryWindowsResponse []) = Just ()
 pick _ _ = Nothing
+
+admission :: IO ()
+admission = do
+    let frame x w = "{\"x\":" <> x <> ",\"y\":-20,\"w\":" <> w <> ",\"h\":100}"
+        info wid pid bounds = "{\"windowId\":" <> wid <> ",\"pid\":" <> pid
+                         <> ",\"frame\":" <> bounds <> ",\"extra\":\"PRIVATE\"}"
+        windows items = "{\"response\":\"windows\",\"windows\":[" <> BS.intercalate "," items <> "]}"
+        rect = frame "-100" "0"
+        live = info "4294967295" "42" rect
+        screen = "{\"screenId\":0,\"role\":\"primary\",\"frame\":" <> frame "0" "100" <> "}"
+        displays items = "{\"event\":\"screens-changed\",\"screens\":[" <> BS.intercalate "," items <> "]}"
+    case decodeEvent (windows [live]) of
+        Right (QueryWindowsResponse [wi])
+            | wiWindowId wi == maxBound && wiHasCloseButton wi && wiHasFullscreenButton wi
+            , not (wiIsDialog wi || wiIsFixedSize wi) -> pure ()
+        _ -> fail "Lost v20 defaults, a high window ID, or a legitimate zero-width tile"
+    forM_ [ windows [live, live], windows [live, info "4294967295" "43" rect]
+          , windows [info "0" "42" rect], windows [info "2" "-1" rect]
+          , windows [info "2" "42" (frame "0" "-1")]
+          , windows [info "2" "42" (frame "1e308" "1e308")]
+          , displays [screen, screen]
+          ] $ \bad -> pair $ \peer reader -> do
+        sendAll peer (bad <> "\n" <> ready <> "\n")
+        rejected False "Failed to decode core event" (readEvent reader)
+        expectReady reader
+    pair $ \peer reader -> do
+        sendAll peer (displays [] <> "\n" <> displays [screen] <> "\n")
+        result <- awaitScreens reader
+        case result of
+            ([sc], [ScreensChanged []]) | siScreenId sc == 0 -> pure ()
+            _ -> fail "A transient empty display list became the startup desktop"
 
 interleaved :: IO ()
 interleaved = do

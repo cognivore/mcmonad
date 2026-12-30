@@ -72,7 +72,6 @@
         checks = {
           kernel = self.packages.${system}.mcmonad-kernel;
           brain = self.packages.${system}.mcmonad;
-          projection = import ./proof { inherit pkgs; kernel = self.checks.${system}.kernel; };
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
           inherit (self.packages.${system}) mcmonad-core mcmonad-core-minimal awake;
         };

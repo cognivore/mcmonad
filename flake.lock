@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "awake": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./contrib/awake",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/awake",
+        "type": "path"
+      },
+      "parent": []
+    },
     "flake-utils": {
       "inputs": {
         "systems": "systems"
@@ -36,6 +52,7 @@
     },
     "root": {
       "inputs": {
+        "awake": "awake",
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs"
       }

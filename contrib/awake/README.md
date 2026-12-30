@@ -1,5 +1,7 @@
 # awake
 
+*AI-assisted update to the build instructions by GPT-6. Reasoning effort unavailable.*
+
 *AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).*
 
 Close the lid, put the Mac in a bag, and everything keeps running, locked and
@@ -66,9 +68,15 @@ read by `awake_core::parse_minutes`, the only place that reads one.
 
 ## Building
 
-mcmonad's flake builds it (`nix build .#awake`). For work on it alone:
+Run `nix build` or `nix flake check` in this directory on macOS. Both
+exercise the Rust workspace tests. The result contains `bin/awake` and
+`bin/awake-guard`. McMonad installs the pair beside the guard's launchd
+property list and registers the guard from the signed daemon bundle.
 
-```sh
-nix shell --inputs-from .. nixpkgs#cargo nixpkgs#rustc nixpkgs#clippy
-cargo test && cargo clippy --all-targets -- -D warnings
+The McMonad checkout uses this directory as the `awake` flake input.
+Run `nix build .#awake` at its root to build the same helpers. To test a
+different checkout with the full desktop, run the following from McMonad.
+
+```
+nix build .#mcmonad-app --override-input awake path:/absolute/path/to/mcmonad-contrib-awake
 ```

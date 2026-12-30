@@ -19,7 +19,7 @@ let
   resourceDir = ../core/Sources/MCMonadCore/Resources;
   launcherScript = ../scripts/mcmonad-launcher;
   coreEntitlements = ../core/mcmonad-core.entitlements;
-  awakeGuardPlist = ../core/LaunchDaemons/com.mcmonad.core.awake-guard.plist;
+  awakeGuardPlist = awake.guardPlist;
 in
 
 pkgs.stdenv.mkDerivation {

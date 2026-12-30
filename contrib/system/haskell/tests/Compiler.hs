@@ -14,7 +14,7 @@ import System.Exit (ExitCode(..), exitFailure, exitWith)
 import System.FilePath ((</>), takeDirectory)
 import System.Info (arch, os)
 import System.IO (hPutStrLn, readFile', stderr)
-import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, setFileMode)
+import System.Posix.Files (createLink, createSymbolicLink, fileID, fileMode, getFileStatus, setFileMode)
 import System.Posix.Temp (mkdtemp)
 import System.Process
 import System.Timeout (timeout)
@@ -238,7 +238,33 @@ tests cli = do
         installed
 
         createDirectory (root </> "modules")
+        let inode = fileID <$> getFileStatus binary
+            replace reason = do
+                previous <- inode
+                _ <- invoke "ok" True
+                installed
+                current <- inode
+                require (previous /= current) ("Reused " ++ reason)
+        original <- inode
+        removeFile stamp
         _ <- fallback "bare" True
+        installed
+        same <- inode
+        require (original == same) "An identical rebuild replaced the executable while repairing its stamp"
+        _ <- invoke "wrong" False
+        installed
+        appendFile binary "different tail"
+        replace "an executable with extra data after the last matching block"
+        setFileMode binary 0o755
+        replace "a non-private executable"
+        forM_ [createSymbolicLink, createLink] $ \link -> do
+            let alias = root </> "alias"
+            renameFile binary alias
+            link alias binary
+            replace "a linked executable"
+            removeFile alias
+        removeFile binary
+        _ <- invoke "ok" True
         installed
         forM_ ["Main.o","Main.hi"] $ \file -> do
             old <- readFile' (root </> file)

@@ -16,6 +16,7 @@ import System.IO.Error (catchIOError, ioeGetErrorType, isDoesNotExistError, tryI
 import System.Posix.Files
 import qualified System.Posix.IO as Posix
 import System.Posix.Temp (mkdtemp)
+import System.Posix.User (getEffectiveUserID)
 import System.Process
 import System.Timeout (timeout)
 
@@ -220,6 +221,30 @@ disableStamp :: FilePath -> IO ()
 disableStamp stamp = catchIOError (removeFile stamp) $ \err ->
     unless (isDoesNotExistError err) (ioError err)
 
+-- Under the writer lock, retain a running image only when the freshly
+-- probed program matches it through EOF and it is still a private file.
+sameProgram :: FilePath -> FilePath -> IO Bool
+sameProgram candidate binary = do
+    owner <- getEffectiveUserID
+    current <- tryIOError (getSymbolicLinkStatus binary)
+    case current of
+        Left err | not (isDoesNotExistError err) -> ioError err
+        Right st | isRegularFile st, linkCount st == 1, fileOwner st == owner,
+                   intersectFileModes (fileMode st) 0o7777 == ownerModes ->
+            withBinaryFile candidate ReadMode $ \fresh -> bracket open hClose (equal fresh)
+        _ -> pure False
+  where
+    open = bracketOnError
+        (Posix.openFd binary Posix.ReadOnly Posix.defaultFileFlags
+            { Posix.cloexec = True, Posix.nofollow = True, Posix.nonBlock = True })
+        Posix.closeFd Posix.fdToHandle
+    equal fresh old = do
+        a <- BS.hGet fresh 65536
+        b <- BS.hGet old 65536
+        if a /= b then pure False
+        else if BS.null a then pure True
+        else equal fresh old
+
 -- On one volume each rename is atomic. Invalidate the old permission
 -- before replacing its program. No intermediate state pairs the old
 -- permission with the new program, including when a rename fails.
@@ -230,7 +255,9 @@ publish candidate binary = do
     BS.writeFile staged (BS.snoc version '\n')
     setFileMode staged 0o600
     setFileMode candidate 0o700
+    unchanged <- sameProgram candidate binary
     mask_ $ do
-        disableStamp stamp
-        renameFile candidate binary
+        unless unchanged $ do
+            disableStamp stamp
+            renameFile candidate binary
         renameFile staged stamp

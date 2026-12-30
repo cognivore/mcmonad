@@ -1,1 +1,5 @@
-packages: . ../kernel
+packages: .
+          ../kernel
+          ../runtime
+          ../contrib/timer/haskell
+          ../contrib/links/haskell

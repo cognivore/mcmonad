@@ -1,3 +1,4 @@
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
@@ -7,7 +8,9 @@
 
 module MCMonad.Core
     ( -- * The M monad
-      M(..), MState(..), MConf(..)
+      M(..), MState(..)
+    , MConf(MConf, connection, layoutDefault, latestSnapshot, saveArmed)
+    , SnapshotPoint(..), withSnapshotHook, notifySnapshot
     , runM, catchM, userCode, userCodeDef
     , io, withConnection, withWindowSet
       -- * Re-exports for convenience
@@ -61,7 +64,6 @@ module MCMonad.Core
     ) where
 
 import Control.Concurrent.MVar
-import Control.Exception (SomeException, catch)
 import Control.Monad (guard)
 import Control.Monad.Reader
 import Control.Monad.State.Strict
@@ -88,6 +90,7 @@ import MCMonad.Kernel.Affinity
     , updateAffinities, visibleAffinities )
 import MCMonad.Kernel.Focus
 import MCMonad.Kernel.Geometry (FrameRepair(..), ParkRetries(..))
+import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Wire.Instances ()
 
 -- ---------------------------------------------------------------------------
@@ -551,20 +554,30 @@ data MState = MState
       -- gone (checked at restore), or the daemon reports it destroyed.
     }
 
--- | Read-only environment for the M monad. Parameterised over the config's
--- layout type, but the connection and resolved config are always present.
-data MConf = MConf
-    { connection     :: !Connection
-    , layoutDefault  :: !Text
-    , latestSnapshot :: !(IORef (Maybe StateSnapshot))
-      -- ^ Mirror of the most recent complete state, refreshed on every
-      -- save attempt (throttled or not). Read by the deferred save and
-      -- by the exit path in "MCMonad.Main", neither of which runs
-      -- inside 'M'.
-    , saveArmed      :: !(IORef Bool)
-      -- ^ A deferred save is already scheduled; see
-      -- 'MCMonad.Operations.maybeSaveState'.
-    }
+-- | The workspace indicator precedes any mouse warp. The complete
+-- snapshot follows it, and is also refreshed for a title change.
+data SnapshotPoint = Indicator | WindowSnapshot
+
+-- | Keep the four public fields of MConf available to existing configs.
+-- Only a runtime that installs a hook publishes desktop snapshots.
+data MConf = Environment !Connection !Text !(IORef (Maybe StateSnapshot))
+                         !(IORef Bool) !(SnapshotPoint -> M ())
+
+pattern MConf :: Connection -> Text -> IORef (Maybe StateSnapshot) -> IORef Bool -> MConf
+pattern MConf { connection, layoutDefault, latestSnapshot, saveArmed } <-
+    Environment connection layoutDefault latestSnapshot saveArmed _
+  where
+    MConf conn layout snap armed = Environment conn layout snap armed (const (pure ()))
+{-# COMPLETE MConf #-}
+
+withSnapshotHook :: (SnapshotPoint -> M ()) -> MConf -> MConf
+withSnapshotHook hook (MConf conn layout snap armed) =
+    Environment conn layout snap armed hook
+
+notifySnapshot :: SnapshotPoint -> M ()
+notifySnapshot point = do
+    Environment _ _ _ _ hook <- ask
+    hook point
 
 -- | The M monad: ReaderT for config/connection, StateT for window manager state,
 -- IO at the bottom. This mirrors xmonad's X monad but communicates with a
@@ -577,15 +590,14 @@ newtype M a = M (ReaderT MConf (StateT MState IO) a)
 runM :: MConf -> MState -> M a -> IO (a, MState)
 runM conf st (M m) = runStateT (runReaderT m conf) st
 
--- | Exception isolation: try the first action, fall back to the second.
--- Same pattern as xmonad's catchX.
+-- | A synchronous exception rolls the hook back to its input state.
+-- Asynchronous cancellation belongs to the enclosing runtime.
 catchM :: M a -> M a -> M a
-catchM (M primary) (M fallback) = M $ ReaderT $ \conf -> StateT $ \st -> do
-    runStateT (runReaderT primary conf) st
-        `catch` \(_ :: SomeException) ->
-            runStateT (runReaderT fallback conf) st
+catchM (M primary) (M fallback) = M $ ReaderT $ \conf -> StateT $ \st ->
+    Action.orElse (runStateT (runReaderT primary conf) st)
+                  (runStateT (runReaderT fallback conf) st)
 
--- | Run user code, catching any exceptions. Returns Nothing on failure.
+-- | Run user code. Return Nothing on synchronous failure.
 userCode :: M a -> M (Maybe a)
 userCode act = catchM (Just <$> act) (return Nothing)
 

@@ -4,6 +4,7 @@
 -- socket dispatch. A failed edit must send nothing and leave focus intact.
 module Main where
 
+import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, unless)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
@@ -14,7 +15,7 @@ import Data.Text (Text)
 import Data.Word (Word32)
 import MCMonad
     ( Layout(..), LayoutClass(..), MConfig(..), Rectangle(..), WindowRef(..)
-    , defaultConfig, windows )
+    , defaultConfig, io, queryFocusedWindow, windows )
 import qualified XMonad.StackSet as W
 
 import Replay
@@ -38,8 +39,11 @@ main = replayWith config "layout contract" replay
   where
     config = defaultConfig
         { layoutHook = Layout Custom
-        , mcKeys = const (Map.singleton (0, 0) (windows duplicate))
+        , mcKeys = const (Map.fromList [((0,0), windows duplicate), ((0,1), busyHook)])
         }
+    -- The query lets the parent terminate us in the middle of a hook.
+    -- A swallowed stop would outlast the replay's 15-second timeout.
+    busyHook = queryFocusedWindow (const (pure ())) >> io (threadDelay 60_000_000)
     duplicate ws = ws { W.hidden = W.workspace (W.current ws) : W.hidden ws }
 
 command :: Object -> Maybe Text
@@ -100,4 +104,6 @@ replay brain = do
     readback 6 42 target target
     readback 6 42 target wrong
     resends 1
-    putStrLn "Layout contract replay passed."
+    event brain "hotkey-pressed" ["hotkeyId" .= (1 :: Int)]
+    _ <- through brain ((== Just "query-focused-window") . command)
+    putStrLn "Layout contract passed. Stopping the brain during a hotkey action."

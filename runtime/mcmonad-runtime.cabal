@@ -1,0 +1,54 @@
+cabal-version: 3.0
+name:          mcmonad-runtime
+version:       0.1.0.0
+build-type:    Simple
+synopsis:      A tiling window manager for the mcmonad macOS daemon
+
+library
+  hs-source-dirs: src
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  exposed-modules:
+    MCMonad.Runtime
+    MCMonad.Runtime.Config
+    MCMonad.Runtime.Operations
+    MCMonad.Affinity
+    MCMonad.Config.Keys
+    MCMonad.Core
+    MCMonad.IPC
+    MCMonad.Layout
+    MCMonad.ManageHook
+    MCMonad.Persistence
+  other-modules:
+    MCMonad.Runtime.Action
+    MCMonad.Wire.Instances
+  build-depends:
+    base >= 4.16 && < 5,
+    mcmonad-kernel ^>= 0.1,
+    xmonad >= 0.18,
+    aeson >= 2.0,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    mtl,
+    network,
+    text,
+    time,
+    unix
+
+executable mcmonad
+  main-is: Main.hs
+  hs-source-dirs: app
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad-runtime
+
+test-suite minimal
+  type: exitcode-stdio-1.0
+  main-is: Minimal.hs
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad-runtime, aeson, bytestring, network, process,
+                 unix, directory, filepath, text

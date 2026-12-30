@@ -15,6 +15,7 @@ module MCMonad.IPC
     , drainReadyEvents
       -- * Command types (Haskell -> Swift)
     , Command(..)
+    , LinkNotice(..), LinkPlan(..)
     , FrameAssignment(..)
     , HotkeySpec(..)
       -- * Overlay/menu snapshot
@@ -53,7 +54,6 @@ import System.FilePath ((</>))
 import System.IO (hSetBuffering, BufferMode(..), hFlush, hReady, IOMode(..))
 
 import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), WindowRef(..), Timer(..), ScreenRole, parseRole, logTS)
-import MCMonad.Links (LinkNotice(..), LinkPlan(..))
 
 -- ---------------------------------------------------------------------------
 -- Protocol version
@@ -72,6 +72,22 @@ protocolVersion = 19
 
 -- ---------------------------------------------------------------------------
 -- Commands (Haskell -> Swift)
+
+-- | What the notification about a quiet delivery names: the workspace the
+-- link came from, if known, and the one of the window it opened in, if
+-- there was one to choose.
+data LinkNotice = LinkNotice
+    { lnFrom :: !(Maybe String)
+    , lnTo   :: !(Maybe String)
+    } deriving (Eq, Show)
+
+data LinkPlan
+    = ShowIn !(Maybe WindowRef)
+      -- ^ Bring this browser window to the user and open the link in it.
+      -- 'Nothing': the browser has no window here, and makes its own.
+    | QuietlyIn !(Maybe WindowRef) !LinkNotice
+      -- ^ Open the link without changing what the user sees, and say so.
+    deriving (Eq, Show)
 
 -- | Commands sent from the Haskell brain to the Swift daemon.
 data Command

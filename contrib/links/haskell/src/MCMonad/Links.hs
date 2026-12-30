@@ -10,17 +10,21 @@ module MCMonad.Links
     , LinkNotice(..)
     , linkOrigin
     , planLink
+    , linkEvent
     ) where
 
 import Control.Applicative ((<|>))
 import Data.Int (Int32)
-import Data.List (find, sortOn)
+import Data.List (elemIndex, find, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, listToMaybe)
+import qualified Data.Text as T
 import qualified XMonad.StackSet as W
 
 import MCMonad.Affinity (screenForRole)
 import MCMonad.Core
+import MCMonad.IPC (Command(OpenLink), Event(LinkOpened), LinkNotice(..), LinkPlan(..), sendCommand)
+import MCMonad.Runtime.Operations (focusWindowAnywhere, revealing)
 
 -- | Where a link was opened from.
 data LinkOrigin
@@ -30,22 +34,6 @@ data LinkOrigin
       -- ^ A hidden workspace.
     | Untraced
       -- ^ The program had exited before it could be traced to a window.
-    deriving (Eq, Show)
-
--- | What the notification about a quiet delivery names: the workspace the
--- link came from, if known, and the one of the window it opened in, if
--- there was one to choose.
-data LinkNotice = LinkNotice
-    { lnFrom :: !(Maybe String)
-    , lnTo   :: !(Maybe String)
-    } deriving (Eq, Show)
-
-data LinkPlan
-    = ShowIn !(Maybe WindowRef)
-      -- ^ Bring this browser window to the user and open the link in it.
-      -- 'Nothing': the browser has no window here, and makes its own.
-    | QuietlyIn !(Maybe WindowRef) !LinkNotice
-      -- ^ Open the link without changing what the user sees, and say so.
     deriving (Eq, Show)
 
 -- | The origin of a link, from the sending process and its ancestors,
@@ -122,3 +110,21 @@ orderedWorkspaces ws = map W.workspace (W.current ws : W.visible ws) ++ W.hidden
 
 shownTags :: W.StackSet String l a sid sd -> [String]
 shownTags ws = map (W.tag . W.workspace) (W.current ws : W.visible ws)
+
+-- | Claim a link request exactly once. Raise a foreground target before
+-- handing its window number to the daemon. The URL stays in the daemon.
+linkEvent :: [String] -> Event -> Maybe (M ())
+linkEvent browsers (LinkOpened ident senders lastUsed retarget) = Just $ do
+    ws    <- gets windowset
+    roles <- gets screenRoles
+    meta  <- gets windowMetadata
+    let rank w = do
+            app <- wmBundleId =<< Map.lookup w meta
+            elemIndex (T.unpack app) browsers
+        plan = planLink retarget rank roles lastUsed (linkOrigin senders ws) ws
+    -- The window comes up first, so the daemon finds it in front.
+    case plan of
+        ShowIn (Just w) -> revealing $ focusWindowAnywhere w
+        _               -> return ()
+    withConnection $ \conn -> io $ sendCommand conn (OpenLink ident plan)
+linkEvent _ _ = Nothing

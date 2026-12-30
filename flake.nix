@@ -28,52 +28,36 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         hsPkgs = pkgs.haskellPackages;
-      in
-      {
-        packages = rec {
-          mcmonad-kernel = hsPkgs.callCabal2nix "mcmonad-kernel" ./kernel { };
-          mcmonad = hsPkgs.callCabal2nix "mcmonad" ./haskell { inherit mcmonad-kernel; };
-
-          # GHC with the mcmonad library available — used by recompile
-          # so users can compile ~/.config/mcmonad/mcmonad.hs
-          mcmonad-ghc = hsPkgs.ghcWithPackages (hp: [
-            mcmonad
-            hp.xmonad
-            hp.xmonad-contrib
-          ]);
-
-          default = if pkgs.stdenv.isDarwin then
-            pkgs.symlinkJoin {
-              name = "mcmonad";
-              paths = [
-                self.packages.${system}.mcmonad
-                self.packages.${system}.mcmonad-core
-              ];
-            }
-          else
-            self.packages.${system}.mcmonad;
-
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin (let
-          inherit (self.packages.${system}) mcmonad mcmonad-ghc;
-        in rec {
+        brain = import ./nix/haskell.nix { inherit pkgs inputs; };
+        darwin = pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin;
+        pair = name: haskell: swift:
+          if pkgs.stdenv.isDarwin
+          then pkgs.symlinkJoin { inherit name; paths = [ haskell swift ]; }
+          else haskell;
+        packages = brain // {
+          default = pair "mcmonad" brain.mcmonad packages.mcmonad-core;
+          mcmonad-minimal = pair "mcmonad-minimal" brain.mcmonad-runtime packages.mcmonad-core-minimal;
+        } // darwin {
           mcmonad-core = import ./nix/swift.nix { inherit pkgs inputs; };
           mcmonad-core-minimal = import ./nix/swift.nix { inherit pkgs; };
-
           awake = inputs.awake.packages.${system}.default;
 
           # Built without the later inbox; `mcmonad-app.override { later = …; }`
           # (services.mcmonad.later in home-manager) builds it in.
           mcmonad-app = pkgs.callPackage ./nix/app-bundle.nix {
-            inherit mcmonad mcmonad-core mcmonad-ghc awake;
+            inherit (packages) mcmonad mcmonad-core mcmonad-ghc awake;
             later = null;
           };
-        });
-
+        };
+      in
+      {
+        inherit packages;
         checks = {
-          kernel = self.packages.${system}.mcmonad-kernel;
-          brain = self.packages.${system}.mcmonad;
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
-          inherit (self.packages.${system}) mcmonad-core mcmonad-core-minimal awake;
+          kernel = packages.mcmonad-kernel;
+          runtime = packages.mcmonad-runtime;
+          brain = packages.mcmonad;
+        } // darwin {
+          inherit (packages) mcmonad-core mcmonad-core-minimal awake;
         };
 
         apps.verify-bundle = {
@@ -107,12 +91,6 @@
             pkgs.socat
             pkgs.gh
           ];
-          shellHook = ''
-            echo "mcmonad dev shell"
-            echo "  Swift: $(swift --version 2>/dev/null | head -1 || echo 'not found')"
-            echo "  GHC:   $(ghc --version)"
-            echo "  cabal: $(cabal --version | head -1)"
-          '';
         };
       }
     ) // {

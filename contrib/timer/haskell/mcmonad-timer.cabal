@@ -1,0 +1,20 @@
+cabal-version: 3.0
+name:          mcmonad-timer
+version:       0.1.0.0
+build-type:    Simple
+synopsis:      Countdown reminders and their activity journal for mcmonad
+
+library
+  hs-source-dirs: src
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  exposed-modules: MCMonad.Timer
+  build-depends:
+    base >= 4.16 && < 5,
+    mcmonad-runtime ^>= 0.1,
+    xmonad >= 0.18,
+    aeson >= 2.0,
+    bytestring,
+    directory,
+    filepath,
+    time

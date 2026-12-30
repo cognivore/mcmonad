@@ -5,7 +5,7 @@
 -- daemon's place on the other end of the socket.
 module Replay
     ( replayMain, replayWith
-    , Brain
+    , Brain, brainHome
     , event
     , sendMessage
     , through
@@ -14,8 +14,8 @@ module Replay
     , startEmpty
     ) where
 
-import Control.Exception (bracket, finally)
-import Control.Monad (unless, void)
+import Control.Exception (bracket)
+import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (Pair, parseMaybe)
 import qualified Data.ByteString.Char8 as BS
@@ -23,8 +23,9 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Text (Text)
 import MCMonad (Layout, MConfig, mcmonad, defaultConfig)
 import Network.Socket
-import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, makeAbsolute, removeDirectoryRecursive)
 import System.Environment (getArgs, getEnvironment, getExecutablePath)
+import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.IO
 import System.Posix.Temp (mkdtemp)
@@ -32,7 +33,11 @@ import System.Process
 import System.Timeout (timeout)
 
 -- | The daemon's end of a connection to a running brain.
-newtype Brain = Brain Handle
+data Brain = Brain Handle FilePath
+
+-- | Tests inspect only files in this throwaway home, never the caller's.
+brainHome :: Brain -> FilePath
+brainHome (Brain _ home) = home
 
 -- | Run a replay. The optional binary argument runs the same assertions
 -- against the user's compiled config.
@@ -46,7 +51,7 @@ replayWith config name replay = getArgs >>= \args -> case args of
     [] -> do
         self <- getExecutablePath
         isolated name replay (proc self ["--test-child"])
-    [binary] -> isolated name replay (proc binary [])
+    [path] -> makeAbsolute path >>= \binary -> isolated name replay (proc binary [])
     _ -> fail "Expected an optional compiled mcmonad binary to replay against."
 
 isolated :: String -> (Brain -> IO ()) -> CreateProcess -> IO ()
@@ -60,18 +65,22 @@ isolated name replay child = do
             bind server (SockAddrUnix (dir </> "core.sock"))
             listen server 1
             let testEnv = ("HOME",home) : filter ((/= "HOME") . fst) env0
-            withCreateProcess child { env = Just testEnv, cwd = Just home } $ \_ _ _ ph ->
-                flip finally (terminateProcess ph >> void (waitForProcess ph)) $ do
-                    result <- timeout 15000000 $ do
-                        (client,_) <- accept server
-                        bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
-                            hSetBuffering h LineBuffering
-                            replay (Brain h)
-                    unless (result == Just ()) $ fail ("Brain timed out during the " ++ name ++ " replay.")
+            withCreateProcess child { env = Just testEnv, cwd = Just home } $ \_ _ _ ph -> do
+                result <- timeout 15000000 $ do
+                    (client,_) <- accept server
+                    bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
+                        hSetBuffering h LineBuffering
+                        replay (Brain h home)
+                        -- Stop with the socket open, as during a brain-only
+                        -- restart. A crash on shutdown fails the replay.
+                        terminateProcess ph
+                        waitForProcess ph
+                unless (result == Just ExitSuccess) $ fail $
+                    "The " ++ name ++ " replay expected clean shutdown within 15s, got " ++ show result
 
 -- | Send one raw message to the brain.
 sendMessage :: Brain -> [Pair] -> IO ()
-sendMessage (Brain h) = BL.hPutStrLn h . encode . object
+sendMessage (Brain h _) = BL.hPutStrLn h . encode . object
 
 -- | Send one event to the brain.
 event :: Brain -> Text -> [Pair] -> IO ()
@@ -80,7 +89,7 @@ event brain name fields = sendMessage brain (("event" .= name) : fields)
 -- | Read the brain's commands up to and including the first that satisfies
 -- the predicate, oldest first.
 through :: FromJSON a => Brain -> (a -> Bool) -> IO [a]
-through brain@(Brain h) wanted = do
+through brain@(Brain h _) wanted = do
     actual <- BS.hGetLine h >>= either fail pure . eitherDecodeStrict'
     if wanted actual then pure [actual] else (actual :) <$> through brain wanted
 

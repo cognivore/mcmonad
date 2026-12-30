@@ -8,41 +8,39 @@ library
   hs-source-dirs: src
   default-language: GHC2021
   ghc-options: -Wall -Wcompat
-  other-modules: MCMonad.Wire.Instances
+  other-modules:
+    MCMonad.Desktop
+    MCMonad.System
   exposed-modules:
-    MCMonad.Affinity
     MCMonad
-    MCMonad.Core
-    MCMonad.Debug
-    MCMonad.Layout
-    MCMonad.Layout.I3Tree
-    MCMonad.Links
-    MCMonad.ManageHook
-    MCMonad.Operations
-    MCMonad.Persistence
-    MCMonad.Main
-    MCMonad.IPC
     MCMonad.Config
-    MCMonad.Config.Keys
+    MCMonad.Debug
+    MCMonad.Main
+    MCMonad.Operations
+    MCMonad.Layout.I3Tree
     MCMonad.Sway
     MCMonad.Compat.XMonadContrib
+  reexported-modules:
+    mcmonad-runtime:MCMonad.Affinity,
+    mcmonad-runtime:MCMonad.Config.Keys,
+    mcmonad-runtime:MCMonad.Core,
+    mcmonad-runtime:MCMonad.IPC,
+    mcmonad-runtime:MCMonad.Layout,
+    mcmonad-runtime:MCMonad.ManageHook,
+    mcmonad-runtime:MCMonad.Persistence,
+    mcmonad-links:MCMonad.Links
   build-depends:
     base >= 4.16 && < 5,
-    mcmonad-kernel ^>= 0.1,
+    mcmonad-runtime ^>= 0.1,
+    mcmonad-timer ^>= 0.1,
+    mcmonad-links ^>= 0.1,
     xmonad >= 0.18,
     xmonad-contrib >= 0.18,
     X11,
-    aeson >= 2.0,
-    bytestring,
     containers,
     directory,
     filepath,
-    mtl,
-    network,
     process,
-    text,
-    time,
-    transformers,
     unix
 
 executable mcmonad
@@ -73,52 +71,42 @@ test-suite properties
     text,
     time
 
+common replay
+  other-modules: Replay
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
+                 directory, filepath, text
+
 test-suite focus-close
+  import: replay
   type: exitcode-stdio-1.0
   main-is: FocusClose.hs
-  other-modules: Replay
-  hs-source-dirs: tests
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-  build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
-                 directory, filepath, text
 
 test-suite native-floats
+  import: replay
   type: exitcode-stdio-1.0
   main-is: NativeFloats.hs
-  other-modules: Replay
-  hs-source-dirs: tests
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-  build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
-                 directory, filepath, text
 
 test-suite links
+  import: replay
   type: exitcode-stdio-1.0
   main-is: Links.hs
-  other-modules: Replay
-  hs-source-dirs: tests
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-  build-depends: base, mcmonad, xmonad, aeson, bytestring, containers, network,
-                 process, unix, directory, filepath, text
+  build-depends: xmonad, containers
 
 test-suite park-retry
+  import: replay
   type: exitcode-stdio-1.0
   main-is: ParkRetry.hs
-  other-modules: Replay
-  hs-source-dirs: tests
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-  build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
-                 directory, filepath, text
 
 test-suite layout-contract
+  import: replay
   type: exitcode-stdio-1.0
   main-is: LayoutContract.hs
-  other-modules: Replay
-  hs-source-dirs: tests
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-  build-depends: base, mcmonad, xmonad, aeson, bytestring, containers, network,
-                 process, unix, directory, filepath, text
+  build-depends: xmonad, containers
+
+test-suite desktop
+  import: replay
+  type: exitcode-stdio-1.0
+  main-is: Desktop.hs

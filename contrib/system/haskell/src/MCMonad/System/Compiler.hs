@@ -1,6 +1,6 @@
 -- | One compiler for Mod-q and the bundled --recompile command. The
 -- protocol stamp is the launcher's permission to use the binary.
-module MCMonad.System.Compiler (withRecompiled) where
+module MCMonad.System.Compiler (withRecompiled, recompileOrFallback) where
 
 import Control.Exception (Exception, IOException, bracket, bracketOnError, mask_, throwIO, try)
 import Control.Monad (unless, when)
@@ -36,6 +36,7 @@ data Failure
     | FileProblem Phase IOException
     | Recorded Failure
     | NoReport Failure IOException
+    | CannotDisable Failure IOException
 
 -- Public logs do not receive the source, paths, process output or the
 -- native exception. An owner-only report retains local troubleshooting data.
@@ -52,6 +53,8 @@ instance Show Failure where
     show (Recorded problem) = show problem ++ " See ~/.config/mcmonad/recompile.log for details."
     show (NoReport problem cause) =
         show problem ++ " The private report also failed (" ++ show (ioeGetErrorType cause) ++ ")."
+    show (CannotDisable problem cause) =
+        show problem ++ " Could not disable the custom protocol stamp (" ++ show (ioeGetErrorType cause) ++ ")."
 
 operation :: Phase -> String
 operation Prepare = "preparing the configuration build"
@@ -66,7 +69,17 @@ at phase action = catchIOError action (throwIO . FileProblem phase)
 -- | A missing source needs no build. Otherwise the callback runs only
 -- after a successful publication and cleanup, still under the writer lock.
 withRecompiled :: (Maybe FilePath -> IO ()) -> IO Bool
-withRecompiled use = do
+withRecompiled = runBuild KeepCustom
+
+-- | Only the explicit activation mode may retire a failed configuration.
+-- It never restarts a process or deletes a previously working executable.
+recompileOrFallback :: IO Bool
+recompileOrFallback = runBuild AllowBundled (const (pure ()))
+
+data Policy = KeepCustom | AllowBundled
+
+runBuild :: Policy -> (Maybe FilePath -> IO ()) -> IO Bool
+runBuild policy use = do
     outcome <- try $ at Prepare $ do
         root <- getConfigDir >>= makeAbsolute
         let source = root </> "mcmonad.hs"
@@ -74,18 +87,41 @@ withRecompiled use = do
             if isDoesNotExistError err then pure False else ioError err
         if not present then at Restart (use Nothing) else
             withWriter root $ do
-                regular <- isRegularFile <$> getFileStatus source
-                unless regular (throwIO InvalidSource)
-                ghc <- compiler
                 let binary = root </> ("mcmonad-" ++ arch ++ "-" ++ os)
-                bracket (mkdtemp (root </> ".mcmonad-build-")) removeDirectoryRecursive $ \stage ->
-                    build ghc source binary stage
-                at Restart (use (Just binary))
+                attempt <- try $ do
+                    ghc <- at Compile $ do
+                        regular <- isRegularFile <$> getFileStatus source
+                        unless regular (throwIO InvalidSource)
+                        compiler
+                    bracket (mkdtemp (root </> ".mcmonad-build-")) removeDirectoryRecursive $ \stage ->
+                        build ghc source binary stage
+                case (policy, attempt) of
+                    (_, Right ()) -> at Restart (use (Just binary))
+                    (AllowBundled, Left problem) | canFallback problem -> do
+                        catchIOError (disableStamp (binary ++ ".proto")) (throwIO . CannotDisable problem)
+                        logTS ("mcmonad: warning: " ++ show problem ++ " Using the bundled configuration.")
+                    (_, Left problem) -> throwIO problem
     case outcome of
         Right () -> pure True
         Left problem -> do
             logTS ("mcmonad: " ++ show (problem :: Failure) ++ " No restart was performed.")
             pure False
+
+-- Keep publication, writer and cleanup failures fatal, even in fallback mode.
+canFallback :: Failure -> Bool
+canFallback problem = case problem of
+    MissingCompiler -> True
+    InvalidSource -> True
+    InvalidOutput -> True
+    ProbeTimeout -> True
+    WrongProtocol -> True
+    Exited Compile _ -> True
+    Exited Probe _ -> True
+    FileProblem Compile _ -> True
+    FileProblem Probe _ -> True
+    Recorded cause -> canFallback cause
+    NoReport cause _ -> canFallback cause
+    _ -> False
 
 -- The stable inode serializes CLI and hotkey builds, including different
 -- processes. Close-on-exec releases it when Mod-q swaps the running image.
@@ -180,6 +216,10 @@ probe stage report candidate =
                     unless (answer == version || answer == BS.snoc version '\n') (throwIO WrongProtocol)
                 when (finished == Nothing) (throwIO ProbeTimeout)
 
+disableStamp :: FilePath -> IO ()
+disableStamp stamp = catchIOError (removeFile stamp) $ \err ->
+    unless (isDoesNotExistError err) (ioError err)
+
 -- On one volume each rename is atomic. Invalidate the old permission
 -- before replacing its program. No intermediate state pairs the old
 -- permission with the new program, including when a rename fails.
@@ -191,7 +231,6 @@ publish candidate binary = do
     setFileMode staged 0o600
     setFileMode candidate 0o700
     mask_ $ do
-        catchIOError (removeFile stamp) $ \err ->
-            unless (isDoesNotExistError err) (ioError err)
+        disableStamp stamp
         renameFile candidate binary
         renameFile staged stamp

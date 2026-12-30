@@ -20,7 +20,7 @@ import System.Process
 import System.Timeout (timeout)
 
 import MCMonad.IPC (protocolVersion)
-import MCMonad.System (recompile)
+import MCMonad.System (recompile, recompileOrFallback)
 
 main :: IO ()
 main = do
@@ -30,6 +30,10 @@ main = do
         ["--recompile"] -> do
             checkHome
             ok <- recompile
+            unless ok exitFailure
+        ["--recompile", "--fallback"] -> do
+            checkHome
+            ok <- recompileOrFallback
             unless ok exitFailure
         "--make" : rest -> fakeCompiler rest
         ["--protocol-version"] -> fakeProbe
@@ -147,6 +151,11 @@ tests cli = do
                 require ((exit == ExitSuccess) == wantSuccess) ("Unexpected recompile result. " ++ err)
                 pure err
             invoke mode ok = run (child cli (Just self) mode ["--recompile"]) ok
+            fallback mode ok = run (child cli (Just self) mode ["--recompile","--fallback"]) ok
+            disabled = do
+                old <- readFile' binary
+                active <- doesPathExist stamp
+                require (old == "known-good" && not active) "Fallback must disable only the stamp"
             retained = do
                 old <- readFile' binary
                 previous <- readFile' stamp
@@ -168,6 +177,8 @@ tests cli = do
         createDirectoryIfMissing True root
         writeFile binary "known-good"
         writeFile stamp (version ++ "\n")
+        _ <- fallback "compiler-error" True
+        retained
         writeFile source "PRIVATE fixture"
         forM_ ["Main.o","Main.hi"] $ \file -> writeFile (root </> file) "stale"
         forM_ ["compiler-error","missing-output","probe-error","wrong","junk","leading-zero","carriage",
@@ -185,17 +196,49 @@ tests cli = do
         _ <- run (child cli (Just (home </> "PRIVATE missing compiler")) "" ["--recompile"]) False
         retained
 
+        forM_ ["compiler-error","probe-error","wrong"] $ \mode -> do
+            warning <- fallback mode True
+            require (all (`isInfixOf` warning) ["warning:", "bundled configuration", "recompile.log"])
+                "Activation must tell the user that fallback was used and where to find the cause"
+            private report 0o600
+            detail <- readFile' report
+            require ("PRIVATE compiler details" `isInfixOf` detail) "Fallback lost the compiler report"
+            disabled
+            cleaned
+            writeFile stamp (version ++ "\n")
+
+        -- A dangling source is a source failure, unlike an absent source.
+        removeFile source
+        createSymbolicLink (home </> "missing") source
+        _ <- invoke "ok" False
+        retained
+        _ <- fallback "ok" True
+        disabled
+        _ <- fallback "ok" True
+        disabled
+        removeFile source
+        writeFile source "PRIVATE fixture"
+
+        createDirectory stamp
+        failure <- fallback "compiler-error" False
+        require ("Could not disable" `isInfixOf` failure && "42" `isInfixOf` failure)
+            "A failed stamp removal must retain its cause and the original compiler error"
+        removeDirectory stamp
+        writeFile stamp (version ++ "\n")
+        retained
+
         let paused = child cli (Just self) "hold" ["--recompile"]
         withCreateProcess paused { std_out = NoStream, std_err = NoStream } $ \_ _ _ ph -> do
             (do bounded "The first compiler did not start" (awaitFile (root </> "started"))
                 _ <- invoke "ok" False
+                _ <- fallback "compiler-error" False
                 retained) `finally` writeFile (root </> "release") ""
             result <- bounded "The first compiler did not finish" (waitForProcess ph)
             require (result == ExitSuccess) "The winning compiler did not publish"
         installed
 
         createDirectory (root </> "modules")
-        _ <- invoke "bare" True
+        _ <- fallback "bare" True
         installed
         forM_ ["Main.o","Main.hi"] $ \file -> do
             old <- readFile' (root </> file)
@@ -211,6 +254,7 @@ tests cli = do
         -- The source is a symlink, as installed by home-manager.
         when (cli /= self) $ do
             _ <- run (child cli Nothing "" ["--recompile","--resume"]) False
+            _ <- run (child cli Nothing "" ["--fallback"]) False
             ghc <- findExecutable "ghc" >>= maybe (fail "The CLI integration test needs GHC") pure
             let linked = home </> "configuration.hs"
                 helper = root </> "modules/Setting.hs"
@@ -249,6 +293,8 @@ tests cli = do
         removeFile binary
         createDirectory binary
         _ <- invoke "ok" False
+        writeFile stamp (version ++ "\n")
+        _ <- fallback "ok" False
         valid <- doesPathExist stamp
         require (not valid) "Failed publication left an active protocol stamp"
         cleaned

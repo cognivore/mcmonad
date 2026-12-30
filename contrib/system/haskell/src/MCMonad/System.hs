@@ -1,5 +1,5 @@
 -- | Full desktop commands that create or replace a process.
-module MCMonad.System (spawn, restart, recompile) where
+module MCMonad.System (spawn, restart, recompile, recompileOrFallback) where
 
 import Control.Concurrent (forkIO)
 import Control.Monad (void)
@@ -9,7 +9,7 @@ import System.Process (CreateProcess(..), createProcess, shell)
 
 import MCMonad.Core (M, io)
 import MCMonad.Runtime.Operations (saveBeforeRestart)
-import MCMonad.System.Compiler (withRecompiled)
+import MCMonad.System.Compiler (recompileOrFallback, withRecompiled)
 
 -- | Spawn an external process. The process is fully detached from the
 -- window manager.

@@ -52,6 +52,7 @@ executable mcmonad
   build-depends:
     base,
     mcmonad,
+    mcmonad-system ^>= 0.1,
     xmonad-contrib
 
 executable mcmonadctl

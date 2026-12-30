@@ -47,6 +47,8 @@
           mcmonad-core-minimal = import ./nix/swift.nix { inherit pkgs; };
           awake = inputs.awake.packages.${system}.default;
 
+          mcmonad-installer = import ./nix/installer.nix packages.mcmonad-app;
+          mcmonad-installer-minimal = import ./nix/installer.nix packages.mcmonad-app-minimal;
           mcmonad-app-minimal = pkgs.callPackage ./nix/app-bundle.nix {
             mcmonad = brain.mcmonad-runtime;
             mcmonad-core = packages.mcmonad-core-minimal;

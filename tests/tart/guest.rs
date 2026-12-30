@@ -39,7 +39,17 @@ fn finish(primary: Run<()>, cleanup: Run<()>) -> Run<()> {
 
 // No arbitrary stderr, AX text or command arguments in failure records.
 // The only captured replies are small values from the fixture's own probes.
-fn run(op: &'static str, seconds: &str, args: &[&str], input: Option<&[u8]>) -> Run<String> {
+pub(super) fn run(op: &'static str, seconds: &str, args: &[&str], input: Option<&[u8]>) -> Run<String> {
+    run_expecting(op, seconds, args, input, 0)
+}
+
+fn run_expecting(
+    op: &'static str,
+    seconds: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    expected: i32,
+) -> Run<String> {
     let io = |e| Failure::Io(op, e);
     let mut child = Command::new("timeout")
         .args(["-k", "5", seconds])
@@ -61,7 +71,10 @@ fn run(op: &'static str, seconds: &str, args: &[&str], input: Option<&[u8]>) -> 
         .ok_or_else(|| io::Error::other("A piped response was required to observe the guest."))
         .and_then(|pipe| pipe.take(8193).read_to_end(&mut bytes));
     let status = child.wait().map_err(io)?;
-    if !status.success() {
+    if status.success() && expected != 0 {
+        return Err(Failure::Setup("The guest accepted a request that should have been rejected."));
+    }
+    if status.code() != Some(expected) {
         return Err(Failure::Tool(op, status));
     }
     sent.map_err(io)?;
@@ -96,6 +109,12 @@ pub struct Guest(String);
 impl Guest {
     pub fn exec(&self, op: &'static str, argv: &[&str]) -> Run<String> {
         run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
+    }
+
+    /// A refusal must exit 1 and return a protocol error. Keep its stdout
+    /// for the caller so a transport failure cannot count as a refusal.
+    pub fn rejected(&self, op: &'static str, argv: &[&str]) -> Run<String> {
+        run_expecting(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None, 1)
     }
 
     // System Events is already available to osascript via Understudy's SSH

@@ -13,6 +13,7 @@
 //! Never use a personal password. No other grants are needed.
 
 mod compatibility;
+mod control;
 mod frames;
 mod guest;
 use frames::{expect, App::*, Slot::*};
@@ -148,7 +149,14 @@ fn check_minimal(guest: &Guest) -> Run<()> {
 
 fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
-    guest.exec("Launching the bundled window manager", &["open", "/Applications/MCMonad.app"])?;
+    // Restrict the opt-in to this launch. Running the supervisor directly
+    // keeps it on brain restarts without changing the guest's launchd domain.
+    let launch: &[&str] = if mode == Mode::Compatibility {
+        &["open", "--env", "MCMONAD_WORKSPACE_CONTROL=1", "/Applications/MCMonad.app", "--args", "--daemon"]
+    } else {
+        &["open", "/Applications/MCMonad.app"]
+    };
+    guest.exec("Launching the bundled window manager", launch)?;
     guest.exec("Opening Terminal", &["open", "-a", "Terminal"])?;
     if mode != Mode::Minimal {
         dismiss_optional(guest)?;

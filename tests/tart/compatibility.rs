@@ -74,8 +74,9 @@ fn documents_and_settings(guest: &Guest) -> Run<()> {
         guest,
         "two windows in one TextEdit process retain separate tiles",
         Some(TextEdit),
-        &[(Terminal, Middle), (TextEdit, Left), (OriginalNote, Right), (Finder, Parked)],
+        &[(Terminal, Middle), (SecondNote, Left), (OriginalNote, Right), (Finder, Parked)],
     )?;
+    crate::control::exercise(guest, original)?;
     guest.ui(r#"keystroke "w" using command down"#)?;
     wait("only the first TextEdit window", 12, || {
         let count = guest.ui(r#"count windows of process "TextEdit""#)?;

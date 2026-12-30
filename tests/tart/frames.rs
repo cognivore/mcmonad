@@ -8,6 +8,7 @@ pub enum App {
     Terminal,
     TextEdit,
     OriginalNote,
+    SecondNote,
     Finder,
     Calculator,
 }
@@ -19,6 +20,9 @@ impl App {
             Self::TextEdit => r#"window 1 of process "TextEdit""#,
             Self::OriginalNote => {
                 r#"(first window of process "TextEdit" whose name starts with "mcmonad-note")"#
+            }
+            Self::SecondNote => {
+                r#"(first window of process "TextEdit" whose name starts with "mcmonad-second")"#
             }
             Self::Finder => r#"window "mcmonad-folder" of process "Finder""#,
             Self::Calculator => r#"window 1 of process "Calculator""#,

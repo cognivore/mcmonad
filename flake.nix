@@ -47,6 +47,11 @@
           mcmonad-core-minimal = import ./nix/swift.nix { inherit pkgs; };
           awake = inputs.awake.packages.${system}.default;
 
+          mcmonad-app-minimal = pkgs.callPackage ./nix/app-bundle.nix {
+            mcmonad = brain.mcmonad-runtime;
+            mcmonad-core = packages.mcmonad-core-minimal;
+          };
+
           # Built without the later inbox; `mcmonad-app.override { later = …; }`
           # (services.mcmonad.later in home-manager) builds it in.
           mcmonad-app = pkgs.callPackage ./nix/app-bundle.nix {

@@ -1,0 +1,310 @@
+use super::*;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = env::temp_dir().join(format!("mm <{name}> & {}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root.canonicalize().unwrap())
+    }
+
+    fn app(&self) -> App {
+        App {
+            contents: self.0.join("MCMonad.app/Contents"),
+            open: self.0.join("open"),
+            launchctl: self.0.join("launchctl"),
+            home: self.0.clone(),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn write(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn one_rotation_per_local_day_preserves_open_log_descriptors() {
+    let fixture = Fixture::new("logs");
+    let dir = &fixture.0;
+    let log = dir.join(BRAIN_LOG);
+    let mut live = append(&log).unwrap();
+    let inode = live.metadata().unwrap().ino();
+    for day in 1..=4 {
+        write!(live, "before {day}").unwrap();
+        let today = format!("202612{day:02}");
+        rotate(dir, &today, 2).unwrap();
+        assert_eq!(log.metadata().unwrap().ino(), inode);
+        assert_eq!(read(&log), "");
+        write!(live, "after {day}").unwrap();
+        rotate(dir, &today, 2).unwrap();
+        assert_eq!(read(&log), format!("after {day}"));
+    }
+    assert_eq!(read(&dir.join("mcmonad.log.1")), "after 3before 4");
+    assert_eq!(read(&dir.join("mcmonad.log.2")), "after 2before 3");
+    assert!(!dir.join("mcmonad.log.3").exists());
+    rotate(dir, "20261205", 1).unwrap();
+    assert!(!dir.join("mcmonad.log.2").exists());
+}
+
+#[test]
+fn missing_oversized_and_invalid_protocol_stamps_reject_custom_binaries() {
+    let fixture = Fixture::new("stamp");
+    let path = fixture.0.join("stamp");
+    assert!(number(&path).is_err());
+    for text in ["", " ", "1 9", "NaN", "+19", "-1", "0", "4294967296", &"9".repeat(65)] {
+        write(&path, text);
+        assert!(number(&path).is_err(), "stamp accepted: {text:?}");
+    }
+    write(&path, "  19\t\n");
+    assert_eq!(number(&path).unwrap(), 19);
+}
+
+#[test]
+fn symlinks_cannot_redirect_launcher_writes() {
+    let fixture = Fixture::new("logs-at-links");
+    let target = fixture.0.join("other-file");
+    write(&target, "unchanged");
+    let link = fixture.0.join(BRAIN_LOG);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(append(&link).is_err());
+    assert!(rotate_one(&fixture.0, BRAIN_LOG, 1).is_err());
+    assert_eq!(read(&target), "unchanged");
+}
+
+fn install_check(app: &App) {
+    let file = app.home.join("Library/LaunchAgents/com.mcmonad.agent.plist");
+    app.run(None).unwrap();
+    let xml = read(&file);
+    assert!(xml.contains("&lt;processes&gt; &amp;"));
+    assert!(xml.contains("MCMonad.app/Contents/MacOS/mcmonad-launcher</string>"));
+    assert!(xml.contains("<string>--daemon</string>"));
+    assert!(Command::new("/usr/bin/plutil").arg("-lint").arg(&file).status().unwrap().success());
+    app.run(None).unwrap(); // Already registered, no second launch.
+    app.run(Some("--uninstall".as_ref())).unwrap();
+    assert!(!file.exists());
+    let domain = format!("gui/{}", darwin::uid());
+    let actions = app.home.join("actions");
+    assert_eq!(
+        read(&actions),
+        format!("bootstrap\t{domain}\t{}\nbootout\t{domain}/{AGENT}\n", file.display())
+    );
+    write(&app.home.join("ctl-failure"), "");
+    let error = app.run(Some("--install".as_ref())).unwrap_err();
+    assert!(error.to_string().contains("bootstrap"));
+    assert!(error.to_string().contains("78"));
+    fs::remove_file(app.home.join("ctl-failure")).unwrap();
+    app.run(Some("--install".as_ref())).unwrap();
+    assert!(file.is_file());
+}
+
+struct Daemon(Child);
+
+impl Daemon {
+    fn command(app: &App) -> Command {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::processes", "--nocapture"])
+            .env_clear()
+            .env("HOME", &app.home)
+            .env("TEST_MM_HOME", &app.home)
+            .env("MCMONAD_LOG_RETAIN_DAYS", "1")
+            .stdout(Stdio::null());
+        cmd
+    }
+
+    fn wait(&mut self) {
+        until("supervisor exit", || self.0.try_wait().unwrap().is_some());
+        assert!(self.0.wait().unwrap().success());
+    }
+
+    fn stop(mut self, signal: i32) {
+        darwin::signal_child(&mut self.0, signal).unwrap();
+        self.wait();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.0.try_wait().unwrap().is_none() {
+            darwin::signal_child(&mut self.0, darwin::TERM).unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(9), "Timed out waiting for {what}");
+        sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn failures_are_limited_independently_until_the_next_healthy_run() {
+    let mut slot = Service::new("missing");
+    let mut now = Instant::now();
+    for seconds in [2, 4, 8, 16, 30, 30] {
+        slot.ensure(now, || Err(io::ErrorKind::NotFound.into()));
+        now += Duration::from_secs(seconds);
+        assert_eq!(slot.next, now);
+        slot.ensure(now - Duration::from_millis(1), || panic!("restart before deadline"));
+    }
+    assert!(slot.child.is_none());
+}
+
+#[test]
+fn processes() {
+    // The test child uses only paths under the fixture, never the host's
+    // launchctl, LaunchServices or application bundles.
+    if let Some(dir) = path_var("TEST_MM_HOME") {
+        let fixture = std::mem::ManuallyDrop::new(Fixture(dir));
+        fixture.app().run(Some("--daemon".as_ref())).unwrap();
+        return;
+    }
+    let fixture = Fixture::new("processes");
+    let app = fixture.app();
+    let home = &app.home;
+    let fake = home.join("fixture");
+    assert!(Command::new("rustc")
+        .args(["--edition=2021", "-Dwarnings", "-o"])
+        .arg(&fake)
+        .arg(Path::new(file!()).with_file_name("fixture.rs"))
+        .status()
+        .unwrap()
+        .success());
+    let core = home.join("MCMonadCore.app/Contents/MacOS/mcmonad-core");
+    let copy = home.join("different/MCMonadCore.app/Contents/MacOS/mcmonad-core");
+    let bundled = app.contents.join("MacOS/mcmonad");
+    let override_bin = home.join("override");
+    let compiler = app.contents.join("MacOS/mcmonad-ghc");
+    let custom_name = format!("mcmonad-{}-darwin", env::consts::ARCH);
+    let custom = home.join(".config/mcmonad").join(&custom_name);
+    for path in [&app.open, &app.launchctl, &core, &copy, &bundled, &override_bin, &compiler, &custom] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(&fake, path).unwrap();
+    }
+
+    install_check(&app);
+    let stamp = custom.with_extension("proto");
+    write(&stamp, "18");
+    write(&app.contents.join("Resources/protocol-version"), "19\n");
+    let logs = home.join("Library/Logs");
+    let brain_log = logs.join(BRAIN_LOG);
+    let core_log = logs.join(CORE_LOG);
+
+    let other_core = || {
+        Daemon(
+            Command::new(&copy)
+                .arg(&core)
+                .env_clear()
+                .env("TEST_MM_HOME", home.join("different"))
+                .env("HOME", home.join("different"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut decoy = other_core();
+    let trace = home.join("trace");
+    let full = Daemon(
+        Daemon::command(&app)
+            .env("MCMONAD_HASKELL_BIN", &override_bin)
+            .stderr(append(&trace).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until("override and core", || {
+        read(&brain_log).contains(&format!("override|{}|", compiler.display()))
+            && read(&core_log).contains("mcmonad-core|")
+    });
+    let mut duplicate = Daemon(Daemon::command(&app).spawn().unwrap());
+    duplicate.wait();
+
+    until("first core generation", || read(&trace).contains("Tracking the running core"));
+    write(&stamp, "19\n");
+    write(&home.join("crash-override"), "");
+    until("new matching custom binary", || read(&brain_log).contains(&format!("{custom_name}|")));
+    assert_eq!(read(&core_log).lines().filter(|s| s.starts_with("mcmonad-core|")).count(), 1);
+    write(&home.join("crash-mcmonad-core"), "");
+    until("independent core respawn", || {
+        read(&core_log).lines().filter(|s| s.starts_with("mcmonad-core|")).count() == 2
+    });
+    assert_eq!(read(&brain_log).matches(&format!("{custom_name}|")).count(), 1);
+    until("replacement core generation", || read(&trace).matches("Tracking the running core").count() == 2);
+    // Home Manager swaps out the installed files *before* kickstarting
+    // the launcher. The old core must exit even if the original inode
+    // can no longer be found at its path.
+    fs::copy(&fake, home.join("replacement")).unwrap();
+    fs::rename(home.join("replacement"), &core).unwrap();
+    full.stop(darwin::TERM);
+    assert_eq!(read(&home.join("core-stopped")), "15");
+    assert!(decoy.0.try_wait().unwrap().is_none());
+    fs::remove_file(home.join("core-stopped")).unwrap();
+
+    write(&app.contents.join("Resources/minimal"), "");
+    fs::remove_file(&compiler).unwrap();
+    let alt = home.join("Overridden Core.app");
+    fs::rename(home.join("MCMonadCore.app"), &alt).unwrap();
+    let minimal = Daemon(
+        Daemon::command(&app)
+            .env("MCMONAD_CORE_APP", &alt)
+            .env("MCMONAD_GHC", &copy)
+            .env("MCMONAD_HASKELL_BIN", &custom)
+            .spawn()
+            .unwrap(),
+    );
+    until("minimal, with compiler and binary overrides stripped", || {
+        read(&brain_log).contains("mcmonad||")
+            && read(&core_log).lines().filter(|s| s.starts_with("mcmonad-core|")).count() == 3
+    });
+    assert!(read(&brain_log).contains("stderr from mcmonad"));
+    minimal.stop(darwin::INT);
+    assert_eq!(read(&home.join("core-stopped")), "15");
+    assert!(decoy.0.try_wait().unwrap().is_none());
+
+    fs::remove_file(home.join("core-stopped")).unwrap();
+    write(&home.join("delay-start"), "");
+    let late_trace = home.join("late-trace");
+    let mut late = Daemon(
+        Daemon::command(&app)
+            .env("MCMONAD_CORE_APP", &alt)
+            .stderr(append(&late_trace).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until("pending LaunchServices request", || home.join("opening").is_file());
+    darwin::signal_child(&mut late.0, darwin::TERM).unwrap();
+    until("TERM before launch", || read(&late_trace).contains("Shutting down"));
+    // Longer than the previous three 100ms lookup attempts, still well
+    // inside the existing five-second shutdown deadline.
+    sleep(Duration::from_millis(2200));
+    fs::remove_file(home.join("delay-start")).unwrap();
+    late.wait();
+    assert_eq!(read(&home.join("core-stopped")), "15", "{}", read(&late_trace));
+    assert!(decoy.0.try_wait().unwrap().is_none());
+
+    // If the waiter exits first, shut down only the generation observed
+    // during startup. Newer processes can occupy the very same path.
+    let task = darwin::core_at(&copy).unwrap().expect("synthetic core generation");
+    let mut replacement = other_core();
+    assert!(darwin::core_at(&copy).is_err(), "ambiguous core identity must be rejected");
+    let mut waiter = Command::new(&app.launchctl).args(["print", "absent"]).spawn().unwrap();
+    waiter.wait().unwrap();
+    stop_core(&mut waiter, Some(task), &copy, Instant::now()).unwrap();
+    until("captured task stopped", || decoy.0.try_wait().unwrap().is_some());
+    assert!(replacement.0.try_wait().unwrap().is_none());
+}

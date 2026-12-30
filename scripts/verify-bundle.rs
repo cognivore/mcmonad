@@ -19,7 +19,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage => {
-                f.write_str("From the checkout, pass the directory containing both McMonad apps.")
+                f.write_str("From the checkout, pass [--minimal] and the directory containing both McMonad apps.")
             }
             Self::File(step, cause) => write!(f, "Could not {step}. {cause}"),
             Self::Tool(step, status) => {
@@ -66,7 +66,13 @@ fn check_version(program: &Path, stamp: u32) -> Check {
     Ok(())
 }
 
-fn verify(apps: &Path, work: &Path) -> Check {
+#[derive(Clone, Copy, PartialEq)]
+enum Profile {
+    Minimal,
+    Desktop,
+}
+
+fn verify(apps: &Path, work: &Path, profile: Profile) -> Check {
     let app = apps.join("MCMonad.app/Contents");
     let core = apps.join("MCMonadCore.app");
     let bin = app.join("MacOS");
@@ -78,12 +84,17 @@ fn verify(apps: &Path, work: &Path) -> Check {
             return Err(Failure::Invalid("A launcher or daemon is missing. Ship MCMonad.app and MCMonadCore.app side by side."));
         }
     }
-    run(
-        "verify the signed daemon and its nested helpers",
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--strict", "--deep"])
-            .arg(core),
-    )?;
+    for bundle in [&core, &apps.join("MCMonad.app")] {
+        run(
+            "verify the signed application and nested executables",
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(bundle),
+        )?;
+    }
+    if app.join("Resources/minimal").is_file() != (profile == Profile::Minimal) {
+        return Err(Failure::Invalid("The supervisor marker and requested build profile differ. Verify the intended pair of apps."));
+    }
 
     let stamp = fs::read_to_string(app.join("Resources/protocol-version"))
         .map_err(|e| Failure::File("read the launcher protocol stamp", e))?
@@ -95,6 +106,62 @@ fn verify(apps: &Path, work: &Path) -> Check {
             )
         })?;
     check_version(&bin.join("mcmonad"), stamp)?;
+    let desktop = profile == Profile::Desktop;
+    for item in [
+        app.join("GHC"),
+        bin.join("mcmonad-ghc"),
+        bin.join("mcmonadctl"),
+        app.join("Resources/mcmonad-core.entitlements"),
+        core.join("Contents/Helpers"),
+        core.join("Contents/Library/LaunchDaemons"),
+    ] {
+        if item
+            .try_exists()
+            .map_err(|e| Failure::File("inspect the bundle profile", e))?
+            != desktop
+        {
+            return Err(Failure::Invalid("The compiler or helper layout does not match the requested profile. Rebuild the pair together."));
+        }
+    }
+    let plist = fs::read_to_string(core.join("Contents/Info.plist"))
+        .map_err(|e| Failure::File("read the daemon's Info.plist", e))?;
+    for key in [
+        "NSMicrophoneUsageDescription",
+        "NSSpeechRecognitionUsageDescription",
+    ] {
+        if plist.contains(key) != desktop {
+            return Err(Failure::Invalid(
+                "The requested profile and the daemon's voice permissions disagree.",
+            ));
+        }
+    }
+    if !desktop {
+        let links = run(
+            "inspect the minimal daemon",
+            Command::new("/usr/bin/otool")
+                .arg("-L")
+                .arg(core.join("Contents/MacOS/mcmonad-core")),
+        )?;
+        let deps = String::from_utf8_lossy(&links);
+        for framework in ["Speech", "AVFoundation", "ScreenCaptureKit", "Vision"] {
+            if deps.contains(&format!("/{framework}.framework/")) {
+                return Err(Failure::Invalid("The minimal daemon depends directly on an optional voice or capture framework."));
+            }
+        }
+        println!("PASS signed minimal pair, protocol {stamp}, no compiler, desktop helpers or voice and capture dependencies.");
+        return Ok(());
+    }
+    for helper in [
+        "awake",
+        "awake-guard",
+        "MCMonadLinks.app/Contents/MacOS/mcmonad-links",
+    ] {
+        if !core.join("Contents/Helpers").join(helper).is_file() {
+            return Err(Failure::Invalid(
+                "The desktop app is missing a required helper. Rebuild the full package.",
+            ));
+        }
+    }
     let db = app.join("GHC/topdir/package.conf.d");
     let configs =
         fs::read_dir(db).map_err(|e| Failure::File("open the bundled GHC database", e))?;
@@ -168,11 +235,13 @@ fn verify(apps: &Path, work: &Path) -> Check {
 }
 
 fn check() -> Check {
-    let [_, path]: [_; 2] = env::args_os()
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| Failure::Usage)?;
-    let apps = Path::new(&path)
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (profile, path) = match args.as_slice() {
+        [path] => (Profile::Desktop, path),
+        [flag, path] if flag == "--minimal" => (Profile::Minimal, path),
+        _ => return Err(Failure::Usage),
+    };
+    let apps = Path::new(path)
         .canonicalize()
         .map_err(|e| Failure::File("locate the built apps", e))?;
     let work = env::temp_dir().join(format!("mcmonad-verify-{}", std::process::id()));
@@ -180,7 +249,7 @@ fn check() -> Check {
         .mode(0o700)
         .create(&work)
         .map_err(|e| Failure::File("create an isolated compilation directory", e))?;
-    match (verify(&apps, &work), fs::remove_dir_all(work)) {
+    match (verify(&apps, &work, profile), fs::remove_dir_all(work)) {
         (result, Ok(())) => result,
         (Ok(()), Err(e)) => Err(Failure::File(
             "remove the test directory after successful checks",

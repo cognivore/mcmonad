@@ -4,7 +4,7 @@ module MCMonad.Kernel.Geometry
     ( FrameRepair(..), RepairStep(..), repairStep, maxRepairAttempts, retainRepairs
     , ParkRetries(..), parkRetry, maxParkRetries, frameIsParked
     , rectOverlapArea, findScreenForWindow, screenAt, crossedScreenTag
-    , absoluteFrame, validFrame, nativeFrameOn
+    , absoluteFrame, relativeFrame, validFrame, validScreen, nativeFrameOn
     ) where
 
 import Control.Monad (guard)
@@ -27,6 +27,25 @@ validFrame (Rectangle x y w h) =
     w >= 0 && h >= 0 && all finite [x, y, w, h, x + w, y + h]
   where
     finite v = not (isNaN v || isInfinite v)
+
+-- | A display supplies the coordinate system for every drag, including
+-- drags of collapsed windows. Only a display needs two positive extents.
+validScreen :: Rectangle -> Bool
+validScreen r = validFrame r && rect_w r > 0 && rect_h r > 0
+
+-- | Convert an observed drop only if its fractions and their projection
+-- fit the coordinate system. Even finite input edges can overflow here.
+relativeFrame :: ScreenDetail -> Rectangle -> Maybe W.RationalRect
+relativeFrame home@(SD screen@(Rectangle x y w h)) r@(Rectangle u v a b) = do
+    guard (validScreen screen && validFrame r)
+    let rx = (u - x) / w
+        ry = (v - y) / h
+        rw = a / w
+        rh = b / h
+    guard (validFrame (Rectangle rx ry rw rh))
+    let result = W.RationalRect (toRational rx) (toRational ry) (toRational rw) (toRational rh)
+    guard (validFrame (absoluteFrame home result))
+    pure result
 
 -- | Floating geometry is relative to the screen displaying the workspace.
 absoluteFrame :: ScreenDetail -> W.RationalRect -> Rectangle

@@ -206,13 +206,20 @@ invalidEdits = do
         refuse "Duplicate physical identity" (K.DuplicateWindow 1) snapshot (overlap w)
         expect "An existing sibling cannot inherit another slot"
             False (K.canReplace multi b w)
-    refuse "Invalid screen" (K.InvalidScreen (S 0)) snapshot
-        multi { W.current = current { W.screenDetail = SD (screen { rect_h = 1/0 }) } }
+    forM_ [screen { rect_h = 1/0 }, screen { rect_w = 0 }, screen { rect_h = 0 }] $ \r ->
+        refuse "A screen needs a usable coordinate system" (K.InvalidScreen (S 0)) snapshot
+            multi { W.current = current { W.screenDetail = SD r } }
     refuse "Invalid float" (K.InvalidFloat c) snapshot
         (W.float c (W.RationalRect 0 0 (-1) 1) multi)
     refuse "Invalid native frame" (K.InvalidFloat c)
         snapshot { K.native = M.singleton c (native { rect_y = 0/0 }) } multi
     expect "A collapsed tile is a valid layout" True (G.validFrame (Rectangle (-1) (-1) 0 0))
+    expect "A float keeps its coordinates across a drag" (Just floating)
+        (G.absoluteFrame (SD screen) <$> G.relativeFrame (SD screen) floating)
+    expect "A display cannot collapse to zero width" Nothing
+        (G.relativeFrame (SD (screen { rect_w = 0 })) floating)
+    expect "An overflowing offset cannot become a rational" Nothing
+        (G.relativeFrame (SD (screen { rect_x = -1e308 })) (floating { rect_x = 1e308 }))
     expect "A finite frame cannot overflow its pointer target"
         False (G.validFrame (Rectangle 1.7e308 0 1.7e308 1))
     let waiting = snapshot { K.desktop = W.delete b multi, K.native = M.singleton b native

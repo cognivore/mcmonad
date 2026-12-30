@@ -28,6 +28,7 @@ import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Config
 import MCMonad.Core
 import MCMonad.Kernel (canReplace)
+import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Kernel.Focus
     ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
 import MCMonad.IPC
@@ -320,29 +321,20 @@ handleEvent extensions debug cfg hotkeyIdMap evt = do
                 _   -> return ()
 
         WindowDragCompleted wid pid rect -> do
-            -- User finished an Option+drag move/resize. Auto-float the
-            -- window at its new absolute position, and -- if the drop
-            -- landed on a different screen -- reassign it to that
-            -- screen's current workspace. Without the reassignment, a
-            -- window dragged across screens stayed a member of its old
-            -- (now not-shown-there) workspace: visually on the new
-            -- screen, but absent from that workspace's window list and
-            -- confusing every subsequent focus/workspace-switch command
-            -- that keys off 'windowset' membership.
+            -- An Option-drag transfers both membership and geometry to
+            -- the destination display's current workspace.
             let wr = WindowRef wid pid
             ws <- gets windowset
             when (W.member wr ws) $ do
                 let dropScreen = screenAt rect ws
-                    dropTag    = W.tag (W.workspace dropScreen)
-                    screenR    = screenRect (W.screenDetail dropScreen)
-                    rx = toRational ((rect_x rect - rect_x screenR) / rect_w screenR)
-                    ry = toRational ((rect_y rect - rect_y screenR) / rect_h screenR)
-                    rw = toRational (rect_w rect / rect_w screenR)
-                    rh = toRational (rect_h rect / rect_h screenR)
-                modify $ \s -> s
-                    { nativeFloats = Map.adjust (const rect) wr (nativeFloats s)
-                    , movingNatives = Set.delete wr (movingNatives s) }
-                windows (W.float wr (W.RationalRect rx ry rw rh) . W.shiftWin dropTag wr)
+                    dropTag = W.tag (W.workspace dropScreen)
+                case relativeFrame (W.screenDetail dropScreen) rect of
+                    Nothing -> io $ logTS "Cannot represent this drop on the destination display. Keeping the previous placement. Retry the drag."
+                    Just relative -> do
+                        modify $ \s -> s
+                            { nativeFloats = Map.adjust (const rect) wr (nativeFloats s)
+                            , movingNatives = Set.delete wr (movingNatives s) }
+                        windows (W.float wr relative . W.shiftWin dropTag wr)
 
         FocusedWindowChanged wid pid -> do
             -- A window on a screen goes through the focus-intent

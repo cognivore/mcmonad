@@ -18,6 +18,7 @@ import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole)
+import MCMonad.Kernel.Geometry (validScreen)
 import qualified MCMonad.Wire.Control as Control
 
 -- | A release includes both peers. The launcher checks the configuration
@@ -197,8 +198,12 @@ instance Aeson.FromJSON WindowInfo where
 instance Aeson.FromJSON ScreenInfo where
     parseJSON = Aeson.withObject "ScreenInfo" $ \v -> ScreenInfo
         <$> v .: "screenId"
-        <*> v .: "frame"
+        <*> (v .: "frame" >>= screenFrame)
         <*> (v .: "role" >>= \s -> maybe (fail ("unknown screen role: " ++ s)) pure (parseRole s))
+      where
+        screenFrame r
+            | validScreen r = pure r
+            | otherwise = fail "A display needs positive width and height to place windows"
 
 -- | One ignored window in an 'IgnoredAttributionQuery'.
 parseIgnoredFact :: Aeson.Value -> Aeson.Parser (Word32, Int32, Rectangle)

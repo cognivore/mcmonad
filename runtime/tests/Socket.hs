@@ -87,7 +87,8 @@ admission = do
         windows items = "{\"response\":\"windows\",\"windows\":[" <> BS.intercalate "," items <> "]}"
         rect = frame "-100" "0"
         live = info "4294967295" "42" rect
-        screen = "{\"screenId\":0,\"role\":\"primary\",\"frame\":" <> frame "0" "100" <> "}"
+        display r = "{\"screenId\":0,\"role\":\"primary\",\"frame\":" <> r <> "}"
+        screen = display (frame "0" "100")
         displays items = "{\"event\":\"screens-changed\",\"screens\":[" <> BS.intercalate "," items <> "]}"
     case decodeEvent (windows [live]) of
         Right (QueryWindowsResponse [wi])
@@ -99,7 +100,7 @@ admission = do
           , windows [info "0" "42" rect], windows [info "2" "-1" rect]
           , windows [info "2" "42" (frame "0" "-1")]
           , windows [info "2" "42" (frame "1e308" "1e308")]
-          , displays [screen, screen]
+          , displays [screen, screen], displays [display rect]
           ] $ \bad -> pair $ \peer reader -> do
         sendAll peer (bad <> "\n" <> ready <> "\n")
         rejected False "Failed to decode core event" (readEvent reader)

@@ -20,7 +20,7 @@ import Data.Word (Word32)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Kernel.Focus (visibleScreenWindows)
-import MCMonad.Kernel.Geometry (absoluteFrame, nativeFrameOn, validFrame)
+import MCMonad.Kernel.Geometry (absoluteFrame, nativeFrameOn, validFrame, validScreen)
 import MCMonad.Kernel.Types
 
 type Frame = (WindowRef, Rectangle)
@@ -68,7 +68,7 @@ explainProblem (DuplicateScreen screen) =
 explainProblem (DuplicateWindow wid) =
     "Window number " ++ show wid ++ " occurs twice. The daemon can address only one owner."
 explainProblem (InvalidScreen screen) =
-    "Screen " ++ show screen ++ " cannot host a layout. Its frame is non-finite or has a negative size."
+    "Screen " ++ show screen ++ " needs finite edges, positive width and positive height to host a layout."
 explainProblem (InvalidFloat w) =
     "The floating frame for window " ++ show (wrWindowId w)
     ++ " is non-finite or has a negative size. It cannot be applied."
@@ -103,7 +103,7 @@ transition edit old = do
         | (w, rect) <- M.toList (W.floating ws)
         , M.notMember w kept, Just home <- [M.lookup w homes] ]
     checkScreen s
-        | validFrame (screenRect (W.screenDetail s)) = Right ()
+        | validScreen (screenRect (W.screenDetail s)) = Right ()
         | otherwise = Left (InvalidScreen (W.screen s))
     checkFrame (w, r)
         | validFrame r = Right ()

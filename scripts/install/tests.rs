@@ -281,8 +281,10 @@ fn production_bundles_and_real_compiler() {
         assert!(!binary.exists());
         assert_eq!(desktop(Policy::Fail).unwrap(), Replaced);
         let active = images();
+        let custom = fs::metadata(&binary).unwrap().ino();
         assert_eq!(desktop(Policy::Fail).unwrap(), Reused);
         assert_eq!(active, images());
+        assert_eq!(custom, fs::metadata(&binary).unwrap().ino());
         let stamp = fs::read(&marker).unwrap();
         let probe = || {
             let run = Command::new(&binary)

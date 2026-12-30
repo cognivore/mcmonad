@@ -1,0 +1,460 @@
+{
+  "nodes": {
+    "ask": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-6Mw3hyFhqIbQJJhtl6pZDkthgdNVgilO8kWtdazGMbM=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-ask",
+        "rev": "3501924bc2399a8777b36821d54b99b351393ab1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-ask",
+        "type": "github"
+      }
+    },
+    "awake": {
+      "inputs": {
+        "nixpkgs": [
+          "mcmonad",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-T8NU2+GJ3KMtu/9ogG8TIM3ciNAsUIVtqJ9di4fqXuo=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-awake",
+        "rev": "caf16276aafd9ef68d2145fdb77227016d51e874",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-awake",
+        "type": "github"
+      }
+    },
+    "capture": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-mP1PZmFHGog1YBR0LYvlfBdmlQEb8OEdrnU/Hzwc2TY=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-capture",
+        "rev": "9eb6d52bb267d21dc33c7f3cfbe365437d3e46f8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-capture",
+        "type": "github"
+      }
+    },
+    "flake-utils": {
+      "inputs": {
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1731533236,
+        "narHash": "sha256-l0KFg5HjrsfsO/JpG+r7fRrqm12kzFHyUHqHCVpMMbI=",
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "rev": "11707dc2f618dd54ca8739b309ec4fc024de578b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "i3": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-RlHQJBKeSdP1feJYpLOHE1mGJsfhZ48LX63MCEP08pQ=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-i3",
+        "rev": "cc0d65d75f18ee78dcdccf2b235fc76670085058",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-i3",
+        "type": "github"
+      }
+    },
+    "index": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-4ZSezF4HGV7wXzEA5OH8DS25SYx6otoxaOfggl+9tC8=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-index",
+        "rev": "3e496b7c44c84b81485deb588f87964d8c5a8381",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-index",
+        "type": "github"
+      }
+    },
+    "later": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-UmcLI//Noxj5cEsMO21r7s2SAaXv7yJdI/SbhrM+BFo=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-later",
+        "rev": "7e91984148c4fd7c9f6b8328974505b3b0071460",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-later",
+        "type": "github"
+      }
+    },
+    "launcher": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-VumjgbvbMv68ptECUGYPZJsSnbQ65tAwYn9fg2Ezh8k=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-launcher",
+        "rev": "fcee3b9fcde54df8ea817349a55bfcb6b622540e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-launcher",
+        "type": "github"
+      }
+    },
+    "links": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-spkDJSuwRqqq1n8h+HCAwUljapDMp/QJrZQM60z30uM=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-links",
+        "rev": "34f75c2187f37b3dc888530991dc5f2a26b71224",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-links",
+        "type": "github"
+      }
+    },
+    "mcmonad": {
+      "inputs": {
+        "ask": [
+          "ask"
+        ],
+        "awake": [
+          "awake"
+        ],
+        "capture": [
+          "capture"
+        ],
+        "flake-utils": "flake-utils",
+        "i3": [
+          "i3"
+        ],
+        "index": [
+          "index"
+        ],
+        "later": [
+          "later"
+        ],
+        "launcher": [
+          "launcher"
+        ],
+        "links": [
+          "links"
+        ],
+        "menu": [
+          "menu"
+        ],
+        "nixpkgs": "nixpkgs",
+        "notice": [
+          "notice"
+        ],
+        "overlay": [
+          "overlay"
+        ],
+        "palinchron": [
+          "palinchron"
+        ],
+        "query": [
+          "query"
+        ],
+        "search": [
+          "search"
+        ],
+        "sway": [
+          "sway"
+        ],
+        "system": [
+          "system"
+        ],
+        "timer": [
+          "timer"
+        ],
+        "voice": [
+          "voice"
+        ],
+        "xmonad": [
+          "xmonad"
+        ]
+      },
+      "locked": {
+        "path": "..",
+        "type": "path"
+      },
+      "original": {
+        "path": "..",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "menu": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-iT7yJvxqkm8vusWeSozxQSnPEvj/K0Y2Kjr7VH04F78=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-menu",
+        "rev": "cb346c709b6426da59e92b477293cbd743447a67",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-menu",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1776329215,
+        "narHash": "sha256-a8BYi3mzoJ/AcJP8UldOx8emoPRLeWqALZWu4ZvjPXw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "b86751bc4085f48661017fa226dee99fab6c651b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "notice": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-PubefrD5oebPnaodCxlRl/5M7BYqb55+Nz6gD5Q6gkQ=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-notice",
+        "rev": "7f91f0e7205183764f1ad40a0749be6e69e9952b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-notice",
+        "type": "github"
+      }
+    },
+    "overlay": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-DVUu7qWb0ld35sd2oiyzXfLYTOgT/T9+oBUZaZcK+S4=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-overlay",
+        "rev": "ef5759fd7fa136a31aba8d7f43c33528f90d2dd6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-overlay",
+        "type": "github"
+      }
+    },
+    "palinchron": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-E6iRA+PA+xdgh5Al/VBaSbHWdK0Ffi2EexJJhmiqOqA=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-palinchron",
+        "rev": "d5d08479bce3725e5c877d2aec92d63891bd71ee",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-palinchron",
+        "type": "github"
+      }
+    },
+    "query": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-x/vFX49Noe6MQVBQVsw2hi4dzaZ+nTVuSKvJNSd8PxA=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-query",
+        "rev": "3ede3251c53dab6ef9c0f03ec8a693838c240863",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-query",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "ask": "ask",
+        "awake": "awake",
+        "capture": "capture",
+        "i3": "i3",
+        "index": "index",
+        "later": "later",
+        "launcher": "launcher",
+        "links": "links",
+        "mcmonad": "mcmonad",
+        "menu": "menu",
+        "notice": "notice",
+        "overlay": "overlay",
+        "palinchron": "palinchron",
+        "query": "query",
+        "search": "search",
+        "sway": "sway",
+        "system": "system",
+        "timer": "timer",
+        "voice": "voice",
+        "xmonad": "xmonad"
+      }
+    },
+    "search": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-JSZZQHv1J1xDHaAm5LdUMTy1FTyVQ/nZnIrpYn6mKlY=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-search",
+        "rev": "cc6bcad536e2f543c0089965aea5a0838ce4ad56",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-search",
+        "type": "github"
+      }
+    },
+    "sway": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-9Pf9H6JrRI3ehLmRja0dbcYvDD0grLARu+QbHzMLo5w=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-sway",
+        "rev": "d39e54dce07d59631fa2210f99d5afa211501db1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-sway",
+        "type": "github"
+      }
+    },
+    "system": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-m+nR3vDVTPaHcWbaCOfHzF3obPCZBR33+jRmRJx9rPU=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-system",
+        "rev": "ff03c0975adb8a519c966f3efdf55274537a7bad",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-system",
+        "type": "github"
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    },
+    "timer": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-vDl0tju7fw08t53wmNRu6616TZF/lLOmOUVv5vvkFgc=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-timer",
+        "rev": "64432c49cd09de8e0ef917da89d340dbeb9d1fb2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-timer",
+        "type": "github"
+      }
+    },
+    "voice": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798600499,
+        "narHash": "sha256-rhyNoVoqJYJLbAtBmhTmtSGnXWwbkVjPtMqQX/50Y0Y=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-voice",
+        "rev": "d8296e24ab86fee4d1469d8e4ce7b13b314d08ca",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-voice",
+        "type": "github"
+      }
+    },
+    "xmonad": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798601764,
+        "narHash": "sha256-CZRM+k83FbEF50qvg8YljL7xdIDiG3TEB/RU59ASwYQ=",
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-xmonad",
+        "rev": "723ed9838063c7dd87dee6a86d5300455877fd92",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cognivore",
+        "repo": "mcmonad-contrib-xmonad",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -1,0 +1,149 @@
+import MCWindowModel
+@testable import MCWindowServer
+import Foundation
+import Testing
+
+enum FramePlanChecks {
+    private static let row = (0..<3).map { i in
+        ScreenInfo(screenId: i, frame: CGRect(x: i * 1000, y: 0, width: 1000, height: 800),
+                   uuid: "u\(i)", name: "s\(i)", role: .primary)
+    }
+
+    private static func snapshot(_ frame: CGRect, id: UInt32 = 7, pid: Int32 = 11) -> WindowSnapshot {
+        WindowSnapshot(windowId: id, pid: pid, frame: frame,
+                       level: 0, tags: 1, attributes: 2, parentId: 0)
+    }
+
+    private static func assignment(_ frame: CGRect, id: UInt32 = 7, pid: Int32 = 11) throws -> FrameAssignment {
+        let line = """
+            {"windowId":\(id),"pid":\(pid),"frame":{
+              "x":\(frame.origin.x),"y":\(frame.origin.y),"w":\(frame.width),"h":\(frame.height)}}
+            """
+        return try JSONDecoder().decode(FrameAssignment.self, from: Data(line.utf8))
+    }
+
+    @Test static func oneDisplaySnapshotForTheWholeBatch() {
+        let pair = Array(row.prefix(2))
+        func screen(_ x: CGFloat, _ y: CGFloat) -> Int? {
+            destinationScreen(for: CGRect(x: x, y: y, width: 100, height: 100), among: pair)?.screenId
+        }
+        #expect(destinationScreen(for: .zero, among: []) == nil)
+        #expect(screen(950, 100) == 0)  // equal areas, first display wins
+        #expect(screen(950.25, 100) == 1)
+        #expect(screen(950, 900) == 0)  // no overlap, equally distant
+        #expect(screen(951, 900) == 1)
+    }
+
+    @Test static func stageBeforeMovingEvenWhenGrowing() throws {
+        let tile = CGRect(x: 700.25, y: 10.5, width: 299.75, height: 600)
+        let grow = CGRect(x: 1200.5, y: 40, width: 400, height: 300)
+        let parked = CGRect(x: 999, y: 799, width: 800.5, height: 200)
+        let small = CGRect(x: 20, y: 20, width: 300, height: 300)
+        let batch: [(FramePlan, UInt32)] = [
+            (FramePlan(try assignment(tile), current: parked, screens: row), 7),
+            (FramePlan(try assignment(grow, id: 8), current: small, screens: row), 8),
+        ]
+        var phases = Array(repeating: [FramePlan.Write](), count: 4)
+        var ids: [UInt32] = []
+        FramePlan.forEachWrite(in: batch) { assignment, handle, phase, write in
+            #expect(assignment.windowId == handle)
+            phases[phase].append(write)
+            ids.append(handle)
+        }
+        #expect(ids == [7, 7, 8, 7, 8, 7, 8])
+        #expect(phases == [
+            [.position(CGPoint(x: 199.5, y: 10.5))],
+            [.size, .position(grow.origin)],
+            [.position(tile.origin), .size],
+            [.size, .size]
+        ])
+    }
+
+    @Test static func halfPointGrowthAndTwoPointSpillNeedNoSpecialOrder() throws {
+        let target = CGRect(x: 700, y: 20, width: 300, height: 500)
+        let a = try assignment(target)
+        func writes(_ width: CGFloat?, _ height: CGFloat = 500) -> [FramePlan.Write] {
+            let current = width.map { CGRect(x: 0, y: 0, width: $0, height: height) }
+            var result: [FramePlan.Write] = []
+            FramePlan.forEachWrite(in: [(FramePlan(a, current: current, screens: row), 7)]) {
+                _, _, _, write in result.append(write)
+            }
+            return result
+        }
+        let move = FramePlan.Write.position(target.origin)
+        #expect(writes(nil) == [.size, move, .size])
+        #expect(writes(299.5, 499.5) == [.size, move, .size])
+        #expect(writes(299.25) == [move, .size, .size])
+        #expect(writes(300, 499.25) == [move, .size, .size])
+        #expect(writes(302) == [.size, move, .size])
+        #expect(writes(302.25) == [.position(CGPoint(x: 697.75, y: 20)), .size, move, .size])
+    }
+
+    @Test static func delayedReadbackRequiresBothIdentifiers() throws {
+        let want = CGRect(x: -225.5, y: 20.75, width: 600.5, height: 480)
+        let a = try assignment(want)
+        let plan = FramePlan(a, current: nil, screens: [])
+        #expect(plan.reverify(snapshot(want, pid: 12)) == nil)
+        #expect(plan.reverify(snapshot(want, id: 8)) == nil)
+        for component in [\CGRect.origin.x, \.origin.y, \.size.width, \.size.height] {
+            for delta: CGFloat in [-1.5, -1.25, 0, 1.25, 1.5] {
+                var actual = want
+                actual[keyPath: component] += delta
+                #expect(plan.matches(actual) == (abs(delta) < 1.5))
+                guard case let .windowFrameDefied(wid, pid, target, observed) = plan.reverify(snapshot(actual))
+                else {
+                    Issue.record("Both a late success and a refusal must reach the repair owner.")
+                    continue
+                }
+                #expect(wid == 7 && pid == 11 && target == want && observed == actual)
+            }
+        }
+    }
+
+    @Test static func aStaleAssignmentCannotCancelTheNewOwnersWatch() throws {
+        let frame = CGRect(x: 5, y: 10, width: 160, height: 120)
+        var parking = Parking()
+        let watch = parking.watch(snapshot(frame, pid: 12))
+        parking.placed(try assignment(frame))
+        #expect(parking.isWatching(watch))
+        parking.placed(try assignment(frame, pid: 12))
+        #expect(!parking.isWatching(watch))
+    }
+
+    @Test static func onlyTheCurrentHideCanMoveAWindowAgain() {
+        let frame = CGRect(x: 1100, y: 100, width: 400.25, height: 300.5)
+        let first = snapshot(frame)
+        let replacement = snapshot(frame, pid: 12)
+        var parking = Parking()
+        func returned(_ watch: Parking.Watch, _ seen: WindowSnapshot) -> Bool {
+            parking.returned(watch, observed: seen, screens: row)
+        }
+        let old = parking.watch(first)
+        #expect(!returned(old, replacement))
+        #expect(!returned(old, snapshot(frame, id: 8)))
+        parking.shown(first.windowId)
+        #expect(!returned(old, first))
+        let current = parking.watch(first)
+        #expect(!returned(old, first))
+        parking.finish(old)
+        #expect(parking.isWatching(current))
+
+        let corner = CGRect(origin: CGPoint(x: 1999, y: 799), size: frame.size)
+        let ordinary = Parking.Plan.move(target: corner, screen: row[1].frame, stray: false)
+        #expect(parking.plan(first, screens: []) == .noScreen)
+        #expect(parking.plan(first, screens: row) == ordinary)
+        #expect(parking.plan(snapshot(corner), screens: row) == .alreadyParked)
+        #expect(!returned(current, snapshot(corner)))
+        #expect(returned(current, first))
+        parking.finish(current)
+        #expect(!parking.isWatching(current))
+        #expect(parking.plan(replacement, screens: row) == ordinary)
+        guard case .move(let safe, _, true) = parking.plan(first, screens: row) else {
+            Issue.record("The window that came back needs a free edge on later hides.")
+            return
+        }
+        #expect(safe.size == frame.size && safe.origin.y == 799)
+        #expect(safe.origin.x == -399.25 || safe.origin.x == 2999)
+        #expect(isAlreadyParked(safe.offsetBy(dx: 0, dy: -500), screens: row))
+    }
+}

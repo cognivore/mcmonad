@@ -73,7 +73,7 @@ final class CommandExecutor {
         // analysis tools still grep cleanly. Detailed per-assignment
         // events come through FrameLog below.
         logStderr("CMD: set-frames count=\(frames.count)\n")
-        hidden.subtract(frames.map(\.windowId))
+        for frame in frames { parking.placed(frame) }
         FrameLog.emit(source: .cmdSetFramesBegin, extra: "count=\(frames.count)")
         let skylight = SkyLight.shared
 
@@ -94,25 +94,17 @@ final class CommandExecutor {
             return (a, ax)
         }
 
-        // Pre-move snapshot. If a window already lives at the hide
-        // position (5128, 0) before this set-frames touches it, we'll
-        // see it here — disambiguating "this set-frames bumped it"
-        // from "it was pinned before we started".
-        var preMoveBounds: [UInt32: CGRect] = [:]
-        for (a, _) in resolved {
-            let tHash = TitleHash.hash(windowId: a.windowId, pid: a.pid)
-            if let preBounds = skylight.getWindowBounds(a.windowId) {
-                preMoveBounds[a.windowId] = preBounds
-                FrameLog.emit(source: .preMove,
-                              windowId: a.windowId, pid: a.pid, rect: preBounds,
-                              tHash: tHash,
-                              extra: "want=\(fmtRect(a.frame))")
-            } else {
-                FrameLog.emit(source: .preMove,
-                              windowId: a.windowId, pid: a.pid, rect: a.frame,
-                              tHash: tHash,
-                              result: "no-bounds")
-            }
+        // Keep the pre-move reading with its resolved AX element. Every
+        // assignment uses the same arrangement, even across a display change.
+        let screens = displayManager.currentScreens()
+        let batch = resolved.map { a, ax in
+            let current = skylight.getWindowBounds(a.windowId)
+            FrameLog.emit(source: .preMove,
+                          windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
+                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          result: current == nil ? "no-bounds" : nil,
+                          extra: current == nil ? nil : "want=\(fmtRect(a.frame))")
+            return (FramePlan(a, current: current, screens: screens), ax)
         }
 
         // Suppress AXEnhancedUserInterface on every involved app for the
@@ -129,39 +121,8 @@ final class CommandExecutor {
         )
         defer { AXWindowService.restoreEnhancedUserInterface(suppressedEUI) }
 
-        // Growing windows move then size; others size then move. macOS clamps
-        // size against the display the window is on when written.
-        var growing: Set<UInt32> = []
-        for (a, _) in resolved {
-            if let cur = preMoveBounds[a.windowId],
-               a.frame.width > cur.width + 0.5 || a.frame.height > cur.height + 0.5 {
-                growing.insert(a.windowId)
-            }
-        }
-
-        // A window that would arrive at its target still at its old size,
-        // reaching onto another display, is resized at a staging point
-        // first (see 'stagingOrigin'): position there, size, position,
-        // size. It is never treated as growing, whose order would move it
-        // to the target before any size write.
-        let allScreens = displayManager.currentScreens()
-        var staged: [UInt32: CGPoint] = [:]
-        for (a, _) in resolved {
-            guard let cur = preMoveBounds[a.windowId],
-                  let screen = displayManager.screen(forFrame: a.frame)
-            else { continue }
-            let others = allScreens.map(\.frame).filter { $0 != screen.frame }
-            if let origin = stagingOrigin(target: a.frame, current: cur.size,
-                                          screen: screen.frame, others: others) {
-                staged[a.windowId] = origin
-                growing.remove(a.windowId)
-            }
-        }
-
-        skylight.disableUpdate()
-
-        func writePosition(_ a: FrameAssignment, _ ax: AXUIElement, phase: Int, at origin: CGPoint? = nil) {
-            var pos = origin ?? CGPoint(x: a.frame.origin.x, y: a.frame.origin.y)
+        func writePosition(_ a: FrameAssignment, _ ax: AXUIElement, phase: Int, at origin: CGPoint) {
+            var pos = origin
             if let v = AXValueCreate(.cgPoint, &pos) {
                 let err = AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, v)
                 FrameLog.emit(source: .cmdAxPos,
@@ -185,34 +146,12 @@ final class CommandExecutor {
             }
         }
 
-        // Phase 0: staged windows go to their staging point.
-        for (a, ax) in resolved {
-            if let origin = staged[a.windowId] {
-                writePosition(a, ax, phase: 0, at: origin)
+        skylight.disableUpdate()
+        FramePlan.forEachWrite(in: batch) { a, ax, phase, write in
+            switch write {
+            case .position(let point): writePosition(a, ax, phase: phase, at: point)
+            case .size: writeSize(a, ax, phase: phase)
             }
-        }
-
-        // Phase 1: first write per window (move if growing, else size).
-        for (a, ax) in resolved {
-            if growing.contains(a.windowId) {
-                writePosition(a, ax, phase: 1)
-            } else {
-                writeSize(a, ax, phase: 1)
-            }
-        }
-
-        // Phase 2: second write per window (size if growing, else move).
-        for (a, ax) in resolved {
-            if growing.contains(a.windowId) {
-                writeSize(a, ax, phase: 2)
-            } else {
-                writePosition(a, ax, phase: 2)
-            }
-        }
-
-        // Phase 3: Set sizes again (fix any clamped during moves)
-        for (a, ax) in resolved {
-            writeSize(a, ax, phase: 3)
         }
 
         // No raising here. Windows that have just come on screen are
@@ -227,14 +166,15 @@ final class CommandExecutor {
         // observer (which is coalesced and silenced for moves inside the
         // disableUpdate bracket above). Tells us per assignment whether
         // the window actually ended up where we asked.
-        for (a, _) in resolved {
+        for (plan, _) in batch {
+            let a = plan.assignment
             let tHash = TitleHash.hash(windowId: a.windowId, pid: a.pid)
             if let actual = skylight.getWindowBounds(a.windowId) {
                 let dx = actual.origin.x - a.frame.origin.x
                 let dy = actual.origin.y - a.frame.origin.y
                 let dw = actual.width    - a.frame.width
                 let dh = actual.height   - a.frame.height
-                let obeyed = framesMatch(actual, a.frame)
+                let obeyed = plan.matches(actual)
                 FrameLog.emit(
                     source: .verified,
                     windowId: a.windowId, pid: a.pid, rect: actual,
@@ -253,8 +193,7 @@ final class CommandExecutor {
                     // every such write into a second and third pass. The
                     // reading taken after the grace period is the one the
                     // brain is told about.
-                    scheduleReverify(windowId: a.windowId, pid: a.pid,
-                                     want: a.frame)
+                    scheduleReverify(plan)
                 }
             } else {
                 FrameLog.emit(source: .verified,
@@ -275,13 +214,6 @@ final class CommandExecutor {
             + "\(fmtCoord(r.width)),\(fmtCoord(r.height)))"
     }
 
-    /// Whether two frames agree within 1.5px per component — round-trip
-    /// through CGFloat / AXValue can introduce sub-pixel rounding noise.
-    private func framesMatch(_ a: CGRect, _ b: CGRect) -> Bool {
-        abs(a.origin.x - b.origin.x) < 1.5 && abs(a.origin.y - b.origin.y) < 1.5
-            && abs(a.width - b.width) < 1.5 && abs(a.height - b.height) < 1.5
-    }
-
     /// A DEFIED verdict from the synchronous phase-5 readback is a false
     /// positive for apps that apply AX geometry writes asynchronously
     /// (Gecko once its a11y engine has engaged — even with
@@ -291,26 +223,28 @@ final class CommandExecutor {
     /// whether or not the window settled: a settled reading closes any
     /// repair the brain has open, an unsettled one is what it acts on.
     /// The brain decides whether to re-send.
-    private func scheduleReverify(windowId: UInt32, pid: Int32, want: CGRect) {
+    private func scheduleReverify(_ plan: FramePlan) {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            let tHash = TitleHash.hash(windowId: windowId, pid: pid)
-            let wantStr = "want=\(fmtRect(want)) graceMs=500"
-            guard let actual = SkyLight.shared.getWindowBounds(windowId) else {
-                FrameLog.emit(source: .reverified, windowId: windowId,
-                              pid: pid, tHash: tHash, result: "no-bounds",
-                              extra: wantStr)
+            let a = plan.assignment
+            let wantStr = "want=\(fmtRect(a.frame)) graceMs=500"
+            guard let actual = SkyLightQuery.queryWindow(a.windowId) else {
+                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
+                              result: "no-bounds", extra: wantStr)
                 return
             }
-            let obeyed = framesMatch(actual, want)
+            guard let event = plan.reverify(actual) else {
+                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
+                              result: "different-window", extra: wantStr)
+                return
+            }
             FrameLog.emit(
-                source: .reverified,
-                windowId: windowId, pid: pid, rect: actual, tHash: tHash,
-                result: obeyed ? "obeyed-late" : "still-defied",
+                source: .reverified, windowId: a.windowId, pid: a.pid, rect: actual.frame,
+                tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                result: plan.matches(actual.frame) ? "obeyed-late" : "still-defied",
                 extra: wantStr
             )
-            socketServer.send(.windowFrameDefied(
-                windowId: windowId, pid: pid, want: want, frame: actual))
+            socketServer.send(event)
         }
     }
 
@@ -436,112 +370,76 @@ final class CommandExecutor {
         _ = AXWindowService.closeWindow(windowId: windowId, pid: pid)
     }
 
-    /// Windows the brain last asked to hide, and has not placed or shown since.
-    private var hidden: Set<UInt32> = []
-    /// Windows that came back on screen by themselves after being parked.
-    private var strays: Set<UInt32> = []
+    private var parking = Parking()
 
     /// Look again at windows just parked, and move those that came back to
     /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
     /// a window hanging below its display up onto the one beside it some time
     /// after accepting the park, and reports no move when it does.
-    private func watchParked(_ windowIds: [UInt32]) {
-        guard !windowIds.isEmpty else { return }
+    private func watchParked(_ moved: [WindowSnapshot]) {
+        guard !moved.isEmpty else { return }
+        let watches = moved.map { parking.watch($0) }
         Task { @MainActor in
+            defer { for watch in watches { parking.finish(watch) } }
             for wait: UInt64 in [150, 350, 1000] {
                 try? await Task.sleep(nanoseconds: wait * 1_000_000)
                 let screens = displayManager.currentScreens()
-                let back = windowIds.filter { wid in
-                    hidden.contains(wid) && SkyLight.shared.getWindowBounds(wid)
-                        .map { !isAlreadyParked($0, screens: screens) } ?? false
+                let back = watches.compactMap { watch -> WindowSnapshot? in
+                    guard parking.isWatching(watch),
+                          let snap = SkyLightQuery.queryWindow(watch.windowId),
+                          parking.returned(watch, observed: snap, screens: screens)
+                    else { return nil }
+                    return snap
                 }
-                guard !back.isEmpty else { continue }
-                strays.formUnion(back)
-                park(back)
+                park(back, screens: screens)
             }
         }
     }
 
     private func executeHideWindows(_ windowIds: [UInt32]) {
         logStderr("CMD: hide-windows ids=\(windowIds)\n")
-        hidden.formUnion(windowIds)
-        watchParked(park(windowIds))
+        guard !windowIds.isEmpty else { return }
+        let windows = windowIds.compactMap { wid -> WindowSnapshot? in
+            guard let snap = SkyLightQuery.queryWindow(wid), snap.windowId == wid else {
+                FrameLog.emit(source: .cmdHideMove, windowId: wid, result: "no-snap")
+                return nil
+            }
+            return snap
+        }
+        watchParked(park(windows, screens: displayManager.currentScreens()))
     }
 
-    /// Park the windows that are not parked yet. Returns those it moved.
+    /// Keep a one-point corner on screen. AppKit can pull a fully hidden
+    /// window back, and the sliver doubles as a drag handle if the daemon dies.
+    /// AX resolves the original window number within its owner's process and
+    /// skips native fullscreen. Never retarget a delayed park by number alone.
     @discardableResult
-    private func park(_ windowIds: [UInt32]) -> [UInt32] {
-        guard !windowIds.isEmpty else { return [] }
-        var moved: [UInt32] = []
-        let allScreens = displayManager.currentScreens()
-
-        // Park each window with one point of a bottom corner on screen and
-        // the rest hanging off the side. The origin MUST stay inside the
-        // display union: a window placed *fully* off-screen gets yanked
-        // back on-screen by AppKit (a titled NSWindow "automatically
-        // constrains itself to the screen") — that was the "Photoshop ghost
-        // on an empty workspace" bug, caused by the old `screenMaxX + 100`
-        // target. The surviving sliver doubles as a manual drag-handle if
-        // the daemon dies. Mirrors AeroSpace's hideInCorner. SkyLight can't
-        // move other apps' windows (permission); AX can, since we hold
-        // Accessibility. Which corner, and why the window keeps its size,
-        // is `parkOrigin`'s business.
-        //
-        // Batched the same way executeSetFrames batches its writes: without
-        // this bracket, the window server composites and redraws after each
-        // individual park move, so parking several windows for one switch
-        // shows as that many separate repaints instead of one.
+    private func park(_ windows: [WindowSnapshot], screens: [ScreenInfo]) -> [WindowSnapshot] {
+        guard !windows.isEmpty else { return [] }
+        var moved: [WindowSnapshot] = []
+        // Batch the moves so the window server repaints once per switch.
         SkyLight.shared.disableUpdate()
-        for wid in windowIds {
-            guard let snap = SkyLightQuery.queryWindow(wid) else {
-                FrameLog.emit(source: .cmdHideMove, windowId: wid, result: "no-snap")
+        defer { SkyLight.shared.reenableUpdate() }
+        for snap in windows {
+            let wid = snap.windowId
+            switch parking.plan(snap, screens: screens) {
+            case .noScreen:
+                FrameLog.emit(source: .cmdHideMove, windowId: wid, pid: snap.pid, result: "no-screen")
+            case .alreadyParked:
                 continue
+            case .move(let target, let screen, let stray):
+                let wrote = AXWindowService.setFrame(
+                    target, windowId: wid, pid: snap.pid, currentHint: snap.frame
+                )
+                FrameLog.emit(source: .cmdHideMove,
+                              windowId: wid, pid: snap.pid, rect: target,
+                              tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
+                              result: wrote.rawValue,
+                              extra: (stray ? "stray " : "") + "corner from=(\(fmtCoord(snap.frame.origin.x)),"
+                                   + "\(fmtCoord(snap.frame.origin.y))) screen=\(fmtRect(screen))")
+                if wrote == .ok { moved.append(snap) }
             }
-            guard let screen = displayManager.screen(forFrame: snap.frame) else {
-                FrameLog.emit(source: .cmdHideMove, windowId: wid, pid: snap.pid,
-                              result: "no-screen")
-                continue
-            }
-            let stray = strays.contains(wid)
-            let corner = (stray ? fallbackParkOrigin(for: screen.frame, among: allScreens,
-                                                     windowSize: snap.frame.size) : nil)
-                ?? parkOrigin(for: screen.frame, among: allScreens, windowSize: snap.frame.size)
-            // Already parked: skip the AX write — this makes hide
-            // re-assertion idempotent-cheap, and the brain leans on that by
-            // re-sending the full park list on every front-app change /
-            // drift report to heal the silent bulk un-park macOS performs
-            // on hidden windows during fullscreen Space transitions.
-            // `isAlreadyParked` is a statement about every display, so it
-            // holds whichever screen `screen(forFrame:)` resolved for a
-            // frame that hangs almost entirely off its own.
-            if isAlreadyParked(snap.frame, screens: allScreens) {
-                continue
-            }
-            let target = CGRect(origin: corner, size: snap.frame.size)
-            // A window in native fullscreen is not written to. macOS
-            // refuses the move but reports one, the brain sees a hidden
-            // window that is not parked and asks again: for as long as the
-            // fullscreen Space is showing, every hidden window was
-            // re-parked a hundred times a second.
-            let wrote = AXWindowService.setFrame(
-                target,
-                windowId: wid,
-                pid: snap.pid,
-                currentHint: snap.frame
-            )
-            FrameLog.emit(source: .cmdHideMove,
-                          windowId: wid, pid: snap.pid, rect: target,
-                          tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
-                          result: wrote.rawValue,
-                          extra: (stray ? "stray " : "") + "corner from=(\(fmtCoord(snap.frame.origin.x)),"
-                               + "\(fmtCoord(snap.frame.origin.y))) "
-                               + "screen=(\(fmtCoord(screen.frame.origin.x)),"
-                               + "\(fmtCoord(screen.frame.origin.y)),"
-                               + "\(fmtCoord(screen.frame.width)),"
-                               + "\(fmtCoord(screen.frame.height)))")
-            if wrote == .ok { moved.append(wid) }
         }
-        SkyLight.shared.reenableUpdate()
         return moved
     }
 
@@ -555,8 +453,8 @@ final class CommandExecutor {
     /// on macOS 26: the window list order is unchanged afterwards).
     private func executeShowWindows(_ windowIds: [UInt32]) {
         logStderr("CMD: show-windows ids=\(windowIds)\n")
-        hidden.subtract(windowIds)
         for wid in windowIds {
+            parking.shown(wid)
             guard let snap = SkyLightQuery.queryWindow(wid) else {
                 FrameLog.emit(source: .cmdShowRaise, windowId: wid, result: "no-snap")
                 continue

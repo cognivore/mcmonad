@@ -67,23 +67,6 @@ final class DisplayManager {
         return CFUUIDCreateString(nil, cfUUID) as String
     }
 
-    /// The screen a window currently occupies, for parking it off-screen.
-    /// Prefers the screen with the largest overlap; if the window overlaps no
-    /// screen (e.g. it was already parked far off-screen by an earlier hide),
-    /// picks the one whose centre is nearest. All frames are in screen coords
-    /// (origin top-left), matching `currentScreens()`.
-    func screen(forFrame frame: CGRect) -> ScreenInfo? {
-        let screens = currentScreens()
-        guard !screens.isEmpty else { return nil }
-        if let best = screens.max(by: { overlapArea($0.frame, frame) < overlapArea($1.frame, frame) }),
-           overlapArea(best.frame, frame) > 0 {
-            return best
-        }
-        return screens.min(by: {
-            centreDistanceSquared($0.frame, frame) < centreDistanceSquared($1.frame, frame)
-        })
-    }
-
     /// Report the screens whenever they change, and whenever the active
     /// Space does. Going into and out of native fullscreen, windows are out
     /// of reach and frames and parks written to them are lost, and macOS
@@ -113,15 +96,4 @@ final class DisplayManager {
         for observer in observers { observer.center.removeObserver(observer.token) }
         observers = []
     }
-}
-
-private func overlapArea(_ a: CGRect, _ b: CGRect) -> CGFloat {
-    let i = a.intersection(b)
-    return i.isNull ? 0 : i.width * i.height
-}
-
-private func centreDistanceSquared(_ a: CGRect, _ b: CGRect) -> CGFloat {
-    let dx = a.midX - b.midX
-    let dy = a.midY - b.midY
-    return dx * dx + dy * dy
 }

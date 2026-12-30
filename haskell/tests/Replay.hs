@@ -11,7 +11,7 @@ module Replay
     , through
     , screenFrame
     , screenInfo
-    , startEmpty
+    , startEmpty, startWith
     ) where
 
 import Control.Exception (bracket)
@@ -28,6 +28,7 @@ import System.Environment (getArgs, getEnvironment, getExecutablePath)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.IO
+import System.IO.Error (tryIOError)
 import System.Posix.Temp (mkdtemp)
 import System.Process
 import System.Timeout (timeout)
@@ -70,11 +71,14 @@ isolated name replay child = do
                     (client,_) <- accept server
                     bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
                         hSetBuffering h LineBuffering
-                        replay (Brain h home)
+                        -- Let the child finish saving before an assertion
+                        -- failure tears down its temporary home.
+                        outcome <- tryIOError (replay (Brain h home))
                         -- Stop with the socket open, as during a brain-only
                         -- restart. A crash on shutdown fails the replay.
                         terminateProcess ph
-                        waitForProcess ph
+                        status <- waitForProcess ph
+                        either ioError (const (pure status)) outcome
                 unless (result == Just ExitSuccess) $ fail $
                     "The " ++ name ++ " replay expected clean shutdown within 15s, got " ++ show result
 
@@ -105,12 +109,16 @@ screenInfo = object
 -- | Answer the brain's startup handshake with one display and no windows.
 -- Returns the commands it sent on the way, oldest first.
 startEmpty :: Brain -> IO [Object]
-startEmpty brain = do
+startEmpty brain = startWith brain []
+
+-- | Answer the handshake with an existing set of windows on one display.
+startWith :: Brain -> [Value] -> IO [Object]
+startWith brain existing = do
     event brain "ready" ["protocolVersion" .= (22 :: Int)]
     screens <- command "query-screens"
     event brain "screens-changed" ["screens" .= [screenInfo]]
     asked <- command "query-windows"
-    sendMessage brain ["response" .= ("windows"::Text), "windows" .= ([]::[Value])]
+    sendMessage brain ["response" .= ("windows"::Text), "windows" .= existing]
     started <- command "set-debug-overlays"
     pure (screens ++ asked ++ started)
   where

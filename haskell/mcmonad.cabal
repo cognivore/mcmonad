@@ -114,6 +114,11 @@ test-suite focus-requests
   main-is: FocusRequests.hs
   build-depends: containers
 
+test-suite manage-hooks
+  import: replay
+  type: exitcode-stdio-1.0
+  main-is: ManageHooks.hs
+
 test-suite native-floats
   import: replay
   type: exitcode-stdio-1.0

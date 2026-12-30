@@ -8,6 +8,7 @@ module MCMonad.Runtime.Lifecycle
     ) where
 
 import Control.Applicative ((<|>))
+import Control.Exception (evaluate)
 import Control.Monad (forM_, guard, unless, when)
 import Data.Int (Int32)
 import Data.List (sortBy)
@@ -99,47 +100,48 @@ windowRef wi = WindowRef (wiWindowId wi) (wiPid wi)
 -- | Route a replacement after the hook, so a first-placement rule cannot
 -- undo a later workspace choice made by the user.
 manage :: WindowInfo -> ManageHook -> M ()
-manage wi hook = do
-    let wr = windowRef wi
-    ws <- gets windowset
-    unless (W.member wr ws) $ do
-        Endo transform <- userCodeDef (Endo id) (runManageHook hook wi)
-        now <- io getCurrentTime
-        origins <- gets unmanagedOrigin
-        let allTags = map W.tag (W.workspaces ws)
-            originTag = chooseOriginTag now allTags (wiPid wi) origins
-            finalWs = placeManaged wr originTag transform ws
-        modify $ \s -> s
-            { windowMetadata  = M.insert wr (metadataFromInfo wi) (windowMetadata s)
-            , unmanagedOrigin = M.delete (wiPid wi) (unmanagedOrigin s)
-            }
-        recordIfIgnored wr finalWs
-        windows (const finalWs)
-        -- A window routed directly to a hidden workspace never enters the
-        -- visible set, so the display plan cannot infer it needs parking.
-        forM_ originTag $ \_ -> reassertHiddenWindows
+manage = manageWith Live
 
 -- | Batch the initial enumeration without a relayout or replacement routing.
 manageSilent :: WindowInfo -> ManageHook -> M ()
-manageSilent wi hook = do
+manageSilent = manageWith Initial
+
+data Arrival = Initial | Live
+
+manageWith :: Arrival -> WindowInfo -> ManageHook -> M ()
+manageWith arrival wi hook = do
     let wr = windowRef wi
     ws <- gets windowset
     unless (W.member wr ws) $ do
-        Endo transform <- userCodeDef (Endo id) (runManageHook hook wi)
-        let finalWs = placeManaged wr Nothing transform ws
+        -- A hook can succeed and return an Endo that throws. Demand its
+        -- placement while catchM can still discard the hook's state changes.
+        let place (Endo transform) = do
+                origin <- replacementOrigin ws
+                let placed = placeManaged wr origin transform ws
+                present <- io $ evaluate (W.member wr placed)
+                pure (origin, placed, present)
+        (origin, placed, present) <- catchM (runManageHook hook wi >>= place) (place mempty)
         modify $ \s -> s
-            { windowset = finalWs
-            , windowMetadata = M.insert wr (metadataFromInfo wi) (windowMetadata s)
-            }
-        recordIfIgnored wr finalWs
-
--- Record an ignored window before publishing the first snapshot. The query
--- service infers its workspace from the display where it currently sits.
-recordIfIgnored :: WindowRef -> WindowSet -> M ()
-recordIfIgnored wr finalWs =
-    unless (W.member wr finalWs) $ do
-        modify $ \s -> s { ignoredWindows = S.insert wr (ignoredWindows s) }
-        io $ logTS $ "IGNORED: added " ++ show wr
+            { windowMetadata = M.insert wr (metadataFromInfo wi) (windowMetadata s) }
+        -- The first snapshot must include deliberately ignored windows.
+        unless present $ do
+            modify $ \s -> s { ignoredWindows = S.insert wr (ignoredWindows s) }
+            io $ logTS $ "IGNORED: added " ++ show wr
+        case arrival of
+            Initial -> modify $ \s -> s { windowset = placed }
+            Live -> do
+                modify $ \s -> s { unmanagedOrigin = M.delete (wiPid wi) (unmanagedOrigin s) }
+                windows (const placed)
+                -- A window routed directly to a hidden workspace never
+                -- enters the visible set, so the plan cannot infer its park.
+                forM_ origin $ \_ -> reassertHiddenWindows
+  where
+    replacementOrigin ws = case arrival of
+        Initial -> pure Nothing
+        Live -> do
+            now <- io getCurrentTime
+            origins <- gets unmanagedOrigin
+            pure (chooseOriginTag now (map W.tag (W.workspaces ws)) (wiPid wi) origins)
 
 -- | A pending restore takes priority over an exact reclaim. Consume both
 -- records on the first offer. Fall back to normal management if the

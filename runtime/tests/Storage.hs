@@ -18,22 +18,27 @@ import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.IO (readFile')
 import qualified System.Posix.Files as Posix
 import System.Posix.Temp (mkdtemp)
+import Text.Read (readMaybe)
 
 import "mcmonad-runtime" MCMonad.Core
     ( Rectangle(..), ScreenDetail(..), ScreenId(..), StateSnapshot(..), Timer(..), WindowRef(..) )
 import "mcmonad-runtime" MCMonad.Persistence
 import "mcmonad-runtime" MCMonad.Runtime.Config (layoutHook, minimalConfig)
 import "mcmonad-runtime" MCMonad.Runtime.Operations
-    ( getStateFile, keepStateCopy, loadExtrasIO, loadStateIO, saveStateIO )
+    ( getStateFile, keepStateCopy, loadExtrasIO, loadStateIO, pidAlive, saveStateIO )
 import qualified MCMonad.Runtime.Action as Action
 
 main :: IO ()
 main = bracket (Posix.setFileCreationMask 0) Posix.setFileCreationMask $ \_ -> do
     isolated compatibility
+    isolated pendingIdentity
+    forM_ [0, -1, -42, minBound] $ \pid ->
+        pidAlive pid >>= expect "a process group cannot be a window owner" False
+    mapM_ (isolated . reject) broken
     isolated recovery
     isolated refusal
     isolated failedSave
-    putStrLn "Private snapshots, v3/v4 restore, recovery copies and failure handling passed."
+    putStrLn "Private snapshots, v3/v4 restore, identity and timer checks, and recovery copies passed."
 
 -- Check the public path resolver before any operation that can write.
 isolated :: (FilePath -> IO ()) -> IO ()
@@ -99,6 +104,77 @@ compatibility sf = do
     LBS.readFile (ef ++ ".prev") >>= expect "rolling extras" (encodeExtras extras)
     mapM_ private [sf, ef, sf ++ ".prev", ef ++ ".prev"]
     readFile' canary >>= expect "old temporary symlink target" "unchanged"
+
+-- A live window can reuse a pending window's number under a new process.
+-- Exercise the writer's actual pending merge, then read its output back.
+pendingIdentity :: FilePath -> IO ()
+pendingIdentity sf = do
+    let old = WindowRef 22 41
+        live = WindowRef 22 42
+        previous = saved { ssStacks = [("1", Just (SerStack old [] []))] }
+        ws = serialToWindowSet () ["1"] [(S 0, SD (Rectangle 0 0 800 600))] previous
+        (_, pending) = partitionPending mempty ws
+        merged = saved { ssStacks = [("1", Just (SerStack old [] [live]))] }
+    saveStateIO snapshot { snPending = pending }
+    loadStateIO >>= expect "reused window ID with pending predecessor" (Just merged)
+
+    -- A stale current tag, unplugged displays, shared screen hints and
+    -- orphaned floating entries are handled by the workspace rebuilder.
+    let legacy = merged
+            { ssVersion = 3, ssCurrentTag = "removed"
+            , ssStacks = ssStacks merged ++ [("2", Just (SerStack (WindowRef 23 42) [] []))]
+            , ssFloating = [(WindowRef 33 43, (-1,0,1,1))]
+            , ssAffinity = [("1", 0), ("1", 0), ("2", 0), ("removed", 0), ("disconnected", 7)]
+            , ssTimers = [Timer 2 "" 0 "removed" Nothing, Timer 5 "" 1 "1" (Just 0.5)]
+            }
+    writeFile sf (show legacy)
+    loadStateIO >>= expect "stale hints, expired timers and gaps in issued IDs" (Just legacy)
+
+broken :: [(String, SerialState WindowRef)]
+broken =
+    [ ("duplicate workspace", saved { ssStacks = ssStacks saved ++ [("1", Nothing)] })
+    , ("one stack on two screens", saved { ssAffinity = [("1", 0), ("1", 1)] })
+    , ("duplicate window across workspaces", saved
+        { ssVersion = 3, ssStacks = ssStacks saved ++ [("2", Just (SerStack other [] [w]))] })
+    , ("duplicate in one zipper", stack (SerStack w [other] [other]))
+    , ("zero owner", stack (SerStack w [WindowRef 23 0] []))
+    , ("negative owner", stack (SerStack w [] [WindowRef 23 (-42)]))
+    , ("null window ID", stack (SerStack (WindowRef 0 42) [] []))
+    , ("duplicate timer ID", saved { ssTimers = [timer, timer] })
+    , ("reused timer ID", saved { ssNextTimerId = tmId timer })
+    , ("nonpositive timer ID", timers [timer { tmId = 0 }])
+    , ("nonpositive next timer ID", saved { ssTimers = [], ssNextTimerId = 0 })
+    , ("nonfinite deadline", timers [timer { tmFireAt = 0/0 }])
+    , ("nonfinite duration", timers [timer { tmDurationSec = Just (1/0) }])
+    , ("finite duration outside countdown range", timers [timer { tmDurationSec = Just 1e100 }])
+    ]
+  where
+    w = WindowRef 22 42
+    other = WindowRef 23 42
+    stack z = saved { ssStacks = [("1", Just z)] }
+    timer = Timer 5 "synthetic" 2000000000 "1" Nothing
+    timers ts = saved { ssTimers = ts }
+
+-- No semantically rejected bytes may replace either last good checkpoint.
+-- Keep both originals for recovery, including their exact whitespace.
+reject :: (String, SerialState WindowRef) -> FilePath -> IO ()
+reject (label, bad) sf = do
+    let ef = sf ++ ".extras"
+        original = show bad ++ " \n"
+    case readMaybe original :: Maybe (SerialState WindowRef) of
+        Nothing -> fail (label ++ " must parse before semantic admission")
+        Just _ -> pure ()
+    writeFile (sf ++ ".prev") (show saved)
+    writeFile (ef ++ ".prev") "previous extras"
+    writeFile sf original
+    LBS.writeFile ef (encodeExtras noExtras)
+    loadStateIO >>= expect label Nothing
+    readFile' (sf ++ ".prev") >>= expect "retained checkpoint" (show saved)
+    readFile' (ef ++ ".prev") >>= expect "retained extras checkpoint" "previous extras"
+    readFile' (sf ++ ".bak") >>= expect "state recovery bytes" original
+    LBS.readFile (ef ++ ".bak") >>= expect "extras recovery bytes" (encodeExtras noExtras)
+    mapM_ private [sf ++ ".bak", ef ++ ".bak"]
+    mapM_ (\path -> doesPathExist path >>= expect "bad snapshot set aside" False) [sf, ef]
 
 -- Each retained copy has the original bytes, including invalid encodings.
 recovery :: FilePath -> IO ()

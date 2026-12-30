@@ -10,12 +10,14 @@ module MCMonad.Runtime.StateFile
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (ArithException(RatioZeroDenominator), Exception, IOException,
-                          SomeAsyncException, SomeException, catch, evaluate, fromException,
+                          SomeAsyncException, SomeException, catch, catchJust, evaluate, fromException,
                           mask, throwIO, try, tryJust)
-import Control.Monad (guard, void, when)
+import Control.Monad (guard, unless, void, when)
+import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
+import Data.Foldable (toList)
 import Data.Int (Int32)
 import qualified Data.Set as S
 import qualified Data.Text as Text
@@ -257,12 +259,36 @@ checkpoint path bytes = storing Preserve $
   where
     prev = path ++ ".prev"
 
-quarantine :: FilePath -> BS.ByteString -> IO ()
-quarantine path bytes = storing Preserve $ do
+data Rejection
+    = BadEncoding | BadRecord | UnknownVersion Int | BadFraction
+    | RepeatedTag | ConflictingScreens | RepeatedWindow | NullWindow | InvalidOwner
+    | RepeatedTimer | InvalidSequence | InvalidTime
+    | OrphanedExtras | BadExtras
+
+-- A diagnosis may identify the broken relation, never user-authored
+-- workspace names, timer labels, paths or decoder excerpts.
+explain :: Rejection -> String
+explain BadEncoding = "The snapshot is not UTF-8."
+explain BadRecord = "The snapshot is incomplete or malformed."
+explain (UnknownVersion v) = "Snapshot version " ++ show v ++ " is unsupported."
+explain BadFraction = "A floating coordinate has a zero denominator."
+explain RepeatedTag = "A workspace has more than one saved stack."
+explain ConflictingScreens = "A saved workspace is assigned to multiple displays."
+explain RepeatedWindow = "The same window and owner occupy multiple stack positions."
+explain NullWindow = "A stack contains the null window ID."
+explain InvalidOwner = "A saved window needs a positive process ID to check its owner."
+explain RepeatedTimer = "Multiple running timers share the same ID."
+explain InvalidSequence = "Timer IDs must be positive and precede the next ID."
+explain InvalidTime = "A timer deadline or interval cannot be rendered as a countdown."
+explain OrphanedExtras = "There is no usable main snapshot for the extras."
+explain BadExtras = "The extras are malformed or use an unsupported version."
+
+quarantine :: FilePath -> BS.ByteString -> Rejection -> IO ()
+quarantine path bytes reason = storing Preserve $ do
     name <- preserve (path ++ ".bak") bytes
     removeFile path
     report $ "Cannot restore " ++ takeFileName path
-        ++ ". Starting without it. The original bytes are in " ++ name ++ "."
+        ++ ". " ++ explain reason ++ " Starting without it. The original bytes are in " ++ name ++ "."
 
 loadExtrasIO :: IO StateExtras
 loadExtrasIO = loadExtrasFor Desktop
@@ -275,7 +301,7 @@ loadExtrasFor profile = exclusive $ storing Restore $ do
         Nothing -> pure noExtras
         Just bytes -> case decodeExtras (LBS.fromStrict bytes) of
             Right extras -> checkpoint ef bytes >> pure extras
-            Left _ -> quarantine ef bytes >> pure noExtras
+            Left _ -> quarantine ef bytes BadExtras >> pure noExtras
 
 -- | Keep the exact bytes before restoring or starting afresh. The launcher
 -- skips loadExtrasIO when the main file is missing or unusable, so protect
@@ -287,28 +313,60 @@ loadStateIO = loadStateFor Desktop
 loadStateFor :: Profile -> IO (Maybe (SerialState WindowRef))
 loadStateFor profile = exclusive $ storing Restore $ do
     sf <- stateFile profile
+    let ef = extrasFileFor sf
+        orphan = readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
     saved <- readSaved sf
-    parsed <- maybe (pure Nothing) parse saved
-    case (saved, parsed) of
-        (Just bytes, Just state) -> checkpoint sf bytes >> pure (Just state)
-        _ -> do
-            let ef = extrasFileFor sf
-            readSaved ef >>= mapM_ (quarantine ef)
-            mapM_ (quarantine sf) saved
-            pure Nothing
+    case saved of
+        Nothing -> orphan >> pure Nothing
+        Just bytes -> do
+            parsed <- parseSnapshot bytes
+            case parsed of
+                Right state -> checkpoint sf bytes >> pure (Just state)
+                Left reason -> orphan >> quarantine sf bytes reason >> pure Nothing
+
+-- Check the raw zippers before rebuilding maps or removing absent windows.
+-- Pending placements share the file with live ones. A reused window number
+-- with a different owner is a distinct identity until live enumeration.
+parseSnapshot :: BS.ByteString -> IO (Either Rejection (SerialState WindowRef))
+parseSnapshot bytes = catchJust (guard . (== RatioZeroDenominator))
+    (evaluate decoded) (const (pure (Left BadFraction)))
   where
-    -- Read Rational can defer a zero-denominator exception until a later
-    -- layout pass. Force those coordinates before accepting the checkpoint.
-    parse bytes = do
-        result <- tryJust (guard . (== RatioZeroDenominator)) (evaluate decoded)
-        pure (either (const Nothing) id result)
+    decoded = do
+        text <- first (const BadEncoding) (Text.decodeUtf8' bytes)
+        state <- maybe (Left BadRecord) Right (readMaybe (Text.unpack text))
+        let version = ssVersion state
+            tags = S.fromList (map fst (ssStacks state))
+            refs = [w | (_, Just z) <- ssStacks state, w <- toList z]
+            ids = map tmId (ssTimers state)
+            next = ssNextTimerId state
+        unless (version `elem` [3, persistenceVersion]) (Left (UnknownVersion version))
+        unless (S.size tags == length (ssStacks state)) (Left RepeatedTag)
+        -- Distinct tags can remember the same screen. One saved stack on
+        -- two screens would duplicate all its windows during reconstruction.
+        let hints = S.fromList [h | h@(tag, _) <- ssAffinity state, S.member tag tags]
+        unless (S.size (S.map fst hints) == S.size hints) (Left ConflictingScreens)
+        when (any ((== 0) . wrWindowId) refs) (Left NullWindow)
+        when (any ((<= 0) . wrPid) refs) (Left InvalidOwner)
+        unique RepeatedWindow refs
+        unique RepeatedTimer ids
+        unless (next > 0 && all (\n -> n > 0 && n < next) ids) (Left InvalidSequence)
+        unless (all validTimer (ssTimers state)) (Left InvalidTime)
+        -- Old saves can contain stale affinities and orphan floats. The
+        -- rebuilder prunes those, but Read Rational can defer division by zero.
+        let forceRect (_, (x,y,w,h)) rest = x `seq` y `seq` w `seq` h `seq` rest
+        foldr forceRect () (ssFloating state) `seq` pure state
+
+    unique reason = go S.empty
       where
-        decoded = do
-            text <- either (const Nothing) Just (Text.decodeUtf8' bytes)
-            state <- readMaybe (Text.unpack text)
-            guard (ssVersion state `elem` [3, persistenceVersion])
-            let forceRect (_, (x,y,w,h)) rest = x `seq` y `seq` w `seq` h `seq` rest
-            foldr forceRect () (ssFloating state) `seq` pure state
+        go _ [] = Right ()
+        go seen (x:xs)
+            | S.member x seen = Left reason
+            | otherwise = go (S.insert x seen) xs
+
+    -- Swift rounds remaining seconds up to a signed Int. Expired deadlines
+    -- are valid and pre-Peek records have no interval.
+    validTimer t = renderable (tmFireAt t) && all renderable (tmDurationSec t)
+    renderable n = not (isInfinite n || isNaN n) && ceiling n <= toInteger (maxBound :: Int)
 
 -- | Is a process with this pid still running?
 --
@@ -318,8 +376,10 @@ loadStateFor profile = exclusive $ storing Restore $ do
 -- means nothing either way and the window stays pending. POSIX
 -- @kill(2)@ with the null signal — the same portable process-table
 -- access 'spawn' and 'restart' already rely on, not a macOS API.
--- @EPERM@ is "exists, not ours": alive.
+-- Permission denied still means the process exists. Zero and negative
+-- selectors address groups or sets of processes and are never probed.
 pidAlive :: Int32 -> IO Bool
+pidAlive pid | pid <= 0 = pure False
 pidAlive pid =
     (signalProcess nullSignal (fromIntegral pid) >> return True)
         `catch` \e -> return (isPermissionError (e :: IOException))

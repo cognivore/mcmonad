@@ -52,7 +52,9 @@ For a smaller edit, run `nix build .#mcmonad-kernel` or
 desktop and, on Darwin, both Swift servers and awake. The
 [macOS workflow](.github/workflows/macos.yml) shows the separate
 supervisor, installation and rollback tests. Its installer test needs
-both built pairs and explicitly includes the slow test.
+both built pairs and explicitly includes the slow test. The
+[release guide](docs/release.md) covers Installer packages, signing
+and the difference between a local proof and a distributable build.
 
 The kernel's finite model compares complete edits on a bounded
 two-window desktop and checks layout answers on two displays. QuickCheck
@@ -83,6 +85,24 @@ workspace control and both failed and successful config edits.
 The harness stops and removes its named clone. For an unattended test,
 `--guest-password-stdin` accepts the disposable fixture's password on
 a pipe. Keep personal credentials out of the harness.
+
+### Test an upgrade
+
+Use two builds of the same profile, with different signed core executables
+and a shared signing identity. Only the old build receives Accessibility.
+Pass the replacement app directory for Finder, or a trusted flat package
+for macOS Installer. The package runs inside the disposable guest.
+
+```console
+nix develop -c rust-script tests/tart/smoke.rs new/Applications --minimal --upgrade-from old/Applications
+nix develop -c rust-script tests/tart/smoke.rs desktop.pkg --upgrade-from previous/Applications --ghostty
+```
+
+The second command copies the host's `/Applications/Ghostty.app` into
+the clone, presses Option-Shift-Return and checks the new terminal's
+actual frame, focus and parking. Omit `--ghostty` to use only built-in
+Mac applications. Both commands verify that launchd, the Swift core and
+the Haskell program have moved to the installed files.
 
 ## Vendored and upstream inputs
 

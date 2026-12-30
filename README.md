@@ -30,24 +30,34 @@ Use the desktop build to keep an existing `mcmonad.hs`.
 
 ## Start on macOS
 
-The tested release target is Apple Silicon on macOS Tahoe. From this
-checkout, build the pair you want.
+McMonad is tested on Apple Silicon with macOS Tahoe. Use one installation
+method per login.
 
-```console
-nix build .#mcmonad-app-minimal
-```
+**Mac Installer.** For a versioned release with a signed `.pkg`, choose
+the desktop or minimal package. Run it and open **McMonad** in Applications.
+Allow **MCMonadCore** under System Settings → Privacy & Security →
+Accessibility on first use. The package installs both apps together.
+To update, run the new package. Open McMonad once when moving from an
+older launcher. Later updates are detected automatically.
 
-For the desktop, use `nix build .#mcmonad-app`. Copy **both**
-`MCMonad.app` and `MCMonadCore.app` from `result/Applications` to the
-same Applications folder. A release ZIP contains the same two siblings.
-Open **MCMonad.app**. The launcher installs a per-user login job.
-Grant Accessibility to **MCMonadCore.app** in System Settings under
-Privacy & Security. Keep the two apps from the same build together.
+**Home Manager.** Import `mcmonad.homeManagerModules.default`, set
+`services.mcmonad.enable = true;` and [choose a signing identity](docs/configuring.md#home-manager).
+Update the flake input and switch normally. Home Manager owns both apps
+in `~/Applications` and their login job.
 
-If you use Home Manager, import `mcmonad.homeManagerModules.default`
-and set `services.mcmonad.enable = true;`. It installs the desktop pair
-and manages the login job. The [configuration guide](docs/configuring.md)
-also shows the minimal package, how to change a layout and how to go back.
+**Building locally.** Use `nix build .#mcmonad-installer --out-link desktop.pkg`
+or `nix build .#mcmonad-installer-minimal --out-link minimal.pkg`. These
+local packages have unsigned wrappers. The app builds and development ZIPs
+use ad-hoc signatures. Switching from one to a signed release, or changing
+the ad-hoc build, can require a new Accessibility grant.
+
+For a ZIP or the output of `nix build .#mcmonad-app` or
+`nix build .#mcmonad-app-minimal`, copy **MCMonad.app** and **MCMonadCore.app**
+from the same build into Applications and open **McMonad**. Nix puts the
+two apps under `result/Applications`.
+
+The [configuration guide](docs/configuring.md) covers both profiles,
+changing the layout and restoring a previous setup.
 
 ## At the keyboard
 

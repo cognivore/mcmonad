@@ -41,10 +41,22 @@ services.mcmonad = {
 };
 ```
 
-Both profiles install a matched pair in `~/Applications`. For a stable
-signing identity across upgrades, set `services.mcmonad.signingIdentity`
-to a local Apple Development identity. Check the results with
-`security find-identity -v -p codesigning` on the Mac that will run it.
+Both profiles install a matched pair in `~/Applications`. Use
+`security find-identity -v -p codesigning` on the Mac that will run them.
+Set `services.mcmonad.signingIdentity` to the fingerprint of your signing
+certificate. Keep the same identity on upgrades. Switching from Apple
+Development to Developer ID can require a new Accessibility grant,
+even for the same team. If you leave the setting unset, McMonad looks
+for a local `MCMonad` certificate and otherwise keeps the build's original
+signatures. Ad-hoc builds can lose their grant when the code changes.
+
+A repeated switch verifies both signatures and leaves matching apps in
+place. The desktop still compiles and checks your configuration. It keeps
+the current executable when the new program is byte-for-byte identical
+and the old file is private. Changing the package or signer installs a
+new pair. Changing a managed configuration can restart the job without
+replacing either app. Use the [recovery guide](../TROUBLESHOOTING_WITH_NIX.md)
+if new windows stop tiling after a switch.
 
 ## Standalone desktop
 

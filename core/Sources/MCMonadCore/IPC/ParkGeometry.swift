@@ -15,7 +15,7 @@ let parkSliver: CGFloat = 2
 /// display and not about one corner: a park on a screen with neighbours
 /// on both sides leaves a one-point row on the neighbour too, and that is
 /// still a park. The brain applies the same rule
-/// (`MCMonad.Operations.frameIsParked`); the two must agree, because the
+/// (`MCMonad.Kernel.Geometry.frameIsParked`). The two must agree because the
 /// brain decides when to re-send a park and the core decides whether a
 /// re-sent park still needs a write.
 func isAlreadyParked(_ frame: CGRect, screens: [ScreenInfo]) -> Bool {
@@ -47,7 +47,7 @@ func isAlreadyParked(_ frame: CGRect, screens: [ScreenInfo]) -> Bool {
 ///   3. a bottom corner of another display that shows nothing elsewhere,
 ///      nearest first, for a screen boxed in so tightly that its own
 ///      corners would put the window in full view on a neighbour;
-///   4. the own bottom-right corner.
+///   4. the rightmost edge if overlapping displays share all the other corners.
 /// Computed fresh on every call: displays come and go.
 func parkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], windowSize: CGSize) -> CGPoint {
     func target(_ origin: CGPoint) -> CGRect { CGRect(origin: origin, size: windowSize) }
@@ -69,7 +69,11 @@ func parkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], windowSize: 
     for other in others {
         if let clean = corners(other).first(where: { showsOnlyOn(other, $0) }) { return clean }
     }
-    return own[0]
+    // At most one point remains on any display, even after a vertical clamp.
+    let rightmost = allScreens.reduce(screen) { edge, other in
+        other.frame.maxX > edge.maxX ? other.frame : edge
+    }
+    return bottomRight(of: rightmost)
 }
 
 /// Where to put a window that did not stay at its `parkOrigin`: the nearest
@@ -87,8 +91,12 @@ func fallbackParkOrigin(for screen: CGRect, among allScreens: [ScreenInfo], wind
     }.first
 }
 
+private func bottomRight(of s: CGRect) -> CGPoint {
+    CGPoint(x: s.maxX - 1, y: s.maxY - 1)
+}
+
 private func bottomCorners(of s: CGRect, windowSize: CGSize) -> [CGPoint] {
-    [CGPoint(x: s.maxX - 1, y: s.maxY - 1),
+    [bottomRight(of: s),
      CGPoint(x: s.minX - (windowSize.width - 1), y: s.maxY - 1)]
 }
 

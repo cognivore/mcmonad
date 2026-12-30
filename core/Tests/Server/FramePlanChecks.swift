@@ -42,6 +42,27 @@ enum FramePlanChecks {
         #expect(screen(951, 900) == 1)
     }
 
+    @Test static func overlappingDisplaysStillOfferAParkingCorner() {
+        // The lower displays share both bottom corners. Neither corner
+        // of the top display is safe, even before any vertical clamp.
+        let screens = [
+            CGRect(x: 100, y: 0, width: 800, height: 600),
+            CGRect(x: 0, y: 600, width: 1000, height: 800),
+            CGRect(x: 0, y: 620, width: 1000, height: 780)
+        ].enumerated().map { id, frame in
+            ScreenInfo(screenId: id, frame: frame, uuid: "u\(id)", name: "s\(id)", role: .primary)
+        }
+        let window = snapshot(CGRect(x: 150, y: 50, width: 400, height: 300))
+        let parking = Parking()
+        guard case let .move(target, _, _) = parking.plan(window, screens: screens) else {
+            Issue.record("A visible window needs a parking target.")
+            return
+        }
+        #expect(target.size == window.frame.size)
+        #expect(parking.plan(snapshot(target), screens: screens) == .alreadyParked)
+        #expect(isAlreadyParked(target.offsetBy(dx: 0, dy: -250), screens: screens))
+    }
+
     @Test static func stageBeforeMovingEvenWhenGrowing() throws {
         let tile = CGRect(x: 700.25, y: 10.5, width: 299.75, height: 600)
         let grow = CGRect(x: 1200.5, y: 40, width: 400, height: 300)

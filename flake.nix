@@ -33,7 +33,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         hsPkgs = pkgs.haskellPackages;
-        brain = import ./nix/haskell.nix { inherit pkgs inputs; };
+        brain = self.lib.haskellFor hsPkgs;
         darwin = pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin;
         pair = name: haskell: swift:
           if pkgs.stdenv.isDarwin
@@ -104,6 +104,8 @@
         };
       }
     ) // {
+      # Downstream Cabal projects can use their own GHC and package set.
+      lib.haskellFor = import ./nix/haskell.nix { inherit inputs; };
       homeManagerModules.default = import ./nix/home-manager.nix self;
     };
 }

@@ -1,7 +1,6 @@
 # Use one compiler and the same xmonad throughout, including recompiled configs.
-{ pkgs, inputs }:
+{ inputs }: { callCabal2nix, ghcWithPackages, ... }:
 let
-  inherit (pkgs.haskellPackages) callCabal2nix ghcWithPackages;
   mcmonad-kernel = callCabal2nix "mcmonad-kernel" ../kernel { };
   mcmonad-runtime = callCabal2nix "mcmonad-runtime" ../runtime { inherit mcmonad-kernel; };
 

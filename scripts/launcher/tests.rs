@@ -1,5 +1,8 @@
+use super::logs::rotate_one;
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::fs;
+use std::process::Stdio;
 
 struct Fixture(PathBuf);
 
@@ -64,12 +67,50 @@ fn missing_oversized_and_invalid_protocol_stamps_reject_custom_binaries() {
     let fixture = Fixture::new("stamp");
     let path = fixture.0.join("stamp");
     assert!(number(&path).is_err());
-    for text in ["", " ", "1 9", "NaN", "+19", "-1", "0", "4294967296", &"9".repeat(65)] {
+    for text in [
+        "",
+        " ",
+        "1 9",
+        "019",
+        " 19",
+        "19 \n",
+        "19\n\n",
+        "NaN",
+        "+19",
+        "-1",
+        "0",
+        "4294967296",
+        &"9".repeat(65),
+    ] {
         write(&path, text);
         assert!(number(&path).is_err(), "stamp accepted: {text:?}");
     }
-    write(&path, "  19\t\n");
+    write(&path, "19\n");
     assert_eq!(number(&path).unwrap(), 19);
+}
+
+#[test]
+fn launches_wait_for_a_complete_application_and_configuration() {
+    let fixture = Fixture::new("publication");
+    let app = fixture.app();
+    let dir = fixture.0.join(".config/mcmonad");
+    fs::create_dir_all(&dir).unwrap();
+    let update = File::open(&fixture.0).unwrap();
+    update.try_lock().unwrap();
+    assert!(app.installation().is_err());
+    drop(update);
+    let installed = app.installation().unwrap();
+    assert!(File::open(&fixture.0).unwrap().try_lock().is_err());
+    drop(installed);
+    let writer = append(&dir.join(".recompile.lock")).unwrap();
+    writer.try_lock().unwrap();
+    assert!(app.configuration(false).is_err());
+    assert!(app.configuration(true).unwrap().is_none());
+    drop(writer);
+    let stamp = app.configuration(false).unwrap().unwrap();
+    assert!(append(&dir.join(".recompile.lock")).unwrap().try_lock().is_err());
+    drop(stamp);
+    append(&dir.join(".recompile.lock")).unwrap().try_lock().unwrap();
 }
 
 #[test]

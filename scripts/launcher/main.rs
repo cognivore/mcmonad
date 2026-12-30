@@ -3,12 +3,11 @@
 //! Build with rustc --edition=2021 and test with rust-script --test main.rs.
 
 use std::env;
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -35,6 +34,11 @@ macro_rules! log {
     }};
 }
 
+mod agent;
+mod darwin;
+mod logs;
+use logs::rotate;
+
 fn path_var(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
@@ -53,8 +57,8 @@ fn number(path: &Path) -> io::Result<u32> {
     }
     let mut text = String::new();
     file.take(65).read_to_string(&mut text)?;
-    let digits = text.trim();
-    if text.len() <= 64 && digits.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = text.strip_suffix('\n').unwrap_or(&text);
+    if text.len() <= 64 && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(n @ 1..) = digits.parse() {
             return Ok(n);
         }
@@ -70,6 +74,34 @@ struct App {
 }
 
 impl App {
+    // Activation swaps the pair in this directory and recompiles before
+    // releasing it. A relaunch waits until both halves agree again.
+    fn installation(&self) -> io::Result<File> {
+        let dir = self
+            .contents
+            .ancestors()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("Expected an application with a parent directory"))?;
+        let handle = File::open(dir)?;
+        handle.try_lock_shared()?;
+        Ok(handle)
+    }
+
+    // Hold a shared lock from reading the stamp through spawn. A custom
+    // compiler makes the executable and stamp visible in two renames.
+    fn configuration(&self, minimal: bool) -> io::Result<Option<File>> {
+        let dir = self.home.join(".config/mcmonad");
+        if minimal || !dir.try_exists()? {
+            return Ok(None);
+        }
+        let file = private_file().create(true).read(true).write(true).open(dir.join(".recompile.lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("The configuration lock must be a regular file"));
+        }
+        file.try_lock_shared()?;
+        Ok(Some(file))
+    }
+
     // Reconsider Mod-q's output every time the brain restarts. Minimal
     // bundles must be isolated even when launched from a full user's shell.
     fn brain(&self, minimal: bool) -> io::Result<Command> {
@@ -117,59 +149,6 @@ fn append(path: &Path) -> io::Result<File> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Logs and locks require regular files"));
     }
     Ok(file)
-}
-
-fn rotate_one(dir: &Path, name: &str, keep: u32) -> io::Result<()> {
-    let file = dir.join(name);
-    if !file.try_exists()? {
-        return Ok(());
-    }
-    let source = private_file().read(true).write(true).open(file)?;
-    // Enumerate only generations that exist. A large retention setting
-    // cannot make startup probe billions of missing files.
-    let mut generations = Vec::new();
-    let prefix = format!("{name}.");
-    for entry in fs::read_dir(dir)? {
-        let base = entry?.file_name();
-        let Some(suffix) = base.to_str().and_then(|s| s.strip_prefix(&prefix)) else {
-            continue;
-        };
-        if let Ok(n @ 1..) = suffix.parse::<u32>() {
-            if suffix == n.to_string() {
-                generations.push(n);
-            }
-        }
-    }
-    generations.sort_unstable();
-    for n in generations.into_iter().rev() {
-        let old = dir.join(format!("{name}.{n}"));
-        if n >= keep {
-            fs::remove_file(old)?;
-        } else {
-            fs::rename(old, dir.join(format!("{name}.{}", n + 1)))?;
-        }
-    }
-
-    // All three writers hold append descriptors across midnight. Preserve
-    // their inode and truncate it only after a successful copy.
-    let mut dest = private_file().write(true).create_new(true).open(dir.join(format!("{name}.1")))?;
-    io::copy(&mut (&source).take(source.metadata()?.len()), &mut dest)?;
-    source.set_len(0)
-}
-
-fn rotate(dir: &Path, today: &str, keep: u32) -> io::Result<()> {
-    let marker = dir.join(".mcmonad-logrotate-day");
-    if marker.try_exists()? && number(&marker).is_ok_and(|day| day.to_string() == today) {
-        return Ok(());
-    }
-    // Claim the day before shifting any history. A partial rotation must
-    // not age the other logs again on every retry or launchd restart.
-    writeln!(private_file().write(true).create(true).truncate(true).open(marker)?, "{today}")?;
-    for name in [CORE_LOG, BRAIN_LOG, LAUNCHER_LOG] {
-        rotate_one(dir, name, keep)?;
-    }
-    log!("Rotated logs for {today} (retaining {keep} day(s))");
-    Ok(())
 }
 
 // Both slots are ordinary children. For the core the child is /usr/bin/open
@@ -323,7 +302,8 @@ impl App {
             Err(TryLockError::Error(e)) => return Err(e),
         }
         darwin::listen()?;
-        let app = path_var("MCMONAD_CORE_APP").unwrap_or_else(|| self.contents.join("../../MCMonadCore.app"));
+        let app =
+            path_var("MCMONAD_CORE_APP").unwrap_or_else(|| self.contents.join("../../MCMonadCore.app"));
         let minimal = self.contents.join("Resources/minimal").try_exists()?;
         let core_log = logs.join(CORE_LOG);
         let keep = match env::var("MCMONAD_LOG_RETAIN_DAYS").unwrap_or_default().as_str() {
@@ -347,6 +327,7 @@ impl App {
                 next_rotation = Instant::now() + Duration::from_secs(60);
             }
             core.ensure(Instant::now(), || {
+                let _installed = self.installation()?;
                 identity = None;
                 let bundle = app.canonicalize()?;
                 executable_path = bundle.join(CORE_EXE);
@@ -365,6 +346,8 @@ impl App {
                     .spawn()
             });
             brain.ensure(Instant::now(), || {
+                let _installed = self.installation()?;
+                let _configured = self.configuration(minimal)?;
                 let file = append(&logs.join(BRAIN_LOG))?;
                 self.brain(minimal)?.stdout(file.try_clone()?).stderr(file).spawn()
             });
@@ -393,116 +376,6 @@ impl App {
     }
 }
 
-fn xml(path: &Path) -> io::Result<String> {
-    let text = path
-        .to_str()
-        .filter(|s| s.chars().all(|c| !c.is_control()))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launchd needs a valid XML path"))?;
-    Ok(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
-}
-
-fn plist(launcher: &Path, log: &Path) -> io::Result<String> {
-    let launcher = xml(launcher)?;
-    let log = xml(log)?;
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-    <key>Label</key><string>{AGENT}</string>
-    <key>ProgramArguments</key>
-    <array><string>{launcher}</string><string>--daemon</string></array>
-    <key>KeepAlive</key><true/>
-    <key>RunAtLoad</key><true/>
-    <key>StandardOutPath</key><string>{log}</string>
-    <key>StandardErrorPath</key><string>{log}</string>
-</dict></plist>
-"#
-    ))
-}
-
-fn check(action: &str, status: ExitStatus) -> io::Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("launchctl {action} returned {status}")))
-    }
-}
-
-impl App {
-    fn run(&self, mode: Option<&OsStr>) -> io::Result<()> {
-        let library = self.home.join("Library");
-        let agents = library.join("LaunchAgents");
-        let file = agents.join(format!("{AGENT}.plist"));
-        let logs = library.join("Logs");
-        let domain = format!("gui/{}", darwin::uid());
-        let target = format!("{domain}/{AGENT}");
-        let loaded = |label: &str| -> io::Result<bool> {
-            let status = Command::new(&self.launchctl)
-                .arg("print")
-                .arg(format!("{domain}/{label}"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            // 113 (service absent) and ESRCH are expected on a first install.
-            match status.code() {
-                Some(3 | 113) => Ok(false),
-                _ => check("print", status).map(|_| true),
-            }
-        };
-        let bootout =
-            || check("bootout", Command::new(&self.launchctl).arg("bootout").arg(&target).status()?);
-        let install = match mode.unwrap_or_default().to_str() {
-            Some("--daemon") => false,
-            Some("--install") => true,
-            Some("--uninstall") => {
-                if loaded(AGENT)? {
-                    bootout()?;
-                }
-                if file.try_exists()? {
-                    fs::remove_file(file)?;
-                }
-                log!("Removed launchd agent");
-                return Ok(());
-            }
-            Some(s) if s.is_empty() || s.starts_with("-psn_") => {
-                // Finder may reopen a copy already started by Home Manager.
-                if loaded(AGENT)? || loaded("org.nix-community.home.mcmonad")? {
-                    return Ok(());
-                }
-                !file.try_exists()?
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Use --daemon, --install, --uninstall or no argument",
-                ))
-            }
-        };
-        fs::create_dir_all(&logs)?;
-        if !install {
-            return self.daemon(&logs);
-        }
-
-        fs::create_dir_all(&agents)?;
-        let text = plist(&self.contents.join("MacOS/mcmonad-launcher"), &logs.join(LAUNCHER_LOG))?;
-        let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        let mut writer = private_file().write(true).create_new(true).open(&temp)?;
-        if let Err(e) = writer.write_all(text.as_bytes()).and_then(|_| fs::rename(&temp, &file)) {
-            if let Err(cleanup) = fs::remove_file(temp) {
-                log!("Could not remove the unfinished launch agent. {cleanup}");
-            }
-            return Err(e);
-        }
-        if loaded(AGENT)? {
-            bootout()?;
-        }
-        let status = Command::new(&self.launchctl).arg("bootstrap").arg(domain).arg(file).status()?;
-        check("bootstrap", status)?;
-        log!("Installed and loaded launchd agent");
-        Ok(())
-    }
-}
-
 fn launch() -> io::Result<()> {
     let home = path_var("HOME")
         .filter(|p| p.is_absolute())
@@ -528,154 +401,11 @@ fn main() -> ExitCode {
     match launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            log!("Launcher operation failed. Check the installation and launchd agent before retrying. {e}");
+            log!(
+                "Launcher operation failed. Check the installation and launchd agent before retrying. {e}"
+            );
             ExitCode::FAILURE
         }
-    }
-}
-
-// Darwin's libproc includes the process generation in an audit token. A pid
-// alone could have been reused between checking the executable and signalling.
-mod darwin {
-    use std::ffi::{c_char, CString};
-    use std::io;
-    use std::mem::{size_of, size_of_val};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-    use std::process::Child;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    pub const INT: i32 = 2;
-    pub const TERM: i32 = 15;
-    const PROC_UID_ONLY: u32 = 4;
-    const TASK_AUDIT_TOKEN: u32 = 15;
-    type AuditToken = [u32; 8];
-
-    unsafe extern "C" {
-        fn getuid() -> u32;
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-        fn kill(pid: i32, sig: i32) -> i32;
-        fn proc_listpidspath(
-            kind: u32,
-            uid: u32,
-            path: *const c_char,
-            flags: u32,
-            pids: *mut i32,
-            bytes: i32,
-        ) -> i32;
-        static mach_task_self_: u32;
-        fn task_name_for_pid(task: u32, pid: i32, name: *mut u32) -> i32;
-        fn task_info(name: u32, flavor: u32, token: *mut u32, words: *mut u32) -> i32;
-        fn mach_port_deallocate(task: u32, name: u32) -> i32;
-        fn proc_pidpath_audittoken(token: *mut AuditToken, path: *mut u8, bytes: u32) -> i32;
-        fn proc_signal_with_audittoken(token: *mut AuditToken, sig: i32) -> i32;
-    }
-
-    pub fn uid() -> u32 {
-        // SAFETY: getuid has no preconditions.
-        unsafe { getuid() }
-    }
-
-    static STOP: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn request_stop(_: i32) {
-        STOP.store(true, Ordering::Relaxed);
-    }
-
-    pub fn stopping() -> bool {
-        STOP.load(Ordering::Relaxed)
-    }
-
-    pub fn listen() -> io::Result<()> {
-        for sig in [TERM, INT] {
-            // SAFETY: request_stop only performs a lock-free atomic store.
-            if unsafe { signal(sig, request_stop) } == usize::MAX {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn signal_child(child: &mut Child, sig: i32) -> io::Result<()> {
-        if child.try_wait()?.is_none() {
-            // SAFETY: this process owns the unreaped child. Its positive pid is
-            // reserved until the next wait, even if it exits in the meantime.
-            if unsafe { kill(child.id() as i32, sig) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    pub struct Core(AuditToken);
-
-    impl Core {
-        pub fn stop(mut self) -> io::Result<()> {
-            // SAFETY: the kernel checks this specific task generation.
-            if unsafe { proc_signal_with_audittoken(&mut self.0, TERM) } != 0 {
-                let err = io::Error::last_os_error();
-                // ESRCH means this generation already exited.
-                if err.raw_os_error() != Some(3) {
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    pub fn core_at(executable: &Path) -> io::Result<Option<Core>> {
-        let path = executable.as_os_str().as_bytes();
-        let path_c = CString::new(path)?;
-        let mut pids = [0; 64];
-        // SAFETY: the output capacity is in bytes.
-        let count = unsafe {
-            proc_listpidspath(
-                PROC_UID_ONLY,
-                uid(),
-                path_c.as_ptr(),
-                0,
-                pids.as_mut_ptr(),
-                size_of_val(&pids[..]) as i32,
-            )
-        };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        if count as usize >= size_of_val(&pids[..]) {
-            return Err(io::Error::other(
-                "Too many references to the sibling executable to identify one running copy",
-            ));
-        }
-        let mut found = None;
-        for &pid in pids.iter().take(count as usize / size_of::<i32>()) {
-            let mut name = 0;
-            let mut token = [0; 8];
-            let mut words = token.len() as u32;
-            let mut buf = [0u8; 4096]; // PROC_PIDPATHINFO_MAXSIZE
-
-            // SAFETY: the name right is released after task_info. The token
-            // length is in 32-bit words, the path buffer length in bytes.
-            unsafe {
-                if task_name_for_pid(mach_task_self_, pid, &mut name) != 0 {
-                    continue;
-                }
-                let status = task_info(name, TASK_AUDIT_TOKEN, token.as_mut_ptr(), &mut words);
-                mach_port_deallocate(mach_task_self_, name);
-                if status != 0 || words != token.len() as u32 {
-                    continue;
-                }
-                let n = proc_pidpath_audittoken(&mut token, buf.as_mut_ptr(), buf.len() as u32);
-                if n <= 0 || buf.get(..n as usize) != Some(path) {
-                    continue;
-                }
-                if found.is_some() {
-                    return Err(io::Error::other("Multiple copies of this exact sibling executable are running. Refusing to choose one"));
-                }
-                found = Some(Core(token));
-            }
-        }
-        Ok(found)
     }
 }
 

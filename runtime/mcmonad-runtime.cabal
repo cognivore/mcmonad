@@ -68,7 +68,7 @@ test-suite socket
   other-modules: MCMonad.Runtime.Startup MCMonad.Runtime.Lines
   default-language: GHC2021
   ghc-options: -Wall -Wcompat -threaded
-  build-depends: base, mcmonad-runtime, bytestring, network
+  build-depends: base, mcmonad-runtime, bytestring, network, unix
 
 test-suite concurrency
   type: exitcode-stdio-1.0

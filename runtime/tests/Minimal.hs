@@ -14,14 +14,17 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.List (isPrefixOf, sort)
 import Data.Text (Text)
 import MCMonad.Core (Timer(..), WindowRef)
+import MCMonad.IPC (Connection(..), connectToCore)
 import MCMonad.Persistence (SerialState(..), decodeExtras, seLayouts, slOverrides)
 import MCMonad.Runtime (launch, launchMinimal, minimalConfig, noExtensions)
 import Network.Socket
+import Network.Socket.ByteString (recv)
 import System.Directory
 import System.Environment (getArgs, getEnvironment, getExecutablePath)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.IO
+import System.Posix.Process (executeFile)
 import System.Posix.Temp (mkdtemp)
 import System.Process
 import System.Timeout (timeout)
@@ -30,14 +33,17 @@ import Text.Read (readMaybe)
 main :: IO ()
 main = getArgs >>= \args -> case args of
     ["--child"] -> launchMinimal
+    ["--exec-child"] -> bracket connectToCore (hClose . connHandle) $ \_ -> do
+        self <- getExecutablePath
+        executeFile self False ["--desktop-child"] Nothing
     ["--desktop-child"] -> launch noExtensions minimalConfig
     [] -> do
         self <- getExecutablePath
-        check "minimal.state" "mcmonad.state" (proc self ["--child"])
+        check Fresh "minimal.state" "mcmonad.state" (proc self ["--child"])
         -- The same configuration through the public desktop entry point
         -- still uses the original desktop files, even with no extensions.
-        check "mcmonad.state" "minimal.state" (proc self ["--desktop-child"])
-    [path] -> makeAbsolute path >>= \binary -> check "minimal.state" "mcmonad.state" (proc binary [])
+        check Reload "mcmonad.state" "minimal.state" (proc self ["--exec-child"])
+    [path] -> makeAbsolute path >>= \binary -> check Fresh "minimal.state" "mcmonad.state" (proc binary [])
     _ -> fail "Expected an optional minimal mcmonad binary."
 
 -- A version-4 state file from before timer durations were stored. The
@@ -49,8 +55,10 @@ legacy = "SerialState {ssVersion = 4, ssStacks = [(\"1\",Nothing),"
       ++ "ssFloating = [], ssAffinity = [(\"1\",0)], ssTimers = [Timer {tmId = 5, "
       ++ "tmLabel = \"reserved\", tmFireAt = 2000000000.0, tmWorkspace = \"1\"}], ssNextTimerId = 6}"
 
-check :: FilePath -> FilePath -> CreateProcess -> IO ()
-check active untouched child = do
+data Start = Fresh | Reload
+
+check :: Start -> FilePath -> FilePath -> CreateProcess -> IO ()
+check start active untouched child = do
     tmp <- getTemporaryDirectory
     env0 <- getEnvironment
     bracket (mkdtemp (tmp </> "mcr")) removeDirectoryRecursive $ \home -> do
@@ -76,6 +84,13 @@ check active untouched child = do
             listen server 1
             withCreateProcess child { env = Just environ, cwd = Just home } $ \_ _ _ ph -> do
                 result <- timeout 15000000 $ do
+                    -- The daemon serves one client at a time. After an exec
+                    -- it must see EOF before it can accept the new image.
+                    case start of
+                        Fresh -> pure ()
+                        Reload -> bracket (fst <$> accept server) close $ \old -> do
+                            ended <- timeout 3000000 (recv old 1)
+                            expect "old socket closed on exec" (Just BS.empty) ended
                     (client,_) <- accept server
                     bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
                         hSetBuffering h LineBuffering

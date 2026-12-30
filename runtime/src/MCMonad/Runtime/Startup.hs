@@ -11,13 +11,17 @@ import Data.Word (Word64)
 import Foreign.C.Types (CUInt)
 import GHC.Clock (getMonotonicTimeNSec)
 import qualified MCMonad.Runtime.Lines as Lines
-import Network.Socket (Socket, close, getPeerCredential, socketToHandle)
+import Network.Socket (Socket, close, getPeerCredential, socketToHandle, withFdSocket)
 import System.IO (BufferMode(LineBuffering), Handle, IOMode(ReadWriteMode), hClose, hSetBuffering)
+import System.Posix.IO (FdOption(CloseOnExec), setFdOption)
 
 -- | getPeerCredential uses getpeereid on Darwin and SO_PEERCRED on Linux.
 -- Check the connected Unix socket before turning it into a protocol handle.
 openCore :: CUInt -> IO Socket -> (Socket -> IO ()) -> IO Handle
 openCore owner acquire dial = bracketOnError acquire close $ \sock -> do
+    -- On Darwin the descriptor can survive executeFile. The daemon will
+    -- not accept the new image while that old connection is still open.
+    withFdSocket sock $ \fd -> setFdOption (fromIntegral fd) CloseOnExec True
     dial sock
     (_, peer, _) <- getPeerCredential sock
     verifyOwner owner peer

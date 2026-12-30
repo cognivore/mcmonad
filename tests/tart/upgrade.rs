@@ -60,8 +60,20 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
     guest.stage_upgrade(upgrade)?;
     let old = Processes::installed(guest)?;
     let started = handshakes(guest)?;
+    // Unmarked installations predate automatic replacement detection.
+    // Reopening the app is the migration path for those versions only.
+    let watches = match guest.exec(
+        "Checking whether the old launcher supports live upgrades",
+        &["test", "-f", "/Applications/MCMonad.app/Contents/Resources/mcmonad-build"],
+    ) {
+        Ok(_) => true,
+        Err(Failure::Tool(_, status)) if status.code() == Some(1) => false,
+        Err(e) => return Err(e),
+    };
     guest.replace_pair(upgrade)?;
-    guest.exec("Reopening the replacement through Finder", &["open", "/Applications/MCMonad.app"])?;
+    if !watches {
+        guest.exec("Reopening the replacement through Finder", &["open", "/Applications/MCMonad.app"])?;
+    }
     wait("the upgraded pair to connect with the original Accessibility grant", 30, || {
         if guest.ui(r#"exists window "Accessibility Access" of process "universalAccessAuthWarn""#)? == "true"
         {
@@ -82,7 +94,8 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
         Upgrade::Finder(_) => "Finder",
         Upgrade::Package { .. } => "Installer",
     };
-    eprintln!("PASS {method} upgrade replaced the launchd supervisor, core and brain");
+    let how = if watches { "automatically" } else { "after reopening McMonad" };
+    eprintln!("PASS {method} upgrade replaced the launchd supervisor, core and brain {how}");
     Ok(())
 }
 

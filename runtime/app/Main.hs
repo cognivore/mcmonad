@@ -1,6 +1,6 @@
 module Main where
 
-import MCMonad.Runtime (launch, minimalConfig, noExtensions)
+import MCMonad.Runtime (launchMinimal)
 
 main :: IO ()
-main = launch noExtensions minimalConfig
+main = launchMinimal

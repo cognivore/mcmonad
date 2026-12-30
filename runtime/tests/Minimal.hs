@@ -4,17 +4,18 @@
 -- distinguishes a working, quiet tiler from a desktop with hidden UI.
 module Main where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (unless, void)
 import Data.Aeson
 import Data.Aeson.Types (Pair, parseMaybe)
 import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
-import Data.List (sort)
+import Data.List (isPrefixOf, sort)
 import Data.Text (Text)
 import MCMonad.Core (Timer(..), WindowRef)
-import MCMonad.Persistence (SerialState(..))
-import MCMonad.Runtime (launch, minimalConfig, noExtensions)
+import MCMonad.Persistence (SerialState(..), decodeExtras, seLayouts, slOverrides)
+import MCMonad.Runtime (launch, launchMinimal, minimalConfig, noExtensions)
 import Network.Socket
 import System.Directory
 import System.Environment (getArgs, getEnvironment, getExecutablePath)
@@ -28,28 +29,48 @@ import Text.Read (readMaybe)
 
 main :: IO ()
 main = getArgs >>= \args -> case args of
-    ["--child"] -> launch noExtensions minimalConfig
-    [] -> getExecutablePath >>= \self -> check (proc self ["--child"])
-    [path] -> makeAbsolute path >>= \binary -> check (proc binary [])
+    ["--child"] -> launchMinimal
+    ["--desktop-child"] -> launch noExtensions minimalConfig
+    [] -> do
+        self <- getExecutablePath
+        check "minimal.state" "mcmonad.state" (proc self ["--child"])
+        -- The same configuration through the public desktop entry point
+        -- still uses the original desktop files, even with no extensions.
+        check "mcmonad.state" "minimal.state" (proc self ["--desktop-child"])
+    [path] -> makeAbsolute path >>= \binary -> check "minimal.state" "mcmonad.state" (proc binary [])
     _ -> fail "Expected an optional minimal mcmonad binary."
 
 -- A version-4 state file from before timer durations were stored. The
 -- disabled extension must preserve both the timer and its next identifier.
 legacy :: String
-legacy = "SerialState {ssVersion = 4, ssStacks = [(\"1\",Nothing)], ssCurrentTag = \"1\", "
+legacy = "SerialState {ssVersion = 4, ssStacks = [(\"1\",Nothing),"
+      ++ "(\"retired\",Just (SerStack {ssFocus = WindowRef {wrWindowId = 11, wrPid = 42}, "
+      ++ "ssUp = [], ssDown = []}))], ssCurrentTag = \"1\", "
       ++ "ssFloating = [], ssAffinity = [(\"1\",0)], ssTimers = [Timer {tmId = 5, "
       ++ "tmLabel = \"reserved\", tmFireAt = 2000000000.0, tmWorkspace = \"1\"}], ssNextTimerId = 6}"
 
-check :: CreateProcess -> IO ()
-check child = do
+check :: FilePath -> FilePath -> CreateProcess -> IO ()
+check active untouched child = do
     tmp <- getTemporaryDirectory
     env0 <- getEnvironment
     bracket (mkdtemp (tmp </> "mcr")) removeDirectoryRecursive $ \home -> do
         let dir = home </> ".config" </> "mcmonad"
-            path = dir </> "mcmonad.state"
+            path = dir </> active
+            extras = path ++ ".extras"
+            previous = "{\"version\":1,\"learnedAffinity\":[],\"nativeFloats\":[]}"
+            sentinel = dir </> untouched
             environ = ("HOME",home) : filter ((/= "HOME") . fst) env0
+            savedFull = do
+                saved <- BL.readFile extras >>= either fail pure . decodeExtras
+                pure (maybe False (not . null . slOverrides) (seLayouts saved))
+            awaitSave = do
+                ready <- savedFull
+                unless ready (threadDelay 10000 >> awaitSave)
         createDirectoryIfMissing True dir
         writeFile path legacy
+        writeFile extras previous
+        writeFile sentinel "other profile state"
+        writeFile (sentinel ++ ".extras") "other profile extras"
         bracket (socket AF_UNIX Stream defaultProtocol) close $ \server -> do
             bind server (SockAddrUnix (dir </> "core.sock"))
             listen server 1
@@ -59,9 +80,22 @@ check child = do
                     bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
                         hSetBuffering h LineBuffering
                         replay h
+                        -- Require a save by the running loop, then separately
+                        -- check that shutdown wrote to the same profile.
+                        awaitSave
                         terminateProcess ph
                         waitForProcess ph
-                expect "clean minimal shutdown" (Just ExitSuccess) result
+                expect "replay, publication and clean shutdown" (Just ExitSuccess) result
+        readFile' sentinel >>= expect "other profile state" "other profile state"
+        readFile' (sentinel ++ ".extras") >>= expect "other profile extras" "other profile extras"
+        names <- listDirectory dir
+        expect "no other profile backups" [untouched, untouched ++ ".extras"]
+            (sort (filter (isPrefixOf untouched) names))
+        mapM_ (\suffix -> do
+            readFile' (path ++ suffix) >>= expect "original checkpoint" legacy
+            readFile' (extras ++ suffix) >>= expect "original extras" previous)
+            [".prev", ".unknown-workspaces"]
+        savedFull >>= expect "saved Full layout" True
         contents <- readFile' path
         case readMaybe contents :: Maybe (SerialState WindowRef) of
             Nothing -> fail "A version-4 reader could not load the saved desktop."
@@ -72,7 +106,7 @@ check child = do
                 expect "timer sequence" 6 (ssNextTimerId s)
         exists <- doesFileExist (home </> ".local/state/mcmonad/timers.jsonl")
         expect "no timer journal" False exists
-    putStrLn "Minimal startup, Tall / Full, workspace keys and legacy state passed."
+    putStrLn ("Tall / Full, workspace keys and isolated restart state passed for " ++ active)
 
 expect :: (Eq a, Show a) => String -> a -> a -> IO ()
 expect label wanted actual = unless (actual == wanted) $

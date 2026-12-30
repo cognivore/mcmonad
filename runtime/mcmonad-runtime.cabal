@@ -23,6 +23,7 @@ library
   other-modules:
     MCMonad.Runtime.Lines
     MCMonad.Runtime.Action
+    MCMonad.Runtime.Profile
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile
     MCMonad.Wire.Instances

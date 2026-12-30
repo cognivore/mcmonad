@@ -10,6 +10,7 @@ module MCMonad.Core
     ( -- * The M monad
       M(..), MState(..)
     , MConf(MConf, connection, layoutDefault, latestSnapshot, saveArmed)
+    , withStateProfile, stateProfile
     , SnapshotPoint(..), withSnapshotHook, notifySnapshot
     , runM, catchM, userCode, userCodeDef
     , io, withConnection, withWindowSet
@@ -91,6 +92,7 @@ import MCMonad.Kernel.Affinity
 import MCMonad.Kernel.Focus
 import MCMonad.Kernel.Geometry (FrameRepair(..), ParkRetries(..))
 import qualified MCMonad.Runtime.Action as Action
+import MCMonad.Runtime.Profile (Profile(..))
 import MCMonad.Wire.Instances ()
 
 -- ---------------------------------------------------------------------------
@@ -560,22 +562,29 @@ data SnapshotPoint = Indicator | WindowSnapshot
 -- | Keep the four public fields of MConf available to existing configs.
 -- Only a runtime that installs a hook publishes desktop snapshots.
 data MConf = Environment !Connection !Text !(IORef (Maybe StateSnapshot))
-                         !(IORef Bool) !(SnapshotPoint -> M ())
+                         !(IORef Bool) !(SnapshotPoint -> M ()) !Profile
 
 pattern MConf :: Connection -> Text -> IORef (Maybe StateSnapshot) -> IORef Bool -> MConf
 pattern MConf { connection, layoutDefault, latestSnapshot, saveArmed } <-
-    Environment connection layoutDefault latestSnapshot saveArmed _
+    Environment connection layoutDefault latestSnapshot saveArmed _ _
   where
-    MConf conn layout snap armed = Environment conn layout snap armed (const (pure ()))
+    MConf conn layout snap armed = Environment conn layout snap armed (const (pure ())) Desktop
 {-# COMPLETE MConf #-}
 
+withStateProfile :: Profile -> MConf -> MConf
+withStateProfile profile (Environment conn layout snap armed hook _) =
+    Environment conn layout snap armed hook profile
+
+stateProfile :: MConf -> Profile
+stateProfile (Environment _ _ _ _ _ profile) = profile
+
 withSnapshotHook :: (SnapshotPoint -> M ()) -> MConf -> MConf
-withSnapshotHook hook (MConf conn layout snap armed) =
-    Environment conn layout snap armed hook
+withSnapshotHook hook (Environment conn layout snap armed _ profile) =
+    Environment conn layout snap armed hook profile
 
 notifySnapshot :: SnapshotPoint -> M ()
 notifySnapshot point = do
-    Environment _ _ _ _ hook <- ask
+    Environment _ _ _ _ hook _ <- ask
     hook point
 
 -- | The M monad: ReaderT for config/connection, StateT for window manager state,

@@ -4,6 +4,7 @@ module MCMonad.Runtime.StateFile
     ( maybeSaveState, saveNow, saveBeforeRestart, flushSnapshot
     , currentSnapshot, saveStateIO, loadStateIO, loadExtrasIO
     , keepStateCopy, getConfigDir, getStateFile, pidAlive
+    , loadStateFor, loadExtrasFor, keepStateCopyFor
     ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -15,14 +16,13 @@ import Control.Monad (guard, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
-import Data.IORef (IORef)
 import Data.Int (Int32)
 import qualified Data.Set as S
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock (getCurrentTime)
-import System.Directory (getHomeDirectory, removeFile)
-import System.FilePath ((</>), dropExtension, takeFileName)
+import System.Directory (removeFile)
+import System.FilePath (dropExtension, takeFileName)
 import System.IO (hClose)
 import System.IO.Unsafe (unsafePerformIO)
 import System.IO.Error (ioeGetErrorType, isAlreadyExistsError, isDoesNotExistError, isPermissionError)
@@ -37,6 +37,7 @@ import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, windowSetToSerial, mergePending
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
     )
+import MCMonad.Runtime.Profile (Profile(..), getConfigDir, stateFile)
 import qualified MCMonad.Runtime.Snapshot as Snapshot
 
 -- | Every edit is published, even when disk I/O can wait.
@@ -72,12 +73,13 @@ publish :: (StateFailure -> IO ()) -> Snapshot.Timing -> M ()
 publish recover timing = do
     snap <- currentSnapshot
     ref <- asks latestSnapshot
-    io $ Snapshot.publish (stateWriter recover) ref timing snap
+    profile <- asks stateProfile
+    io $ Snapshot.publish (stateWriter profile recover) ref timing snap
 
 -- | The launcher owns the outcome of shutdown, including a simultaneous
 -- event-loop failure. Let it see a failed final write.
-flushSnapshot :: IORef (Maybe StateSnapshot) -> IO ()
-flushSnapshot = Snapshot.flush (stateWriter throwIO)
+flushSnapshot :: MConf -> IO ()
+flushSnapshot conf = Snapshot.flush (stateWriter (stateProfile conf) throwIO) (latestSnapshot conf)
 
 -- | Gather everything the state file records from 'MState'. The single
 -- source for every save site, so they can never disagree about what
@@ -105,11 +107,11 @@ currentSnapshot = do
 -- | Compatibility entry point for a standalone save. The running brain
 -- uses publish so that every writer consults its latest snapshot.
 saveStateIO :: StateSnapshot -> IO ()
-saveStateIO = Snapshot.writeNow (stateWriter throwIO)
+saveStateIO = Snapshot.writeNow (stateWriter Desktop throwIO)
 
-stateWriter :: (StateFailure -> IO ()) -> Snapshot.Writer StateSnapshot
-stateWriter recover = Snapshot.Writer exclusive $ \snap ->
-    storing Save (writeStateFiles snap) `catch` recover
+stateWriter :: Profile -> (StateFailure -> IO ()) -> Snapshot.Writer StateSnapshot
+stateWriter profile recover = Snapshot.Writer exclusive $ \snap ->
+    storing Save (writeStateFiles profile snap) `catch` recover
 
 -- The brain is the sole writer of the config directory. All its writers
 -- and recovery copies use one lock. No cross-process transaction is implied.
@@ -123,8 +125,8 @@ stateWriteLock = unsafePerformIO (newMVar ())
 -- | Prepare both files before publishing either. As in the v3/v4 format
 -- each rename is atomic separately. Restore prunes extras against the main
 -- file if a stop or failed rename separates the two.
-writeStateFiles :: StateSnapshot -> IO ()
-writeStateFiles snap = do
+writeStateFiles :: Profile -> StateSnapshot -> IO ()
+writeStateFiles profile snap = do
     let ws = mergePending (snPending snap) (snWindowSet snap)
         snapshot = windowSetToSerial ws (snAffinity snap)
                                      (snTimers snap) (snNextTimerId snap)
@@ -133,7 +135,7 @@ writeStateFiles snap = do
             (S.fromList (W.allWindows ws))
             (StateExtras (snLearned snap) (snNativeFloats snap)
                          (Just (snapshotLayouts (snLayoutDefault snap) ws)))
-    sf <- getStateFile
+    sf <- stateFile profile
     let ef = extrasFileFor sf
     staged sf (LBS.fromStrict (Text.encodeUtf8 (Text.pack (show snapshot)))) $ \tmp -> do
         staged ef (encodeExtras extras) (`Posix.rename` ef)
@@ -229,11 +231,14 @@ readSaved path = storing Restore $ do
 -- lacks. The suffix is public API, never a selector for another directory
 -- or one of the active files.
 keepStateCopy :: String -> IO ()
-keepStateCopy suffix = exclusive $ storing Preserve $ do
+keepStateCopy = keepStateCopyFor Desktop
+
+keepStateCopyFor :: Profile -> String -> IO ()
+keepStateCopyFor profile suffix = exclusive $ storing Preserve $ do
     when (null suffix || any (`elem` "/\0") suffix
           || map toLower suffix `elem` [".extras", ".prev", ".extras.prev"]) $
         throwIO UnsafeSuffix
-    sf <- getStateFile
+    sf <- stateFile profile
     let ef = extrasFileFor sf
     saved <- readSaved sf >>= maybe (throwIO MissingSource) pure
     extras <- readSaved ef
@@ -260,8 +265,11 @@ quarantine path bytes = storing Preserve $ do
         ++ ". Starting without it. The original bytes are in " ++ name ++ "."
 
 loadExtrasIO :: IO StateExtras
-loadExtrasIO = exclusive $ storing Restore $ do
-    ef <- extrasFileFor <$> getStateFile
+loadExtrasIO = loadExtrasFor Desktop
+
+loadExtrasFor :: Profile -> IO StateExtras
+loadExtrasFor profile = exclusive $ storing Restore $ do
+    ef <- extrasFileFor <$> stateFile profile
     saved <- readSaved ef
     case saved of
         Nothing -> pure noExtras
@@ -274,8 +282,11 @@ loadExtrasIO = exclusive $ storing Restore $ do
 -- orphaned extras here too. A failed read or backup aborts launch before
 -- the first snapshot can replace the user's only copy.
 loadStateIO :: IO (Maybe (SerialState WindowRef))
-loadStateIO = exclusive $ storing Restore $ do
-    sf <- getStateFile
+loadStateIO = loadStateFor Desktop
+
+loadStateFor :: Profile -> IO (Maybe (SerialState WindowRef))
+loadStateFor profile = exclusive $ storing Restore $ do
+    sf <- stateFile profile
     saved <- readSaved sf
     parsed <- maybe (pure Nothing) parse saved
     case (saved, parsed) of
@@ -313,12 +324,6 @@ pidAlive pid =
     (signalProcess nullSignal (fromIntegral pid) >> return True)
         `catch` \e -> return (isPermissionError (e :: IOException))
 
--- | The mcmonad config directory: @~\/.config\/mcmonad@.
-getConfigDir :: IO FilePath
-getConfigDir = do
-    home <- getHomeDirectory
-    return (home </> ".config" </> "mcmonad")
-
--- | Path to the serialised state file for transparent restart.
+-- | Existing configs use the desktop's restart file.
 getStateFile :: IO FilePath
-getStateFile = (</> "mcmonad.state") <$> getConfigDir
+getStateFile = stateFile Desktop

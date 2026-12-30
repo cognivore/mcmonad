@@ -1,6 +1,6 @@
 -- | The event loop shared by the minimal and full executables.
 module MCMonad.Runtime
-    ( launch, minimalConfig, Extensions(..), noExtensions
+    ( launch, launchMinimal, minimalConfig, Extensions(..), noExtensions
     , onHiddenWorkspace
     , pairBurst
     , confirmedFocusTarget
@@ -31,7 +31,8 @@ import MCMonad.Kernel.Focus
     ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
 import MCMonad.IPC
 import MCMonad.Runtime.Operations
-import MCMonad.Runtime.StateFile (flushSnapshot)
+import MCMonad.Runtime.Profile (Profile(..))
+import MCMonad.Runtime.StateFile (flushSnapshot, keepStateCopyFor, loadExtrasFor, loadStateFor)
 import MCMonad.Persistence
     ( SerialState(..), serialToWindowSet, partitionPending
     , StateExtras(..), noExtras, pruneExtras, restoreLayouts
@@ -52,7 +53,15 @@ noExtensions = Extensions [] (pure ()) (const (pure ())) (const Nothing)
 
 -- | Connect to mcmonad-core and run a compiled configuration.
 launch :: Extensions -> MConfig Layout -> IO ()
-launch extensions cfg = do
+launch = launchWith Desktop
+
+-- | Only the standalone tiler owns minimal.state. A desktop configuration
+-- with no extensions still belongs to the desktop profile.
+launchMinimal :: IO ()
+launchMinimal = launchWith Minimal noExtensions minimalConfig
+
+launchWith :: Profile -> Extensions -> MConfig Layout -> IO ()
+launchWith profile extensions cfg = do
     args <- getArgs
 
     -- Print the IPC protocol version and exit. Handled before any IO so
@@ -111,7 +120,7 @@ launch extensions cfg = do
     --    hook — see 'MCMonad.Persistence' for the design. Saved
     --    windows the daemon did not enumerate are held pending, not
     --    dropped (see 'rsPending').
-    mSaved <- restoreSnapshot cfg screens existingWindows
+    mSaved <- restoreSnapshot profile cfg screens existingWindows
     let restored = case mSaved of
             Just r  -> r
             Nothing ->
@@ -140,7 +149,7 @@ launch extensions cfg = do
 
     snapRef  <- newIORef Nothing
     armedRef <- newIORef False
-    let mconf = withSnapshotHook (snapshot extensions) $ MConf
+    let mconf = withStateProfile profile $ withSnapshotHook (snapshot extensions) $ MConf
                  { connection = conn
                  , layoutDefault = T.pack (show (layoutHook cfg))
                  , latestSnapshot = snapRef
@@ -209,7 +218,7 @@ launch extensions cfg = do
                 userCodeDef () (startupHook cfg)
                 let dispatch = handleEvent extensions debug cfg hotkeyIdMap
                 eventLoop reader (userCodeDef () . dispatch) deferred
-    Action.runUntilStopped launchAction (flushSnapshot snapRef)
+    Action.runUntilStopped launchAction (flushSnapshot mconf)
 
 -- | What 'restoreSnapshot' rebuilds from the saved state.
 data Restored = Restored
@@ -252,16 +261,17 @@ data Restored = Restored
 -- others are held pending with their saved placement until the daemon
 -- reports them or reports them destroyed.
 restoreSnapshot
-    :: MConfig Layout
+    :: Profile
+    -> MConfig Layout
     -> [ScreenInfo]
     -> [WindowInfo]
     -> IO (Maybe Restored)
-restoreSnapshot cfg screens existingWindows = do
-    mSaved <- loadStateIO
+restoreSnapshot profile cfg screens existingWindows = do
+    mSaved <- loadStateFor profile
     case mSaved of
         Nothing -> return Nothing
         Just savedRaw -> do
-            extrasRaw <- loadExtrasIO
+            extrasRaw <- loadExtrasFor profile
             -- A saved workspace this config does not have cannot be
             -- rebuilt, and its windows are about to be treated as new and
             -- placed on the current workspace. That is right after a
@@ -275,7 +285,7 @@ restoreSnapshot cfg screens existingWindows = do
                 logTS $ "mcmonad: WARNING: the saved state has windows on "
                     ++ show (length lost) ++ " workspace(s) this config does not define; "
                     ++ "their windows will be placed as new"
-                keepStateCopy ".unknown-workspaces"
+                keepStateCopyFor profile ".unknown-workspaces"
             let validTags = Set.fromList (mcWorkspaces cfg)
                 saved     = filterToValidTags validTags savedRaw
                 screenTuples =

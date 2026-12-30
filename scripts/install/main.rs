@@ -1,15 +1,18 @@
 #!/usr/bin/env rust-script
 //! Home Manager verifies the store products before switching, then installs
 //! and recompiles in one operation after linking the new configuration.
+#[path = "../build_id.rs"]
+pub mod build_id;
 mod pair;
 #[cfg(test)]
 mod tests;
 
+use build_id::BuildId;
 use std::env;
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
@@ -92,21 +95,84 @@ fn identify(app: &Path, name: &str) -> Result {
     Ok(())
 }
 
-fn verify(dir: &Path) -> Result {
+fn build(dir: &Path) -> Result<Option<BuildId>> {
+    BuildId::pair(
+        &dir.join(APP).join("Contents"),
+        &dir.join(CORE).join("Contents"),
+    )
+    .step("match the launcher and core build identifiers")
+}
+
+#[derive(Clone, Copy)]
+enum Signing<'a> {
+    Original,
+    Local { identity: &'a str, build: BuildId },
+}
+
+impl<'a> Signing<'a> {
+    fn select(identity: &'a str, build: BuildId) -> Result<Self> {
+        if !identity.is_empty() {
+            if identity.contains(['"', '\\']) || identity.chars().any(char::is_control) {
+                return Err(Failure::Invalid("Use the signing certificate fingerprint for an identity containing quotes, backslashes or control characters."));
+            }
+            return Ok(Self::Local { identity, build });
+        }
+        let available = Command::new("/usr/bin/security")
+            .args(["find-certificate", "-c", "MCMonad"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .step("look for a local MCMonad certificate")?;
+        Ok(if available.success() {
+            Self::Local {
+                identity: "MCMonad",
+                build,
+            }
+        } else {
+            Self::Original
+        })
+    }
+
+    // An equal build marker alone does not authenticate a locally signed app.
+    fn requirement(self) -> Option<String> {
+        match self {
+            Self::Original | Self::Local { identity: "-", .. } => None,
+            Self::Local { identity, .. }
+                if identity.len() == 40 && identity.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Some(format!(r#"certificate leaf = H"{identity}""#))
+            }
+            Self::Local { identity, .. } => {
+                Some(format!(r#"certificate leaf[subject.CN] = *"{identity}"*"#))
+            }
+        }
+    }
+}
+
+fn verify_signatures(dir: &Path, signing: Signing) -> Result {
     for name in APPS {
-        let app = dir.join(name);
-        identify(&app, name)?;
+        let mut check = Command::new("/usr/bin/codesign");
+        check.args(["--verify", "--deep", "--strict"]);
+        if let Some(requirement) = signing.requirement() {
+            check.arg(format!("-R={requirement}"));
+        }
         run(
-            "verify the application and nested code signatures",
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
-                .arg(&app),
+            "verify the application, selected signing identity and nested code signatures",
+            check.arg(dir.join(name)),
         )?;
     }
     Ok(())
 }
 
-fn sign(dir: &Path, identity: &OsStr) -> Result {
+fn verify(dir: &Path, signing: Signing) -> Result {
+    for name in APPS {
+        identify(&dir.join(name), name)?;
+    }
+    build(dir)?;
+    verify_signatures(dir, signing)
+}
+
+fn sign(dir: &Path, identity: &str) -> Result {
     let app = dir.join(APP);
     let core = dir.join(CORE);
     let contents = app.join("Contents");
@@ -153,7 +219,7 @@ fn sign(dir: &Path, identity: &OsStr) -> Result {
     seal(&app, None)
 }
 
-fn prepare(source: &Path, stage: &Path, identity: &OsStr) -> Result {
+fn prepare(source: &Path, stage: &Path, signing: Signing) -> Result {
     for name in APPS {
         let dest = stage.join(name);
         run(
@@ -168,19 +234,15 @@ fn prepare(source: &Path, stage: &Path, identity: &OsStr) -> Result {
             Command::new("/bin/chmod").args(["-R", "u+w"]).arg(dest),
         )?;
     }
-    if !identity.is_empty() {
+    if let Signing::Local { identity, build } = signing {
+        for name in APPS {
+            build
+                .write(&stage.join(name).join("Contents"))
+                .step("record the locally signed build")?;
+        }
         sign(stage, identity)?;
-    } else if Command::new("/usr/bin/security")
-        .args(["find-certificate", "-c", "MCMonad"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .step("look for a local MCMonad certificate")?
-        .success()
-    {
-        sign(stage, OsStr::new("MCMonad"))?;
     }
-    verify(stage)
+    verify(stage, signing)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -213,14 +275,63 @@ fn recompile(home: &Path, apps: &Path, policy: Policy) -> Result {
     )
 }
 
+fn reusable(apps: &Path, expected: Option<BuildId>, signing: Signing) -> Result<bool> {
+    let mut complete = true;
+    for name in APPS {
+        let app = apps.join(name);
+        match app.symlink_metadata() {
+            Ok(m) if m.is_dir() => identify(&app, name)?,
+            Ok(_) => return Err(Failure::Invalid("Expected a real application directory. Move the conflicting file or symlink aside.")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => complete = false,
+            Err(e) => return Err(Failure::Io("inspect the installed application", e)),
+        }
+    }
+    if !complete || expected.is_none() {
+        return Ok(false);
+    }
+    match build(apps).and_then(|found| {
+        if found != expected {
+            return Ok(false);
+        }
+        verify_signatures(apps, signing)?;
+        Ok(true)
+    }) {
+        Ok(reuse) => Ok(reuse),
+        Err(e) => {
+            eprintln!("The installed McMonad pair needs repair. {e} Staging fresh copies.");
+            Ok(false)
+        }
+    }
+}
+
+fn deploy(home: &Path, source: &Path, signing: Signing, policy: Policy) -> Result<pair::Outcome> {
+    let apps = home.join("Applications");
+    let original = build(source)?;
+    let expected = match signing {
+        Signing::Original => original,
+        Signing::Local { build, .. } => Some(build),
+    };
+    pair::install(
+        &apps,
+        || reusable(&apps, expected, signing),
+        |stage| prepare(source, stage, signing),
+        || recompile(home, &apps, policy),
+    )
+}
+
 fn activate() -> Result {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let [verb, source, identity] = args.as_slice() else {
-        return Err(Failure::Invalid("Pass check, fail or fallback followed by the applications directory and signing identity."));
+    let [verb, source, identity, generation] = args.as_slice() else {
+        return Err(Failure::Invalid("Pass check, fail or fallback followed by the applications directory, signing identity and generation ID."));
     };
     let source = Path::new(source);
+    let generation =
+        BuildId::parse(generation.as_bytes()).step("read the Home Manager generation ID")?;
+    let identity = identity.to_str().ok_or(Failure::Invalid(
+        "The signing identity must be a UTF-8 name or certificate fingerprint.",
+    ))?;
     let policy = match verb.to_str() {
-        Some("check") => return verify(source),
+        Some("check") => return verify(source, Signing::Original),
         Some("fail") => Policy::Fail,
         Some("fallback") => Policy::Fallback,
         _ => {
@@ -235,20 +346,14 @@ fn activate() -> Result {
         .ok_or(Failure::Invalid(
             "Set HOME to the login user's home directory before activating McMonad.",
         ))?;
+    let signing = Signing::select(identity, generation)?;
+    if deploy(&home, source, signing, policy)? == pair::Outcome::Reused {
+        eprintln!(
+            "McMonad verified both installed apps and kept their running executables in place."
+        );
+        return Ok(());
+    }
     let apps = home.join("Applications");
-    pair::install(
-        &apps,
-        |stage| {
-            for name in APPS {
-                let previous = apps.join(name);
-                if previous.try_exists().step("locate the previous app")? {
-                    identify(&previous, name)?;
-                }
-            }
-            prepare(source, stage, identity)
-        },
-        || recompile(&home, &apps, policy),
-    )?;
     if let Err(e) = run(
         "register the daemon with LaunchServices",
         Command::new(REGISTER).arg("-f").arg(apps.join(CORE)),

@@ -55,15 +55,28 @@ impl Change {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Reused,
+    Replaced,
+}
+
 pub fn install(
     target: &Path,
+    reusable: impl FnOnce() -> Result<bool>,
     prepare: impl FnOnce(&Path) -> Result,
     finish: impl FnOnce() -> Result,
-) -> Result {
+) -> Result<Outcome> {
     fs::create_dir_all(target).step("create the Applications directory")?;
     let lock = File::open(target).step("open the Applications directory")?;
     lock.try_lock()
         .map_err(|e| Failure::Io("lock Applications for a single activation", e.into()))?;
+    // A live process can lose its Accessibility grant if its mapped image
+    // is unlinked, even when the replacement is byte-for-byte identical.
+    if reusable()? {
+        finish()?;
+        return Ok(Outcome::Reused);
+    }
     let stage = target.join(format!(".mcmonad-stage-{}", std::process::id()));
     DirBuilder::new()
         .mode(0o700)
@@ -97,5 +110,5 @@ pub fn install(
             stage.display()
         );
     }
-    Ok(())
+    Ok(Outcome::Replaced)
 }

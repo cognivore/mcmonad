@@ -31,8 +31,10 @@ let
     if cfg.config != null then builtins.path { path = cfg.config; name = "mcmonad-config"; }
     else if cfg.configFile != null then cfg.configFile else "";
   identity = if cfg.signingIdentity == null then "" else cfg.signingIdentity;
+  # Configuration changes require a restart but need no new app signatures.
+  signedBuild = builtins.hashString "sha256" (builtins.toJSON [ app installer identity ]);
   activate = action: lib.escapeShellArgs [
-    "run" installer action "${app}/Applications" identity
+    "run" installer action "${app}/Applications" identity signedBuild
   ];
 in
 {
@@ -60,18 +62,15 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Code-signing identity used to re-sign the bundled binaries on every
-        activation (a name or SHA-1 hash, as shown by
-        `security find-identity -v -p codesigning`). Signing with a stable
-        identity — e.g. your Apple Development or Developer ID certificate —
-        gives mcmonad-core a fixed code identity, so TCC grants (Accessibility,
-        Microphone, Speech Recognition) persist across rebuilds instead of
-        resetting each time the ad-hoc signature's cdhash changes. When null,
-        falls back to a self-signed `MCMonad` certificate if one is present,
-        otherwise the ad-hoc signature from the build is kept. With an
-        identity, the bundles are signed before they are installed: if
-        signing fails the activation stops and the installed apps are left
-        as they were.
+        Signing identity for new or changed bundles. Use a name or a
+        certificate fingerprint from `security find-identity -v -p codesigning`.
+        Keeping one signing identity lets macOS recognise the core across
+        upgrades. A switch of signer may require a new Accessibility grant.
+        Unchanged, valid bundles stay in place on repeated activations.
+        When null, use a local `MCMonad` certificate if present or retain
+        the original signatures. Ad-hoc signatures cannot preserve a grant
+        across changes to the signed code. A failed signing step leaves the
+        previous apps in place.
       '';
       example = "Apple Development: you@example.com (TEAMID)";
     };
@@ -195,7 +194,7 @@ in
           MCMONAD_WORKSPACE_CONTROL = if cfg.workspaceControl then "1" else "0";
           # launchd observes a new plist even though the installed path is stable.
           RESTART_ON = lib.mkDefault (builtins.hashString "sha256"
-            (builtins.toJSON [ app configSource identity cfg.onRecompileFailure ]));
+            (builtins.toJSON [ signedBuild configSource cfg.onRecompileFailure ]));
         };
         RunAtLoad = true;
         StandardOutPath = "${homeDir}/Library/Logs/mcmonad-launcher.log";

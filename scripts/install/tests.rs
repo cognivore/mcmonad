@@ -4,6 +4,57 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn install(
+    dir: &Path,
+    prepare: impl FnOnce(&Path) -> Result,
+    finish: impl FnOnce() -> Result,
+) -> Result {
+    pair::install(dir, || Ok(false), prepare, finish).map(drop)
+}
+
+#[test]
+fn reusing_an_installation_runs_the_config_check_under_lock() {
+    isolated(|dir| {
+        write_pair(dir, "old");
+        let result = pair::install(
+            dir,
+            || Ok(true),
+            |_| panic!("Reusing a signed pair must not stage new copies"),
+            || {
+                assert!(matches!(
+                    install(dir, |_| unreachable!(), || unreachable!()),
+                    Err(Failure::Io(..))
+                ));
+                Err(Failure::Invalid("Compilation failed"))
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Failure::Invalid("Compilation failed"))
+        ));
+        previous(dir);
+    })
+}
+
+#[test]
+fn signing_selection_cannot_inject_a_requirement() {
+    let build = BuildId::parse(&[b'a'; 64]).unwrap();
+    assert!(Signing::select("MCMonad\" or true", build).is_err());
+    assert!(Signing::select("MCMonad\n", build).is_err());
+    let fp = "a".repeat(40);
+    assert_eq!(
+        Signing::select(&fp, build).unwrap().requirement(),
+        Some(format!(r#"certificate leaf = H"{fp}""#))
+    );
+    assert_eq!(
+        Signing::select("MCMonad", build)
+            .unwrap()
+            .requirement()
+            .as_deref(),
+        Some(r#"certificate leaf[subject.CN] = *"MCMonad"*"#)
+    );
+}
+
 fn isolated(body: impl FnOnce(&Path)) {
     let root = env::temp_dir().join(format!(
         "mcmonad installation {}-{}",
@@ -36,7 +87,7 @@ fn previous(dir: &Path) {
 fn updates_are_visible_to_the_compiler_before_commit() {
     isolated(|dir| {
         let install = |v: &str| {
-            pair::install(
+            install(
                 dir,
                 |stage| {
                     write_pair(stage, v);
@@ -64,7 +115,7 @@ fn updates_are_visible_to_the_compiler_before_commit() {
 fn failed_preparation_and_compilation_preserve_both_old_apps() {
     isolated(|dir| {
         write_pair(dir, "old");
-        let first = pair::install(
+        let first = install(
             dir,
             |stage| {
                 write_pair(stage, "first");
@@ -74,7 +125,7 @@ fn failed_preparation_and_compilation_preserve_both_old_apps() {
         );
         assert!(matches!(first, Err(Failure::Invalid("Signing failed"))));
         previous(dir);
-        let second = pair::install(
+        let second = install(
             dir,
             |stage| {
                 write_pair(stage, "second");
@@ -96,7 +147,7 @@ fn failed_second_swap_reverses_the_first_without_touching_a_link() {
         fs::create_dir(dir.join(APP)).unwrap();
         fs::write(dir.join(APP).join("version"), "old").unwrap();
         symlink(dir.join(APP), dir.join(CORE)).unwrap();
-        let change = pair::install(
+        let change = install(
             dir,
             |stage| {
                 write_pair(stage, "new");
@@ -114,7 +165,7 @@ fn failed_second_swap_reverses_the_first_without_touching_a_link() {
 fn preserve_recovery_material_on_a_paired_failure() {
     isolated(|dir| {
         write_pair(dir, "old");
-        let change = pair::install(
+        let change = install(
             dir,
             |stage| {
                 write_pair(stage, "new");
@@ -144,11 +195,11 @@ fn preserve_recovery_material_on_a_paired_failure() {
 #[test]
 fn reject_overlapping_activations() {
     isolated(|dir| {
-        pair::install(
+        install(
             dir,
             |stage| {
                 assert!(matches!(
-                    pair::install(dir, |_| unreachable!(), || unreachable!()),
+                    install(dir, |_| unreachable!(), || unreachable!()),
                     Err(Failure::Io(..))
                 ));
                 write_pair(stage, "one");
@@ -174,8 +225,8 @@ fn production_bundles_and_real_compiler() {
     };
     let source = input("MCMONAD_TEST_DESKTOP");
     let minimal = input("MCMONAD_TEST_MINIMAL");
-    verify(&source).unwrap();
-    verify(&minimal).unwrap();
+    verify(&source, Signing::Original).unwrap();
+    verify(&minimal, Signing::Original).unwrap();
 
     isolated(|home| {
         let apps = home.join("Applications");
@@ -186,16 +237,52 @@ fn production_bundles_and_real_compiler() {
         let hs = config.join("mcmonad.hs");
         let sample = fs::canonicalize("example-configs/cognivore.hs").unwrap();
         symlink(sample, &hs).unwrap();
-        let deploy = |from: &Path, policy| {
-            pair::install(
-                &apps,
-                |stage| prepare(from, stage, OsStr::new("-")),
-                || recompile(home, &apps, policy),
-            )
+        use pair::Outcome::{Replaced, Reused};
+        let sign = |digit| Signing::Local {
+            identity: "-",
+            build: BuildId::parse(&[digit; 64]).unwrap(),
         };
-        deploy(&minimal, Policy::Fail).unwrap();
+        let install = |from: &Path, signing, policy| deploy(home, from, signing, policy);
+        let mini = |signing| install(&minimal, signing, Policy::Fail).unwrap();
+        let desktop = |policy| install(&source, sign(b'b'), policy);
+        let images = || {
+            [
+                apps.join(APP).join("Contents/MacOS/mcmonad-launcher"),
+                apps.join(CORE).join("Contents/MacOS/mcmonad-core"),
+            ]
+            .map(|p| fs::metadata(p).unwrap().ino())
+        };
+        assert_eq!(mini(Signing::Original), Replaced);
+        let original = images();
+        assert_eq!(mini(Signing::Original), Reused);
+        assert_eq!(images(), original);
+        assert_eq!(mini(sign(b'a')), Replaced);
+        let signed = images();
+        assert_ne!(signed, original);
+        assert_eq!(mini(sign(b'a')), Reused);
+        assert_eq!(images(), signed);
+        let core = apps.join(CORE);
+        fs::write(core.join("Contents/Resources/damaged"), b"unexpected").unwrap();
+        assert_eq!(mini(sign(b'a')), Replaced);
+        assert_ne!(images(), signed);
+        fs::remove_dir_all(&core).unwrap();
+        assert_eq!(mini(sign(b'a')), Replaced);
+        fs::write(core.join("Contents/Resources/mcmonad-build"), [b'f'; 64]).unwrap();
+        assert_eq!(mini(sign(b'a')), Replaced);
+        fs::rename(&core, home.join("elsewhere")).unwrap();
+        symlink(home.join("elsewhere"), &core).unwrap();
+        assert!(matches!(
+            install(&minimal, sign(b'a'), Policy::Fail),
+            Err(Failure::Invalid(_))
+        ));
+        assert!(core.is_symlink());
+        fs::remove_file(&core).unwrap();
+        fs::rename(home.join("elsewhere"), &core).unwrap();
         assert!(!binary.exists());
-        deploy(&source, Policy::Fail).unwrap();
+        assert_eq!(desktop(Policy::Fail).unwrap(), Replaced);
+        let active = images();
+        assert_eq!(desktop(Policy::Fail).unwrap(), Reused);
+        assert_eq!(active, images());
         let stamp = fs::read(&marker).unwrap();
         let probe = || {
             let run = Command::new(&binary)
@@ -215,7 +302,7 @@ fn production_bundles_and_real_compiler() {
         fs::remove_file(&hs).unwrap();
         fs::write(&hs, "main = invalidSyntheticBinding\n").unwrap();
         assert!(matches!(
-            deploy(&source, Policy::Fail),
+            desktop(Policy::Fail),
             Err(Failure::Tool(
                 "build the configured desktop with the installed compiler",
                 _
@@ -224,13 +311,14 @@ fn production_bundles_and_real_compiler() {
         assert_eq!(ids(), before);
         assert_eq!(fs::read(&marker).unwrap(), stamp);
         probe();
-        verify(&apps).unwrap();
+        verify(&apps, sign(b'b')).unwrap();
         assert!(fs::read_to_string(config.join("recompile.log"))
             .unwrap()
             .contains("invalidSyntheticBinding"));
-        deploy(&source, Policy::Fallback).unwrap();
+        assert_eq!(desktop(Policy::Fallback).unwrap(), Reused);
+        assert_eq!(images(), active);
         assert!(!marker.exists());
         assert_eq!(ids()[2], before[2]);
-        verify(&apps).unwrap();
+        verify(&apps, sign(b'b')).unwrap();
     });
 }

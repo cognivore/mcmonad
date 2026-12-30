@@ -131,6 +131,27 @@ enum SocketHistoryChecks {
         try await peer.close()
     }
 
+    @Test @MainActor static func rejectsBadBatchesBeforeDispatchAndKeepsTheConnection() async throws {
+        let server = SocketServer()
+        server.onCommand = { [weak server] command in
+            guard case .queryScreens = command else {
+                Issue.record("Only the final query should reach the dispatcher.")
+                return
+            }
+            server?.send(.ready)
+        }
+        let peer = try SocketPeer(server)
+        let commands = [
+            #"{"cmd":"set-frames","frames":[{"windowId":1,"pid":2,"frame":{"x":0,"y":0,"w":4,"h":4}},{"windowId":2,"pid":2,"frame":{"x":0,"y":0,"w":-4,"h":4}}]}"#,
+            #"{"cmd":"reveal","pid":2}"#,
+            #"{"cmd":"register-hotkeys","hotkeys":[{"id":-1,"keyCode":0,"modifiers":0}]}"#,
+            #"{"cmd":"query-screens"}"#,
+        ]
+        try await peer.write(Data((commands.joined(separator: "\n") + "\n").utf8))
+        #expect(try await Reply.next(peer) == Reply(event: "ready", id: nil))
+        try await peer.close()
+    }
+
     @Test @MainActor static func checksLineLimitEvenWhenNewlineArrivesWithLastByte() async throws {
         let server = SocketServer()
         var admitted = 0

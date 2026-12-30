@@ -34,7 +34,7 @@ final class HotkeyManager {
         for spec in hotkeys {
             var hotkeyId = EventHotKeyID()
             hotkeyId.signature = OSType(kHotkeySignature)
-            hotkeyId.id = UInt32(spec.id)
+            hotkeyId.id = spec.id
 
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(

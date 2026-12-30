@@ -66,12 +66,8 @@ module MCMonad.Runtime.Operations
     ) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (Exception(..), IOException, catch, evaluate, throwIO)
-import Control.Monad (forM_, guard, void, unless, when)
-import qualified Data.ByteString.Lazy as LBS
-import Data.IORef (atomicModifyIORef', readIORef, writeIORef)
+import Control.Exception (Exception(..), evaluate, throwIO)
+import Control.Monad (forM_, guard, unless, when)
 import Data.Int (Int32)
 import Data.List (sortBy)
 import Data.Word (Word32)
@@ -81,14 +77,7 @@ import Data.Ord (Down(..), comparing)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
-import System.Directory (copyFile, doesFileExist, getHomeDirectory)
 import System.Environment (lookupEnv)
-import System.FilePath ((</>))
-import System.IO (readFile')
-import System.IO.Unsafe (unsafePerformIO)
-import System.IO.Error (isPermissionError)
-import qualified System.Posix.Files as Posix
-import System.Posix.Signals (nullSignal, signalProcess)
 
 import MCMonad.Affinity (focusByRole, placeForRoles, viewByRole)
 import qualified XMonad.StackSet as W
@@ -103,11 +92,8 @@ import MCMonad.Kernel.Geometry
     , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag )
 import MCMonad.IPC
 import MCMonad.ManageHook (ManageHook, runManageHook)
-import MCMonad.Persistence
-    ( SerialState(..), persistenceVersion, windowSetToSerial
-    , mergePending, placementOf, placePending
-    , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
-    )
+import MCMonad.Persistence (placementOf, placePending)
+import MCMonad.Runtime.StateFile
 
 -- | Apply one edit, then interpret a complete display plan. The user's
 -- layout sees the new workspace and any sticky moves before it runs.
@@ -201,50 +187,6 @@ applyPlan plan = withConnection $ \conn -> do
     notifySnapshot Indicator
     warp <- gets warpOnSwitch
     when warp $ forM_ (K.warp plan) (send . uncurry WarpMouse)
-
--- | Persist the current state, at most once per 'saveThrottleSeconds'.
---
--- Called at the end of 'windows', and also from the focus-resolution
--- path in "MCMonad.Main", which mutates the windowset directly (a
--- focus change across already-displayed workspaces moves no frames, so
--- it deliberately skips the whole 'windows' cycle — but it *does*
--- change which workspace is current, and that has to survive a
--- restart).
---
--- A throttled call is deferred, not dropped: the snapshot is mirrored
--- into 'latestSnapshot' on every call and, when the write is skipped,
--- a one-shot flush of that mirror is scheduled for when the throttle
--- window ends. Before this, the second of two state changes inside
--- 250ms stayed unwritten until the next unrelated change — and a
--- deploy-restart in that gap lost it. The same mirror is what the
--- exit path in "MCMonad.Main" writes.
-maybeSaveState :: M ()
-maybeSaveState = do
-    snap <- currentSnapshot
-    ref <- asks latestSnapshot
-    armed <- asks saveArmed
-    io $ writeIORef ref (Just snap)
-    now <- io getCurrentTime
-    last' <- gets lastSaveAt
-    let due = case last' of
-            Nothing -> True
-            Just t  -> diffUTCTime now t >= saveThrottleSeconds
-    if due
-        then do
-            modify $ \s -> s { lastSaveAt = Just now }
-            io $ saveStateIO snap
-        else io $ do
-            alreadyArmed <- atomicModifyIORef' armed (\a -> (True, a))
-            unless alreadyArmed $ void $ forkIO $ do
-                threadDelay (round (saveThrottleSeconds * 1000000))
-                writeIORef armed False
-                readIORef ref >>= mapM_ saveStateIO
-
--- | Maximum frequency for 'windows'-driven persistence writes. The
--- 'restart' path bypasses this — the final snapshot before Mod-q's
--- 'exec' is always written immediately.
-saveThrottleSeconds :: NominalDiffTime
-saveThrottleSeconds = 0.25
 
 -- | Re-send the park command for every managed window that should not be
 -- on screen. macOS un-parks hidden windows in bulk during native-fullscreen
@@ -751,206 +693,6 @@ revealing action = do
     after <- gets (place . windowset)
     when (after /= before) $ withConnection $ \conn -> io $
         sendCommand conn (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> snd after))
-
--- | Publish and persist immediately for an explicit user action or a restart.
--- A subsequent deferred save and the exit handler must see this same value.
-saveNow :: M ()
-saveNow = do
-    snap <- currentSnapshot
-    ref <- asks latestSnapshot
-    io $ writeIORef ref (Just snap) >> saveStateIO snap
-
--- ---------------------------------------------------------------------------
--- State persistence
-
--- | Gather everything the state file records from 'MState'. The single
--- source for every save site, so they can never disagree about what
--- gets written.
-currentSnapshot :: M StateSnapshot
-currentSnapshot = do
-    ws   <- gets windowset
-    def  <- asks layoutDefault
-    ts   <- gets timers
-    nid  <- gets nextTimerId
-    pend <- gets pendingRestore
-    learned <- gets learnedAffinity
-    natives <- gets nativeFloats
-    return StateSnapshot
-        { snWindowSet   = ws
-        , snLayoutDefault = def
-        , snAffinity    = visibleAffinities ws
-        , snLearned     = learned
-        , snNativeFloats = natives
-        , snTimers      = ts
-        , snNextTimerId = nid
-        , snPending     = pend
-        }
-
--- | Atomically write a 'StateSnapshot' to
--- @~\/.config\/mcmonad\/mcmonad.state@.
---
--- Called automatically by 'windows' (throttled — see
--- 'saveThrottleSeconds'), explicitly by 'restart' before @exec@, and
--- by the exit path in "MCMonad.Main". Pending windows are written on
--- their workspaces ('mergePending'), so the file records where every
--- window belongs whether or not the daemon has confirmed it yet, and
--- a restart in the middle of a restore re-derives the same pending
--- set. Write is atomic via tempfile + rename. File mode is 0600.
--- Errors are logged but never raised; a transient disk hiccup must
--- not crash the WM.
-saveStateIO :: StateSnapshot -> IO ()
-saveStateIO snap = do
-    let ws = mergePending (snPending snap) (snWindowSet snap)
-        snapshot = windowSetToSerial ws (snAffinity snap)
-                                     (snTimers snap) (snNextTimerId snap)
-        extras = pruneExtras
-            (S.fromList (map W.tag (W.workspaces ws)))
-            (S.fromList (W.allWindows ws))
-            (StateExtras (snLearned snap) (snNativeFloats snap)
-                         (Just (snapshotLayouts (snLayoutDefault snap) ws)))
-    sf <- getStateFile
-    -- One writer at a time. The event loop, the deferred flush thread and
-    -- the exit path all save, and they share the temporary files.
-    withMVar stateWriteLock $ \() ->
-        (do writeFileAtomic (extrasFileFor sf) (LBS.writeFile `flip` encodeExtras extras)
-            writeFileAtomic sf (`writeFile` show snapshot))
-            `catch` \e ->
-                logTS $ "mcmonad: state save failed: " ++ show (e :: IOException)
-
--- | Serialises writes of the state files within this process. The brain is
--- their only writer, but it writes from more than one thread.
-stateWriteLock :: MVar ()
-stateWriteLock = unsafePerformIO (newMVar ())
-{-# NOINLINE stateWriteLock #-}
-
--- | Write a file so that a reader sees either the old contents or the new,
--- never a partial write: fill a temporary file beside it, make it private,
--- and rename it into place.
-writeFileAtomic :: FilePath -> (FilePath -> IO ()) -> IO ()
-writeFileAtomic path fill = do
-    let tmp = path ++ ".tmp"
-    fill tmp
-    Posix.setFileMode tmp 0o600
-    Posix.rename tmp path
-
--- | Keep a copy of the state file as it is on disk now, under
--- @mcmonad.state@ plus the given suffix. For the moments when this start
--- is about to save something that holds less than the file does.
-keepStateCopy :: String -> IO ()
-keepStateCopy suffix = do
-    sf <- getStateFile
-    (do copyFile sf (sf ++ suffix)
-        Posix.setFileMode (sf ++ suffix) 0o600
-        logTS $ "mcmonad: kept a copy of the saved state at " ++ sf ++ suffix)
-        `catch` \e ->
-            logTS $ "mcmonad: could not keep " ++ sf ++ suffix ++ ": " ++ show (e :: IOException)
-
--- | The file beside the state file that holds 'StateExtras'.
-extrasFileFor :: FilePath -> FilePath
-extrasFileFor = (++ ".extras")
-
--- | Read the state saved beside the main file. A missing file is the
--- ordinary first start after an upgrade from a brain that never wrote one,
--- and yields 'noExtras'. A file that cannot be read or understood is moved
--- aside to @.extras.bak@ and reported; what it held (which screen hidden
--- workspaces prefer, which windows are native floats) is then unknown, and
--- 'noExtras' says so.
-loadExtrasIO :: IO StateExtras
-loadExtrasIO = do
-    ef <- extrasFileFor <$> getStateFile
-    exists <- doesFileExist ef
-    if not exists then return noExtras else
-        (do bytes <- LBS.readFile ef
-            case decodeExtras bytes of
-                Right extras -> return extras
-                Left err -> do
-                    logTS $ "mcmonad: " ++ ef ++ " not understood (" ++ err ++ "); moving to .bak"
-                    Posix.rename ef (ef ++ ".bak")
-                    return noExtras)
-            `catch` \e -> do
-                logTS $ "mcmonad: could not read " ++ ef ++ ": " ++ show (e :: IOException)
-                return noExtras
-
--- | Read the saved state from disk, if any. Returns 'Nothing' when:
---
---   * the file doesn't exist (first-ever run on this user);
---   * the file fails to parse (older format, hand-edited, corrupt);
---   * the @ssVersion@ field is unsupported (version 3 is migrated on save).
---
--- In the failure cases, the stale file is moved aside to
--- @mcmonad.state.bak@ so the next 'saveStateIO' doesn't overwrite
--- what might be the only copy the user has — they can recover it
--- manually if they want.
---
--- On success the snapshot just loaded is also copied to
--- @mcmonad.state.prev@. The first save of the new session overwrites
--- @mcmonad.state@ with whatever the restore produced; if that ever
--- turns out to be wrong, the previous session's last snapshot is
--- still on disk to recover from by hand.
-loadStateIO :: IO (Maybe (SerialState WindowRef))
-loadStateIO = do
-    sf <- getStateFile
-    exists <- doesFileExist sf
-    if not exists
-        then return Nothing
-        else (do
-            contents <- readFile' sf
-            case reads contents of
-                [(saved, _)]
-                    | ssVersion saved `elem` [3, persistenceVersion] -> do
-                        logTS $
-                            "mcmonad: loaded saved state from " ++ sf
-                        keepPrevious sf contents
-                        return (Just saved)
-                _ -> do
-                    logTS $
-                        "mcmonad: saved state at " ++ sf
-                        ++ " is unreadable or has wrong version; moving to .bak"
-                    Posix.rename sf (sf ++ ".bak")
-                    return Nothing)
-            `catch` \e -> do
-                -- Could not even read it. The next save would replace it,
-                -- so move it aside first; a rename needs no read access.
-                logTS $
-                    "mcmonad: state load failed: " ++ show (e :: IOException)
-                    ++ "; moving the file to .bak"
-                Posix.rename sf (sf ++ ".bak") `catch` \e' ->
-                    logTS $ "mcmonad: could not move it aside: " ++ show (e' :: IOException)
-                return Nothing
-  where
-    keepPrevious sf contents = do
-        let prev = sf ++ ".prev"
-            tmp  = prev ++ ".tmp"
-        (do writeFile tmp contents
-            Posix.setFileMode tmp 0o600
-            Posix.rename tmp prev)
-            `catch` \e ->
-                logTS $ "mcmonad: could not keep " ++ prev
-                    ++ ": " ++ show (e :: IOException)
-
--- | Is a process with this pid still running?
---
--- The one piece of positive evidence the restore can get about a
--- saved window the daemon did not enumerate: a window cannot outlive
--- its process, so a dead pid means a dead window, while a live pid
--- means nothing either way and the window stays pending. POSIX
--- @kill(2)@ with the null signal — the same portable process-table
--- access 'spawn' and 'restart' already rely on, not a macOS API.
--- @EPERM@ is "exists, not ours": alive.
-pidAlive :: Int32 -> IO Bool
-pidAlive pid =
-    (signalProcess nullSignal (fromIntegral pid) >> return True)
-        `catch` \e -> return (isPermissionError (e :: IOException))
-
--- | The mcmonad config directory: @~\/.config\/mcmonad@.
-getConfigDir :: IO FilePath
-getConfigDir = do
-    home <- getHomeDirectory
-    return (home </> ".config" </> "mcmonad")
-
--- | Path to the serialised state file for transparent restart.
-getStateFile :: IO FilePath
-getStateFile = (</> "mcmonad.state") <$> getConfigDir
 
 -- ---------------------------------------------------------------------------
 -- Screens

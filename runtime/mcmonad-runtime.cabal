@@ -21,6 +21,8 @@ library
     MCMonad.Persistence
   other-modules:
     MCMonad.Runtime.Action
+    MCMonad.Runtime.Snapshot
+    MCMonad.Runtime.StateFile
     MCMonad.Wire.Instances
   build-depends:
     base >= 4.16 && < 5,
@@ -52,3 +54,14 @@ test-suite minimal
   ghc-options: -Wall -threaded
   build-depends: base, mcmonad-runtime, aeson, bytestring, network, process,
                  unix, directory, filepath, text
+
+test-suite concurrency
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: tests/concurrency src
+  other-modules:
+    MCMonad.Runtime.Action
+    MCMonad.Runtime.Snapshot
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat -threaded
+  build-depends: base, time

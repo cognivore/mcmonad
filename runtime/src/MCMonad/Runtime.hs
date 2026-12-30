@@ -8,7 +8,7 @@ module MCMonad.Runtime
 
 import Control.Concurrent (myThreadId, threadDelay)
 import Control.Monad (forever, guard, unless, void, when)
-import Data.IORef (IORef, newIORef, readIORef)
+import Data.IORef (newIORef)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -32,6 +32,7 @@ import MCMonad.Kernel.Focus
     ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
 import MCMonad.IPC
 import MCMonad.Runtime.Operations
+import MCMonad.Runtime.StateFile (flushSnapshot)
 import MCMonad.Persistence
     ( SerialState(..), serialToWindowSet, partitionPending
     , StateExtras(..), noExtras, pruneExtras, restoreLayouts
@@ -208,20 +209,6 @@ launch extensions cfg = do
                 let dispatch = handleEvent extensions debug cfg hotkeyIdMap
                 eventLoop (userCodeDef () . dispatch) deferred
     Action.runUntilStopped launchAction (flushSnapshot snapRef)
-
--- | Write the mirrored snapshot one last time. Runs on every way out of
--- the event loop: a stop signal (see 'launch'), the daemon's socket
--- closing under us, an uncaught error. The launcher stops the daemon
--- first and the brain second on every deploy, so the socket-closed
--- path is the common one.
-flushSnapshot :: IORef (Maybe StateSnapshot) -> IO ()
-flushSnapshot ref = do
-    m <- readIORef ref
-    case m of
-        Nothing   -> return ()
-        Just snap -> do
-            saveStateIO snap
-            logTS "mcmonad: final state written"
 
 -- | What 'restoreSnapshot' rebuilds from the saved state.
 data Restored = Restored

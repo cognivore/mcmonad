@@ -34,32 +34,12 @@ jobs:
             allowed-impure-host-deps = /System/Library /bin/sh /dev /usr/lib /usr/bin /Applications/Xcode.app /Library/Developer/CommandLineTools
       - name: Build .app bundle
         run: nix build .#mcmonad-app
-      - name: Verify .app bundle
-        run: |
-          APP="result/Applications/MCMonad.app/Contents"
-          echo "=== Binaries ==="
-          ls -la "$APP/MacOS/"
-          echo "=== GHC ==="
-          ls -la "$APP/GHC/bin/" | head -5
-          ls -la "$APP/GHC/topdir/" | head -5
-          echo "=== Frameworks ==="
-          ls -la "$APP/Frameworks/"
-          echo "=== Checking for nix store refs ==="
-          FAIL=0
-          for f in "$APP/MacOS/mcmonad" "$APP/MacOS/mcmonad-core" "$APP/GHC/bin/"* "$APP/Frameworks/"*.dylib; do
-            [ -f "$f" ] || continue
-            if otool -L "$f" 2>/dev/null | grep /nix/store; then
-              echo "FAIL: $(basename $f) still has nix store references"
-              FAIL=1
-            fi
-          done
-          if [ "$FAIL" -eq 1 ]; then exit 1; fi
-          echo "All clear"
+      - name: Verify both apps and recompile the example configs
+        run: nix run .#verify-bundle -- result/Applications
       - name: Package dev release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          cp -r result/Applications/MCMonad.app .
-          zip -r MCMonad-dev-arm64.zip MCMonad.app
+        working-directory: result/Applications
+        run: /usr/bin/zip -qry "$GITHUB_WORKSPACE/MCMonad-dev-arm64.zip" MCMonad.app MCMonadCore.app
       - name: Update dev release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -76,7 +56,6 @@ jobs:
 
             ### Install
             1. Download and unzip `MCMonad-dev-arm64.zip`
-            2. Move `MCMonad.app` to `/Applications/`
+            2. Move both `MCMonad.app` and `MCMonadCore.app` to `/Applications/`
             3. Double-click to launch — it will install itself as a login item
             4. Grant Accessibility permission when prompted
-            5. To bypass Gatekeeper: `xattr -cr /Applications/MCMonad.app`

@@ -1,5 +1,7 @@
 # Configuring mcmonad
 
+*AI-assisted update to bundle verification by GPT-6. Reasoning effort unavailable.*
+
 mcmonad is configured the way xmonad is: you write Haskell in
 `~/.config/mcmonad/mcmonad.hs`, it compiles, and it runs. This page covers
 **standalone `.app` users** — people who installed `MCMonad.app` from a release
@@ -94,19 +96,18 @@ launchctl kickstart -k "gui/$(id -u)/com.mcmonad.agent" 2>/dev/null \
 
 The bundle ships a self-contained GHC: its package database and the C libraries
 a config links (X11/Xft, pulled in by `xmonad-contrib`) are inside the `.app`,
-repointed off `/nix/store`. If you suspect the bundle itself is broken (e.g. a
-config that should compile won't), run the bundled verifier — it compiles a
-trial config and asserts the result is self-contained and runnable:
+repointed off `/nix/store`. To check both apps, run the following from a McMonad checkout with Nix installed.
+Pass the directory containing the two apps.
 
-```bash
-scripts/verify-bundle-recompile.sh /path/to/MCMonad.app
+```
+nix run .#verify-bundle -- /Applications
 ```
 
-A `PASS` means the bundle can recompile configs with no `/nix/store`. A `FAIL`
-prints exactly which check broke (dead package-DB paths, a link failure, or a
-dyld failure at runtime) — that's a packaging bug, not your config. This script
-is also the release/CI gate (see `BUGREPORT-standalone-modq-recompile.md` for
-the class of bug it guards against).
+The verifier checks the daemon signature and GHC package database, compiles
+both example configurations with the bundled compiler, checks their dynamic
+library references and runs them with `--protocol-version`. A mismatch with
+the launcher's version stamp fails the check. The test leaves your configuration
+and running window manager alone.
 
 ## Things to not do
 

@@ -27,33 +27,12 @@ jobs:
       - name: Build .app bundle
         run: nix build .#mcmonad-app
 
-      - name: Verify no nix store references
-        run: |
-          APP="result/Applications/MCMonad.app/Contents"
-          FAIL=0
-          for f in "$APP/MacOS/mcmonad" "$APP/MacOS/mcmonad-core" "$APP/GHC/bin/"* "$APP/Frameworks/"*.dylib; do
-            [ -f "$f" ] || continue
-            if otool -L "$f" 2>/dev/null | grep /nix/store; then
-              echo "FAIL: $(basename $f) still references nix store"
-              FAIL=1
-            fi
-          done
-          if [ "$FAIL" -eq 1 ]; then exit 1; fi
-          echo "Verification passed"
-
-      - name: Verify standalone recompile works (no /nix needed)
-        run: |
-          chmod +x scripts/verify-bundle-recompile.sh
-          scripts/verify-bundle-recompile.sh result/Applications/MCMonad.app
+      - name: Verify both apps and recompile the example configs
+        run: nix run .#verify-bundle -- result/Applications
 
       - name: Package
-        run: |
-          # Ship BOTH top-level bundles. MCMonadCore.app is a separate top-level
-          # app (its own TCC identity com.mcmonad.core) — without it the mic /
-          # voice input can't get a Microphone/Speech grant on the user's Mac.
-          cp -r result/Applications/MCMonad.app .
-          cp -r result/Applications/MCMonadCore.app .
-          zip -r "MCMonad-${{ github.ref_name }}-arm64.zip" MCMonad.app MCMonadCore.app
+        working-directory: result/Applications
+        run: /usr/bin/zip -qry "$GITHUB_WORKSPACE/MCMonad-$GITHUB_REF_NAME-arm64.zip" MCMonad.app MCMonadCore.app
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -66,7 +45,7 @@ jobs:
 
             ### Install
             1. Download and unzip `MCMonad-${{ github.ref_name }}-arm64.zip`
-            2. Move `MCMonad.app` to `/Applications/`
+            2. Move both `MCMonad.app` and `MCMonadCore.app` to `/Applications/`
             3. Double-click to launch — it will install itself as a login item
             4. Grant Accessibility permission when prompted
 
@@ -74,4 +53,4 @@ jobs:
             ```
             /Applications/MCMonad.app/Contents/MacOS/mcmonad-launcher --uninstall
             ```
-            Then delete the app.
+            Then delete both apps.

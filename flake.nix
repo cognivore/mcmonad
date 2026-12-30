@@ -186,6 +186,14 @@
           };
         };
 
+        apps.verify-bundle = {
+          type = "app";
+          program = builtins.toString (pkgs.writers.writeRust "verify-bundle" {
+            rustcArgs = [ "--edition=2021" "-Dwarnings" ];
+          } (builtins.readFile ./scripts/verify-bundle.rs));
+          meta.description = "Compile the example configs with a standalone pair of McMonad apps";
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             (hsPkgs.ghcWithPackages (hp: [

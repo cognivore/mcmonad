@@ -66,3 +66,12 @@ test-suite concurrency
   default-language: GHC2021
   ghc-options: -Wall -Wcompat -threaded
   build-depends: base, time
+
+test-suite storage
+  type: exitcode-stdio-1.0
+  main-is: Storage.hs
+  hs-source-dirs: tests src
+  other-modules: MCMonad.Runtime.Action
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+  build-depends: base, mcmonad-runtime, bytestring, directory, filepath, text, unix

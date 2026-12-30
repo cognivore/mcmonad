@@ -44,6 +44,7 @@ module MCMonad.Runtime.Operations
     , jumpToActiveWindow
     , revealing
     , saveNow
+    , saveBeforeRestart
       -- * State persistence
     , currentSnapshot
     , saveStateIO

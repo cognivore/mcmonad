@@ -101,9 +101,9 @@ applyPlan plan = withConnection $ \conn -> do
     unless (null frames) $
         send (SetFrames (map toFrameAssignment frames))
     unless (null (K.raise plan)) $
-        send (ShowWindows (map wrWindowId (K.raise plan)))
+        send (ShowWindows (K.raise plan))
     unless (null (K.park plan)) $
-        send (HideWindows (map wrWindowId (K.park plan)))
+        send (HideWindows (K.park plan))
     forM_ (K.focus plan) $ \w -> send (FocusWindow (wrWindowId w) (wrPid w))
 
     now <- io getCurrentTime
@@ -132,7 +132,7 @@ reassertHiddenWindows = do
     let toHide = K.hiddenWindows stickySet ws
     unless (null toHide) $ do
         conn <- asks connection
-        io $ sendCommand conn (HideWindows (map wrWindowId toHide))
+        io $ sendCommand conn (HideWindows toHide)
 
 -- | Ignore stale readbacks and retry a refused move through a full
 -- layout pass. A lone frame command can fail while an app changes screens.

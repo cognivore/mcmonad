@@ -43,7 +43,7 @@ withFocused :: (WindowRef -> M ()) -> M ()
 withFocused f = withWindowSet $ \ws -> forM_ (W.peek ws) f
 
 reveal :: WindowRef -> M ()
-reveal w = send (ShowWindows [wrWindowId w])
+reveal w = send (ShowWindows [w])
 
 setFocus :: WindowRef -> M ()
 setFocus w = send (FocusWindow (wrWindowId w) (wrPid w))

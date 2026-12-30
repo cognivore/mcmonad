@@ -33,8 +33,8 @@ package enum IPCCommand: Decodable, Sendable {
     /// The user asked to see this window or, with none, an empty workspace:
     /// go to the macOS Space that shows it.
     case reveal(window: (windowId: UInt32, pid: Int32)?)
-    case hideWindows(windowIds: [UInt32])
-    case showWindows(windowIds: [UInt32])
+    case hideWindows([WindowTarget])
+    case showWindows([WindowTarget])
     case queryWindows
     case queryScreens
     case registerHotkeys(hotkeys: [HotkeySpec])
@@ -73,31 +73,16 @@ package enum IPCCommand: Decodable, Sendable {
         let cmd = try container.decode(CmdType.self, forKey: .cmd)
         switch cmd {
         case .setFrames:
-            var entries = try container.nestedUnkeyedContainer(forKey: .frames)
-            var frames: [FrameAssignment] = []
-            var windows = Set<UInt32>()
-            while !entries.isAtEnd {
-                let assignment = try entries.decode(FrameAssignment.self)
-                guard windows.insert(assignment.windowId).inserted else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .frames, in: container,
-                        debugDescription: "Frame assignment \(frames.count + 1) repeats a window ID. Each window needs a single frame."
-                    )
-                }
-                frames.append(assignment)
-            }
-            self = .setFrames(frames: frames)
+            self = .setFrames(frames: try container.distinctWindows(.frames, by: \.windowId))
         case .focusWindow:
             let target = try container.windowTarget()
             self = .focusWindow(windowId: target.windowId, pid: target.pid)
         case .reveal:
             self = .reveal(window: try container.windowTargetIfPresent())
         case .hideWindows:
-            let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
-            self = .hideWindows(windowIds: windowIds)
+            self = .hideWindows(try container.distinctWindows(.windows, by: \.windowId))
         case .showWindows:
-            let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
-            self = .showWindows(windowIds: windowIds)
+            self = .showWindows(try container.distinctWindows(.windows, by: \.windowId))
         case .queryWindows:
             self = .queryWindows
         case .queryScreens:
@@ -137,9 +122,7 @@ package enum IPCCommand: Decodable, Sendable {
         case .setLinkBrowsers:
             self = .desktop(.setLinkBrowsers(bundleIds: try container.decode([String].self, forKey: .bundleIds)))
         case .openLink:
-            let window: (UInt32, Int32)? = try container.decodeIfPresent(UInt32.self, forKey: .windowId).map {
-                ($0, try container.decode(Int32.self, forKey: .pid))
-            }
+            let window = try container.windowTargetIfPresent()
             self = .desktop(.openLink(
                 id: try container.decode(Int.self, forKey: .id), window: window,
                 quiet: try container.decode(Bool.self, forKey: .quiet),

@@ -49,8 +49,8 @@ data Command
       -- 'FocusWindow' nor 'ShowWindows' enters or leaves. Only ever sent
       -- for something the user did ('MCMonad.Main.revealing'): a window
       -- that opens or closes by itself must not take them out of a game.
-    | HideWindows [Word32]
-    | ShowWindows [Word32]
+    | HideWindows [WindowRef]
+    | ShowWindows [WindowRef]
     | QueryWindows
     | QueryScreens
     | RegisterHotkeys [HotkeySpec]
@@ -235,14 +235,10 @@ instance Aeson.ToJSON Command where
     toJSON (Reveal target) = Aeson.object $
         ("cmd" .= ("reveal" :: Text))
         : concat [ ["windowId" .= wid, "pid" .= pid] | Just (wid, pid) <- [target] ]
-    toJSON (HideWindows wids) = Aeson.object
-        [ "cmd"       .= ("hide-windows" :: Text)
-        , "windowIds" .= wids
-        ]
-    toJSON (ShowWindows wids) = Aeson.object
-        [ "cmd"       .= ("show-windows" :: Text)
-        , "windowIds" .= wids
-        ]
+    toJSON (HideWindows targets) = Aeson.object
+        [ "cmd" .= ("hide-windows" :: Text), "windows" .= targets ]
+    toJSON (ShowWindows targets) = Aeson.object
+        [ "cmd" .= ("show-windows" :: Text), "windows" .= targets ]
     toJSON QueryWindows = Aeson.object
         [ "cmd" .= ("query-windows" :: Text)
         ]

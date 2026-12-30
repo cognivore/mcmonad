@@ -11,17 +11,18 @@ import Control.Monad (replicateM_, unless, void)
 import Data.Aeson
 import Data.Text (Text)
 
+import MCMonad (WindowRef(..))
 import MCMonad.Operations (maxParkRetries)
 import Replay
 
 main :: IO ()
 main = replayMain "park retry" replay
 
-data Effect = Hide [Int] | Cmd Text deriving (Show, Eq)
+data Effect = Hide [WindowRef] | Cmd Text deriving (Show, Eq)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> o .: "cmd" >>= \case
-        "hide-windows" -> Hide <$> o .: "windowIds"
+        "hide-windows" -> Hide <$> o .: "windows"
         cmd -> pure (Cmd cmd)
 
 replay :: Brain -> IO ()
@@ -46,14 +47,14 @@ replay brain = do
     view "r1"
     create 42 402
     replicateM_ 100 reportOnScreen
-    expect "A hidden window reporting itself on screen" (replicate maxParkRetries [41])
+    expect "A hidden window reporting itself on screen" (replicate maxParkRetries [WindowRef 41 401])
     event brain "menu-view-workspace" ["tag" .= ("2" :: Text)]
     hides <- parked
-    unless (any (41 `elem`) hides) $
+    unless (any (WindowRef 41 401 `elem`) hides) $
         fail ("Switching workspace should park it again. The daemon was asked to hide " ++ show hides)
     -- The same screens reported again is what an active Space change is.
     event brain "screens-changed" ["screens" .= [screenInfo]]
     again <- parked
-    unless (any (\ids -> all (`elem` ids) [41, 42]) again) $
+    unless (any (\ids -> all (`elem` ids) [WindowRef 41 401, WindowRef 42 402]) again) $
         fail ("A screens report should park every hidden window. The daemon was asked to hide " ++ show again)
     putStrLn "Park retry replay passed: a window that will not park is left until something changes."

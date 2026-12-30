@@ -13,7 +13,8 @@ Control is off by default. In Home Manager, set
 That installs `mcmonadctl` and starts the brain with
 `MCMONAD_WORKSPACE_CONTROL=1`. For a manual build, `nix build .#mcmonad`
 provides both binaries. Set that variable in the brain's environment at
-launch. Use a matched brain and Swift core speaking protocol 20.
+launch. The paired apps speak protocol 21. The control client and its
+JSON replies still use version 1.
 
 **Every local process that can connect as your macOS user can use these
 commands.** That includes background agents. McMonad checks the socket

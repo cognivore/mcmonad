@@ -1,6 +1,10 @@
 import Foundation
 
+// The paired brain checks this before registering keys or changing windows.
+let windowProtocolVersion = 21
+
 enum WireKey: String, CodingKey {
+    case protocolVersion
     case event, cmd, windowId, windowIds, pid, want
     case title, appName, bundleId, subrole, isDialog, isFixedSize, hasCloseButton, hasFullscreenButton
     case frame, frames, screens, hotkeyId, hotkeys, tag, x, y, on, snapshot, mode
@@ -9,6 +13,23 @@ enum WireKey: String, CodingKey {
 }
 
 extension KeyedDecodingContainer where Key == WireKey {
+    func distinctWindows<T: Decodable>(_ key: WireKey, by id: KeyPath<T, UInt32>) throws -> [T] {
+        var entries = try nestedUnkeyedContainer(forKey: key)
+        var result: [T] = []
+        var seen = Set<UInt32>()
+        while !entries.isAtEnd {
+            let value = try entries.decode(T.self)
+            guard seen.insert(value[keyPath: id]).inserted else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: key, in: self,
+                    debugDescription: "Entry \(result.count + 1) repeats a window ID. Each window needs a single assignment."
+                )
+            }
+            result.append(value)
+        }
+        return result
+    }
+
     func windowTarget() throws -> (windowId: UInt32, pid: Int32) {
         guard let target = try windowTargetIfPresent() else {
             throw DecodingError.dataCorruptedError(

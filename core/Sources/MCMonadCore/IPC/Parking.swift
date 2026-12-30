@@ -1,6 +1,13 @@
 import CoreGraphics
 import MCWindowModel
 
+extension WindowTarget {
+    func resolve(using query: (UInt32) -> WindowSnapshot?) -> WindowSnapshot? {
+        guard let value = query(windowId), value.windowId == windowId, value.pid == pid else { return nil }
+        return value
+    }
+}
+
 struct Parking {
     /// Each successful hide starts a distinct watch. Showing and hiding
     /// the same window again must not revive an earlier timer.
@@ -29,11 +36,16 @@ struct Parking {
     }
 
     mutating func placed(_ frame: FrameAssignment) {
-        if active[frame.windowId]?.pid == frame.pid { shown(frame.windowId) }
+        shown(frame.windowId, pid: frame.pid)
     }
 
-    mutating func shown(_ windowId: UInt32) {
-        active[windowId] = nil
+    mutating func shown(_ windowId: UInt32, pid: pid_t) {
+        if active[windowId]?.pid == pid { active[windowId] = nil }
+    }
+
+    mutating func retired(_ windowId: UInt32, pid: pid_t) {
+        shown(windowId, pid: pid)
+        if strays[windowId] == pid { strays[windowId] = nil }
     }
 
     func isWatching(_ watch: Watch) -> Bool {
@@ -41,7 +53,7 @@ struct Parking {
     }
 
     mutating func finish(_ watch: Watch) {
-        if isWatching(watch) { shown(watch.windowId) }
+        if isWatching(watch) { active[watch.windowId] = nil }
     }
 
     /// A window pulled back by macOS needs a free edge on every later

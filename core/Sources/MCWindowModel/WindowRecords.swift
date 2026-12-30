@@ -137,6 +137,15 @@ extension ScreenInfo: Codable {
     }
 }
 
+package struct WindowTarget: Decodable, Sendable {
+    package let windowId: UInt32
+    package let pid: Int32
+
+    package init(from decoder: Decoder) throws {
+        (windowId, pid) = try decoder.container(keyedBy: WireKey.self).windowTarget()
+    }
+}
+
 package struct FrameAssignment: Codable, Sendable {
     package let windowId: UInt32
     package let pid: Int32

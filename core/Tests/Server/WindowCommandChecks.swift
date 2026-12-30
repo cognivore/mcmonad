@@ -7,6 +7,38 @@ enum WindowCommandChecks {
         try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8))
     }
 
+    @Test static func announceWindowIdentityProtocol() throws {
+        struct Greeting: Decodable {
+            let event: String
+            let protocolVersion: Int
+        }
+        let bytes = try JSONEncoder().encode(IPCEvent.ready)
+        let greeting = try JSONDecoder().decode(Greeting.self, from: bytes)
+        #expect(greeting.event == "ready")
+        #expect(greeting.protocolVersion == 21)
+    }
+
+    @Test static func neverExpandAnIncompleteVisibilityRequest() throws {
+        for verb in ["hide-windows", "show-windows"] {
+            for fields in [
+                #""windowIds":[7]"#, #""windows":[{"windowId":7}]"#,
+                #""windows":[{"windowId":7,"pid":11},{"windowId":7,"pid":12}]"#,
+                #""windows":[{"windowId":7,"pid":0}]"#
+            ] {
+                #expect(throws: DecodingError.self) {
+                    try decode(#"{"cmd":"\#(verb)",\#(fields)}"#)
+                }
+            }
+        }
+        guard case .showWindows(let ordered) = try decode(
+            #"{"cmd":"show-windows","windows":[{"windowId":7,"pid":11},{"windowId":4,"pid":11}]}"#
+        ), case .hideWindows(let none) = try decode(#"{"cmd":"hide-windows","windows":[]}"#)
+        else { Issue.record("Valid visibility requests must preserve their targets."); return }
+        #expect(ordered.map(\.windowId) == [7, 4])
+        #expect(ordered.map(\.pid) == [11, 11])
+        #expect(none.isEmpty)
+    }
+
     @Test static func acceptsOnlyCompleteWindowTargets() throws {
         guard case .focusWindow(17, 8) = try decode(#"{"cmd":"focus-window","windowId":17,"pid":8}"#),
               case .closeWindow(17, 8) = try decode(#"{"cmd":"close-window","windowId":17,"pid":8}"#),

@@ -4,7 +4,7 @@
 
 -- | Decode the daemon's events, including responses to explicit queries.
 module MCMonad.Wire.Event
-    ( Event(..), WindowInfo(..), ScreenInfo(..)
+    ( protocolVersion, Event(..), WindowInfo(..), ScreenInfo(..)
     , parseIgnoredFact, metadataFromInfo, eventLogSummary
     ) where
 
@@ -19,6 +19,11 @@ import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole)
 import qualified MCMonad.Wire.Control as Control
+
+-- | A release includes both peers. The launcher checks the configuration
+-- sidecar and the brain verifies the daemon before sending any commands.
+protocolVersion :: Int
+protocolVersion = 21
 
 -- | Events received from the Swift daemon.
 data Event
@@ -255,7 +260,10 @@ instance Aeson.FromJSON Event where
                 "timer-cancel-all"     -> pure TimerCancelAll
                 "timer-dismiss"        -> TimerDismiss <$> v .: "label" <*> v .: "workspace"
                 "timer-jump"           -> TimerJump <$> v .: "label" <*> v .: "workspace"
-                "ready"                -> pure Ready
+                "ready" -> do
+                    version <- v .: "protocolVersion"
+                    if version == protocolVersion then pure Ready
+                    else fail "The daemon and brain require the same protocol version"
                 other                  -> pure (IgnoredEvent other)
             (_, Just resp) -> case resp of
                 "windows" -> QueryWindowsResponse <$> (v .: "windows" >>= distinct wiWindowId)

@@ -152,6 +152,7 @@ package enum IPCEvent: Encodable, Sendable {
             try container.encode(workspace, forKey: .workspace)
         case .ready:
             try container.encode("ready", forKey: .event)
+            try container.encode(windowProtocolVersion, forKey: .protocolVersion)
         }
     }
 }

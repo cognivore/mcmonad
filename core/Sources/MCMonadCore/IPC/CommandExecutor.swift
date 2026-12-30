@@ -53,10 +53,10 @@ final class CommandExecutor {
             executeCloseWindow(windowId: windowId, pid: pid)
         case .reveal(let window):
             spaceReveal.reveal(window)
-        case .hideWindows(let windowIds):
-            executeHideWindows(windowIds)
-        case .showWindows(let windowIds):
-            executeShowWindows(windowIds)
+        case .hideWindows(let targets):
+            executeHideWindows(targets)
+        case .showWindows(let targets):
+            executeShowWindows(targets)
         case .warpMouse(let x, let y):
             CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
         case .queryFocusedWindow:
@@ -372,6 +372,10 @@ final class CommandExecutor {
 
     private var parking = Parking()
 
+    func retired(windowId: UInt32, pid: pid_t) {
+        parking.retired(windowId, pid: pid)
+    }
+
     /// Look again at windows just parked, and move those that came back to
     /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
     /// a window hanging below its display up onto the one beside it some time
@@ -382,7 +386,9 @@ final class CommandExecutor {
         Task { @MainActor in
             defer { for watch in watches { parking.finish(watch) } }
             for wait: UInt64 in [150, 350, 1000] {
-                try? await Task.sleep(nanoseconds: wait * 1_000_000)
+                do { try await Task.sleep(nanoseconds: wait * 1_000_000) }
+                catch { return }
+                guard watches.contains(where: parking.isWatching) else { return }
                 let screens = displayManager.currentScreens()
                 let back = watches.compactMap { watch -> WindowSnapshot? in
                     guard parking.isWatching(watch),
@@ -396,20 +402,14 @@ final class CommandExecutor {
         }
     }
 
-    private func executeHideWindows(_ windowIds: [UInt32]) {
-        logStderr("CMD: hide-windows ids=\(windowIds)\n")
-        guard !windowIds.isEmpty else { return }
-        let windows = windowIds.compactMap { wid -> WindowSnapshot? in
-            guard let snap = SkyLightQuery.queryWindow(wid), snap.windowId == wid else {
-                FrameLog.emit(source: .cmdHideMove, windowId: wid, result: "no-snap")
-                return nil
-            }
-            return snap
-        }
+    private func executeHideWindows(_ targets: [WindowTarget]) {
+        logStderr("CMD: hide-windows ids=\(targets.map(\.windowId))\n")
+        guard !targets.isEmpty else { return }
+        let windows = targets.compactMap { $0.resolve(using: SkyLightQuery.queryWindow) }
         watchParked(park(windows, screens: displayManager.currentScreens()))
     }
 
-    /// Keep a one-point corner on screen. AppKit can pull a fully hidden
+    /// Keep a two-point corner on screen. AppKit can pull a fully hidden
     /// window back, and the sliver doubles as a drag handle if the daemon dies.
     /// AX resolves the original window number within its owner's process and
     /// skips native fullscreen. Never retarget a delayed park by number alone.
@@ -451,14 +451,12 @@ final class CommandExecutor {
     /// AXRaise is the only way to do it. A SkyLight order transaction on
     /// another application's window is accepted and does nothing (checked
     /// on macOS 26: the window list order is unchanged afterwards).
-    private func executeShowWindows(_ windowIds: [UInt32]) {
-        logStderr("CMD: show-windows ids=\(windowIds)\n")
-        for wid in windowIds {
-            parking.shown(wid)
-            guard let snap = SkyLightQuery.queryWindow(wid) else {
-                FrameLog.emit(source: .cmdShowRaise, windowId: wid, result: "no-snap")
-                continue
-            }
+    private func executeShowWindows(_ targets: [WindowTarget]) {
+        logStderr("CMD: show-windows ids=\(targets.map(\.windowId))\n")
+        for target in targets {
+            let wid = target.windowId
+            parking.shown(wid, pid: target.pid)
+            guard let snap = target.resolve(using: SkyLightQuery.queryWindow) else { continue }
             let result = WindowFocus.raiseWindow(pid: snap.pid, windowId: wid)
             if result != "ok" {
                 FrameLog.emit(source: .cmdShowRaise, windowId: wid, pid: snap.pid, result: result)

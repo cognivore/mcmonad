@@ -63,12 +63,12 @@ replay brain = do
             placements = traverse (traverse (parseMaybe frame)) frames
             width = if wid == 6 then 600 else 1200 :: Double
             parked = concat [ ids | o <- cmds, command o == Just "hide-windows"
-                                   , Just ids <- [parseMaybe (.: "windowIds") o] ]
+                                   , Just ids <- [parseMaybe (.: "windows") o] ]
             hiding = ["hide-windows" | wid > 1]
             expected = ["set-frames", "show-windows"] ++ hiding ++
                        ["focus-window", "set-workspace-indicator", "set-overlay-state"]
         unless (names == expected && placements == Just [[(wid, width)]]
-                                  && sort parked == [1..wid-1]) $
+                                  && sort parked == [WindowRef n 42 | n <- [1..wid-1]]) $
             fail ("Wrong frame authority or command order for window " ++ show wid
                   ++ ". Got " ++ show (names, placements, parked))
     -- Use a command with a dedicated response as an ordering barrier.

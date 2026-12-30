@@ -54,11 +54,6 @@ import qualified MCMonad.Runtime.Startup as Startup
 import MCMonad.Wire.Command
 import MCMonad.Wire.Event
 
--- | Keep the protocol number in sync with the daemon. The launcher checks
--- the custom executable's .proto sidecar against the bundle before launch.
-protocolVersion :: Int
-protocolVersion = 20
-
 -- | Connect to the mcmonad-core Unix domain socket at
 -- @~\/.config\/mcmonad\/core.sock@.  Retries with exponential backoff
 -- (up to ~30 s between attempts) so the Haskell side can start before

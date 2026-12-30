@@ -10,6 +10,7 @@ final class EventBridge: SkyLightEventDelegate {
     let focusTracker: AXFocusTracker
     let displayManager: DisplayManager
     private let isFocusEcho: (pid_t) -> Bool
+    var onRetire: ((UInt32, pid_t) -> Void)?
     private var managed = ManagedWindows()
     private var verificationFailure: SkyLightQuery.Failure?
 
@@ -50,7 +51,10 @@ final class EventBridge: SkyLightEventDelegate {
     private func setOwner(_ owner: pid_t?, for id: UInt32) {
         rejected[id] = nil
         settling[id] = nil
-        if managed[id] != owner { TitleHash.invalidate(windowId: id) }
+        if managed[id] != owner {
+            TitleHash.invalidate(windowId: id)
+            if let old = managed[id] { onRetire?(id, old) }
+        }
         for action in managed.setOwner(owner, for: id) {
             switch action {
             case .start(let pid): focusTracker.trackApp(pid: pid)

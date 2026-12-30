@@ -22,6 +22,14 @@ enum FramePlanChecks {
         return try JSONDecoder().decode(FrameAssignment.self, from: Data(line.utf8))
     }
 
+    @Test static func aQueuedVisibilityChangeCannotAffectTheNextOwner() throws {
+        let target = try JSONDecoder().decode(WindowTarget.self, from: Data(#"{"windowId":7,"pid":11}"#.utf8))
+        #expect(target.resolve { _ in snapshot(.zero) } == snapshot(.zero))
+        #expect(target.resolve { _ in nil } == nil)
+        #expect(target.resolve { _ in snapshot(.zero, pid: 12) } == nil)
+        #expect(target.resolve { _ in snapshot(.zero, id: 8) } == nil)
+    }
+
     @Test static func oneDisplaySnapshotForTheWholeBatch() {
         let pair = Array(row.prefix(2))
         func screen(_ x: CGFloat, _ y: CGFloat) -> Int? {
@@ -121,7 +129,9 @@ enum FramePlanChecks {
         let old = parking.watch(first)
         #expect(!returned(old, replacement))
         #expect(!returned(old, snapshot(frame, id: 8)))
-        parking.shown(first.windowId)
+        parking.shown(first.windowId, pid: replacement.pid)
+        #expect(parking.isWatching(old))
+        parking.shown(first.windowId, pid: first.pid)
         #expect(!returned(old, first))
         let current = parking.watch(first)
         #expect(!returned(old, first))
@@ -143,6 +153,8 @@ enum FramePlanChecks {
             return
         }
         #expect(safe.size == frame.size && safe.origin.y == 799)
+        parking.retired(first.windowId, pid: first.pid)
+        #expect(parking.plan(first, screens: row) == ordinary)
         #expect(safe.origin.x == -399.25 || safe.origin.x == 2999)
         #expect(isAlreadyParked(safe.offsetBy(dx: 0, dy: -500), screens: row))
     }

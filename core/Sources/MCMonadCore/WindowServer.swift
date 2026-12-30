@@ -67,6 +67,9 @@ package enum WindowServer {
             socketServer: socketServer, focusTracker: focusTracker, displayManager: displayManager,
             isFocusEcho: { [weak desktop] pid in desktop?.isFocusEcho(of: pid) == true }
         )
+        eventBridge.onRetire = { [weak executor] id, pid in
+            executor?.retired(windowId: id, pid: pid)
+        }
         let eventObserver = SkyLightEventObserver.shared
         eventObserver.delegate = eventBridge
 

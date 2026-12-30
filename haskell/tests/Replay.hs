@@ -106,7 +106,7 @@ screenInfo = object
 -- Returns the commands it sent on the way, oldest first.
 startEmpty :: Brain -> IO [Object]
 startEmpty brain = do
-    event brain "ready" []
+    event brain "ready" ["protocolVersion" .= (21 :: Int)]
     screens <- command "query-screens"
     event brain "screens-changed" ["screens" .= [screenInfo]]
     asked <- command "query-windows"

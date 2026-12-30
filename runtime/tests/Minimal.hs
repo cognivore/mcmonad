@@ -13,7 +13,7 @@ import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.List (isPrefixOf, sort)
 import Data.Text (Text)
-import MCMonad.Core (Timer(..), WindowRef)
+import MCMonad.Core (Timer(..), WindowRef(..))
 import MCMonad.IPC (Connection(..), connectToCore)
 import MCMonad.Persistence (SerialState(..), decodeExtras, seLayouts, slOverrides)
 import MCMonad.Runtime (launch, launchMinimal, minimalConfig, noExtensions)
@@ -145,7 +145,7 @@ replay h = do
         tiles desired = do
             msg <- command "set-frames"
             expect "window tiling" (Just desired) (parseMaybe (\o -> o .: "frames" >>= traverse frame) msg)
-    event "ready" []
+    event "ready" ["protocolVersion" .= (21::Int)]
     void (command "query-screens")
     event "screens-changed" ["screens" .= [display]]
     keys <- command "register-hotkeys"
@@ -167,7 +167,7 @@ replay h = do
     press 0x31  -- Space, switch to Full
     tiles [(22,1200)]
     hidden <- command "hide-windows"
-    expect "park omitted tile" (Just [11 :: Int]) (parseMaybe (.: "windowIds") hidden)
+    expect "park omitted tile" (Just [WindowRef 11 42]) (parseMaybe (.: "windows") hidden)
     press 0x13  -- 2, empty workspace
     mapM_ command ["hide-windows","reveal"]
     -- A partial event must neither postpone focus confirmation nor lose

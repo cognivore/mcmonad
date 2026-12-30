@@ -11,9 +11,12 @@ final class SocketServer {
     var onClientConnected: (@MainActor () -> Void)?
 
     private let encoder = JSONEncoder()
+    private var client: SocketWriter?
 
-    /// Shared mutable state protected by a lock, accessed from both main and background threads.
-    private let state = SocketState()
+    /// The Tasks started by a command inherit this identity, including
+    /// across a suspension for an AX retry. They do not retain the socket.
+    /// Independent notifications go to whichever client is connected now.
+    @TaskLocal private static var origin: SocketWriter.Identity?
 
     init(path: String? = nil) {
         let configDir = NSHomeDirectory() + "/.config/mcmonad"
@@ -71,11 +74,9 @@ final class SocketServer {
 
         logger.info("Socket server listening at \(self.path)")
 
-        let sharedState = self.state
-        let decoder = JSONDecoder()
-
         // Accept loop runs on a background thread
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { close(fd) }
             while true {
                 let clientFd = accept(fd, nil, nil)
                 guard clientFd >= 0 else {
@@ -83,36 +84,44 @@ final class SocketServer {
                     logger.error("Accept failed: \(String(cString: strerror(errno)))")
                     return
                 }
-                logger.info("Client connected")
-                // A brain that stops reading must not stop the daemon:
-                // writes happen on the main thread. Give each write a
-                // deadline; a brain that misses it is disconnected (see
-                // `SocketState.writeData`).
-                var deadline = timeval(tv_sec: SocketServer.writeTimeoutSeconds, tv_usec: 0)
-                setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &deadline, socklen_t(MemoryLayout<timeval>.size))
                 let handle = FileHandle(fileDescriptor: clientFd, closeOnDealloc: true)
-
-                sharedState.setClientHandle(handle)
-
-                Task { @MainActor [weak self] in
-                    self?.onClientConnected?()
-                }
-
-                // Read loop (blocking, runs on this background thread)
-                SocketServer.readLoop(
-                    handle: handle,
-                    decoder: decoder,
-                    onCommand: { [weak self] command in
-                        Task { @MainActor in
-                            self?.onCommand?(command)
-                        }
-                    }
-                )
-
-                sharedState.setClientHandle(nil)
-                logger.info("Client disconnected, waiting for reconnection")
+                guard let self else { return }
+                self.serve(handle)
             }
         }
+    }
+
+    /// The accept worker serves one client at a time. Hand off one command
+    /// at a time, too: order is the order on the wire, and a busy main actor
+    /// applies backpressure to the reader instead of accumulating Tasks.
+    nonisolated func serve(_ handle: FileHandle) {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        // Darwin can block inside send even with MSG_DONTWAIT on a UNIX
+        // stream. The descriptor itself must be nonblocking so each worker
+        // waits only in its own poll.
+        let fd = handle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            let code = errno
+            logger.error("Could not configure nonblocking IPC (errno \(code)); rejecting the connection")
+            return
+        }
+        let connection = SocketWriter(handle)
+        logger.info("Client connected")
+        DispatchQueue.main.sync {
+            client = connection
+            Self.$origin.withValue(connection.identity) { onClientConnected?() }
+        }
+        Self.readLoop(handle: handle) { command in
+            DispatchQueue.main.sync {
+                guard connection.isOpen else { return false }
+                Self.$origin.withValue(connection.identity) { onCommand?(command) }
+                return connection.isOpen
+            }
+        }
+        DispatchQueue.main.sync { client = nil }
+        connection.finish()
+        logger.info("Client disconnected, waiting for reconnection")
     }
 
     func send(_ event: IPCEvent) {
@@ -120,7 +129,8 @@ final class SocketServer {
             let data = try encoder.encode(event)
             sendLine(data)
         } catch {
-            logger.error("Failed to encode event: \(error)")
+            let cause = error as NSError
+            logger.error("Skipping an IPC event after an encoding error (\(cause.domain), code \(cause.code)); contents withheld for privacy")
         }
     }
 
@@ -131,13 +141,13 @@ final class SocketServer {
     // MARK: - Private
 
     private func sendLine(_ data: Data) {
+        guard let client, Self.origin == nil || Self.origin === client.identity else { return }
         var payload = data
         payload.append(0x0A) // newline
-        state.writeData(payload)
+        client.enqueue(payload)
     }
 
-    /// How long one write to the brain may block before the brain is
-    /// treated as wedged and disconnected.
+    /// Includes time queued behind earlier writes to a stalled brain.
     nonisolated static let writeTimeoutSeconds = 2
 
     /// The longest command line accepted from the brain. The largest real
@@ -146,15 +156,13 @@ final class SocketServer {
     /// newline cannot grow the buffer without limit.
     nonisolated static let maxLineBytes = 8 * 1024 * 1024
 
-    /// Read loop runs entirely on a background thread — no @MainActor references.
     private nonisolated static func readLoop(
-        handle: FileHandle,
-        decoder: JSONDecoder,
-        onCommand: @escaping @Sendable (IPCCommand) -> Void
+        handle: FileHandle, onCommand: (IPCCommand) -> Bool
     ) {
-        var buffer = Data()
-        let newline = UInt8(0x0A)
+        let decoder = JSONDecoder()
         let fd = handle.fileDescriptor
+        var line = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
 
         while true {
             var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -164,83 +172,41 @@ final class SocketServer {
                 logger.warning("Poll error: \(String(cString: strerror(errno)))")
                 break
             }
-            if pollFd.revents & Int16(POLLHUP) != 0
-                || pollFd.revents & Int16(POLLERR) != 0
-            {
-                break
-            }
-
-            var buf = [UInt8](repeating: 0, count: 8192)
+            // POLLHUP can accompany the last complete commands. Drain any
+            // readable bytes before retiring this connection.
+            guard pollFd.revents & Int16(POLLIN) != 0 else { break }
             let n = Darwin.read(fd, &buf, buf.count)
             if n < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 logger.warning("Read error: \(String(cString: strerror(errno)))")
                 break
             }
-            if n == 0 { break } // EOF
+            if n == 0 { break }
 
-            buffer.append(contentsOf: buf[0..<n])
-
-            // Process complete lines
-            while let newlineIndex = buffer.firstIndex(of: newline) {
-                let lineData = Data(buffer[buffer.startIndex..<newlineIndex])
-                buffer.removeSubrange(buffer.startIndex...newlineIndex)
-
-                guard !lineData.isEmpty else { continue }
-
+            // Search each new chunk once. Check the limit before appending,
+            // including when the last byte and newline arrived together.
+            var chunk = buf.prefix(n)
+            while !chunk.isEmpty {
+                let end = chunk.firstIndex(of: 0x0a) ?? chunk.endIndex
+                let next = chunk[..<end]
+                guard next.count <= maxLineBytes - line.count else {
+                    logger.error("Command line exceeds \(maxLineBytes) bytes; disconnecting the client")
+                    return
+                }
+                line.append(contentsOf: next)
+                guard end < chunk.endIndex else { break }
+                chunk = chunk[(end + 1)...]
+                guard !line.isEmpty else { continue }
                 do {
-                    let command = try decoder.decode(IPCCommand.self, from: lineData)
-                    onCommand(command)
+                    let command = try decoder.decode(IPCCommand.self, from: line)
+                    guard onCommand(command) else { return }
                 } catch {
                     // Commands include overlay snapshots with raw window
                     // titles; decoder descriptions can quote them as well.
-                    logger.error("Failed to decode command (\(lineData.count) bytes; payload and parser details withheld for privacy)")
+                    logger.error("Failed to decode command (\(line.count) bytes; payload and parser details withheld for privacy)")
                 }
+                line.removeAll(keepingCapacity: false)
             }
-            if buffer.count > maxLineBytes {
-                logger.error("Command line exceeds \(maxLineBytes) bytes without a newline; disconnecting the client")
-                break
-            }
-        }
-    }
-}
-
-// MARK: - Thread-safe socket state
-
-/// Lock-protected client handle for cross-thread read/write safety.
-private final class SocketState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var clientHandle: FileHandle?
-
-    func setClientHandle(_ handle: FileHandle?) {
-        lock.lock()
-        clientHandle = handle
-        lock.unlock()
-    }
-
-    /// Write one line to the brain. A write that fails or misses the
-    /// socket's send deadline means the brain is gone or wedged; what it
-    /// missed cannot be replayed, so the connection is shut down. The read
-    /// loop then ends, the brain sees end-of-file when it next looks, and
-    /// its restart resynchronises from a fresh enumeration.
-    func writeData(_ data: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle = clientHandle else { return }
-        let fd = handle.fileDescriptor
-        let failure: String? = data.withUnsafeBytes { raw -> String? in
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(fd, raw.baseAddress! + sent, raw.count - sent)
-                if n > 0 { sent += n; continue }
-                if n < 0 && errno == EINTR { continue }
-                return String(cString: strerror(errno))
-            }
-            return nil
-        }
-        if let failure {
-            logger.warning("Write to client failed (\(failure)); disconnecting it")
-            clientHandle = nil
-            shutdown(fd, SHUT_RDWR)
         }
     }
 }

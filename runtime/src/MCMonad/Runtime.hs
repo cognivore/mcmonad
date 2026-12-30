@@ -17,7 +17,6 @@ import Data.Int (Int32)
 import Data.Word (Word32, Word64)
 import Data.Time.Clock (getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
-import System.IO (hWaitForInput)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitSuccess)
 import System.Posix.Signals (Handler(..), installHandler, sigINT, sigTERM)
@@ -67,17 +66,18 @@ launch extensions cfg = do
 
     -- 1. Connect to mcmonad-core
     conn <- connectToCore
+    reader <- newEventReader conn
 
     -- 2. Wait for Ready event. Whatever else arrives during the startup
     --    handshake is kept and replayed once state exists — see
     --    'waitForEvent'.
-    ((), deferred1) <- waitForEvent conn $ \ev -> case ev of
+    ((), deferred1) <- waitForEvent reader $ \ev -> case ev of
         Ready -> Just ()
         _     -> Nothing
 
     -- 3. Query screen geometry
     sendCommand conn QueryScreens
-    (screens, deferred2) <- waitForEvent conn $ \ev -> case ev of
+    (screens, deferred2) <- waitForEvent reader $ \ev -> case ev of
         ScreensChanged scs -> Just scs
         _                  -> Nothing
 
@@ -94,7 +94,7 @@ launch extensions cfg = do
 
     -- 5. Query existing windows
     sendCommand conn QueryWindows
-    (existingWindows, deferred3) <- waitForEvent conn $ \ev -> case ev of
+    (existingWindows, deferred3) <- waitForEvent reader $ \ev -> case ev of
         QueryWindowsResponse ws -> Just ws
         _                       -> Nothing
 
@@ -208,7 +208,7 @@ launch extensions cfg = do
                 startup extensions
                 userCodeDef () (startupHook cfg)
                 let dispatch = handleEvent extensions debug cfg hotkeyIdMap
-                eventLoop (userCodeDef () . dispatch) deferred
+                eventLoop reader (userCodeDef () . dispatch) deferred
     Action.runUntilStopped launchAction (flushSnapshot snapRef)
 
 -- | What 'restoreSnapshot' rebuilds from the saved state.
@@ -368,11 +368,11 @@ restoreSnapshot cfg screens existingWindows = do
 -- replay it once state exists. The old per-message waiters discarded
 -- those: a 'ScreensChanged' or a sweep-adopted 'WindowCreated' landing
 -- during the startup handshake was simply lost.
-waitForEvent :: Connection -> (Event -> Maybe a) -> IO (a, [Event])
-waitForEvent conn pick = go []
+waitForEvent :: EventReader -> (Event -> Maybe a) -> IO (a, [Event])
+waitForEvent reader pick = go []
   where
     go acc = do
-        ev <- readEvent conn
+        ev <- readEvent reader
         case pick ev of
             Just x  -> return (x, reverse acc)
             Nothing -> go (ev : acc)
@@ -416,14 +416,14 @@ buildInitialWindowSet cfg screens =
 
 -- | The main event loop: replay the events deferred during startup,
 -- then read events from the Swift daemon and dispatch forever.
-eventLoop :: (Event -> M ()) -> [Event] -> M ()
-eventLoop dispatch deferred = do
+eventLoop :: EventReader -> (Event -> M ()) -> [Event] -> M ()
+eventLoop reader dispatch deferred = do
     mapM_ dispatch deferred
     forever $ do
-        let next = withConnection (io . readEvent) >>= tryCollapseBurst >>= mapM_ dispatch
+        let deliver event = tryCollapseBurst reader event >>= mapM_ dispatch
         pending <- gets pendingWorkspaceFocus
         case pending of
-            Nothing -> next
+            Nothing -> io (readEvent reader) >>= deliver
             Just check -> do
                 now <- io getMonotonicTimeNSec
                 let due = checkAfterNS check
@@ -435,12 +435,9 @@ eventLoop dispatch deferred = do
                         when (actual == target && W.member actual ws) $
                             focusWindowAnywhere actual
                 else do
-                    -- Wait only for readability. Timing out a partial line
-                    -- read would lose its prefix. Check the monotonic deadline
-                    -- again after each event, even on a busy socket.
-                    let ms = fromIntegral ((due - now + 999_999) `div` 1_000_000)
-                    ready <- withConnection $ \c -> io $ hWaitForInput (connHandle c) ms
-                    when ready next
+                    -- A partial event must not postpone the focus query.
+                    event <- io (readEventBefore reader due)
+                    mapM_ deliver event
 
 -- | How long to wait, after a 'WindowCreated' or 'WindowDestroyed' for
 -- a tracked pid, to see whether the complementary half of a same-pid
@@ -473,15 +470,15 @@ eventPid _  _                   = Nothing
 -- application opens a full window is the same burst as a window changing
 -- identity: the window would be given the popup's place and size. Closing
 -- a float reflows no tiles, so there is nothing to collapse either.
-tryCollapseBurst :: Event -> M [Event]
-tryCollapseBurst evt = do
+tryCollapseBurst :: EventReader -> Event -> M [Event]
+tryCollapseBurst reader evt = do
     ws <- gets windowset
     case eventPid ws evt of
         Nothing  -> return [evt]
         Just pid -> do
-            batch <- withConnection $ \conn -> io $ do
+            batch <- io $ do
                 threadDelay burstDrainDelayMicros
-                drainReadyEvents conn
+                drainReadyEvents reader
             natives <- gets nativeFloats
             case pairBurst ws pid (evt : batch) of
                 Just (oldRef, winfo, leftover) | Map.notMember oldRef natives -> do

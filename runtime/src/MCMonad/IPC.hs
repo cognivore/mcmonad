@@ -9,7 +9,8 @@ module MCMonad.IPC
     , connectToCore
       -- * Sending and receiving
     , sendCommand
-    , readEvent
+    , EventReader, newEventReader
+    , readEvent, readEventBefore
     , decodeEvent
     , eventLogSummary
     , drainReadyEvents
@@ -42,18 +43,18 @@ import Data.Aeson ((.=), (.:), (.:?), (.!=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import Data.Int (Int32)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8)
-import Data.Word (Word32, Word8)
+import Data.Word (Word32, Word64, Word8)
 import GHC.Generics (Generic)
 import Network.Socket
 import System.Directory (getHomeDirectory)
 import System.FilePath ((</>))
-import System.IO (hSetBuffering, BufferMode(..), hFlush, hReady, IOMode(..))
+import System.IO (hSetBuffering, BufferMode(..), hFlush, IOMode(..))
 
+import qualified MCMonad.Runtime.Lines as Lines
 import MCMonad.Core (Connection(..), Rectangle(..), WindowMetadata(..), WindowRef(..), Timer(..), ScreenRole, parseRole, logTS)
 import qualified MCMonad.Wire.Control as Control
 
@@ -659,40 +660,51 @@ sendCommand conn cmd = do
     newline :: Word8
     newline = 0x0A
 
--- | Read one event from the Swift daemon. Blocks until a complete JSON line
--- is available. Throws on parse failure or connection loss.
-readEvent :: Connection -> IO Event
-readEvent conn = do
-    line <- BS8.hGetLine (connHandle conn)
-    either fail return (decodeEvent line)
+-- | Allocate once per connection, before the handshake. Keep the reader
+-- on the event loop and share only the connection with concurrent writers.
+newtype EventReader = EventReader Lines.Reader
+
+newEventReader :: Connection -> IO EventReader
+newEventReader = fmap EventReader . Lines.new . connHandle
+
+-- | Wait for a complete event. A malformed frame or socket loss ends the run.
+readEvent :: EventReader -> IO Event
+readEvent reader@(EventReader input) =
+    Lines.next input Lines.Block >>= maybe (readEvent reader) parseEvent
+
+-- | The deadline is absolute, in monotonic nanoseconds. A pause preserves
+-- every input byte for the next read, including a split multibyte character.
+readEventBefore :: EventReader -> Word64 -> IO (Maybe Event)
+readEventBefore (EventReader input) deadline =
+    Lines.next input (Lines.Before deadline) >>= traverse parseEvent
+
+parseEvent :: BS.ByteString -> IO Event
+parseEvent = either fail pure . decodeEvent
 
 -- | Parser diagnostics can quote field values too. Keep the operation and
 -- byte count, explicitly withhold both payload and parser text from logs.
 decodeEvent :: BS.ByteString -> Either String Event
+decodeEvent line | BS.length line > Lines.maxLineBytes = Left (Lines.tooLong (BS.length line))
 decodeEvent line =
     case Aeson.eitherDecodeStrict' line of
         Left _ -> Left $ "Failed to decode core event (" ++ show (BS.length line)
                       ++ " bytes; payload and parser details withheld for privacy)"
         Right evt -> Right evt
 
--- | 'readEvent', but non-blocking: returns 'Nothing' instead of waiting
--- when no complete line is buffered yet. 'hReady' can throw on a closed
--- handle; treated the same as "nothing ready" since the caller's normal
--- blocking read will surface the real connection error next.
-tryReadEvent :: Connection -> IO (Maybe Event)
-tryReadEvent conn = do
-    ready <- hReady (connHandle conn) `catch` \(_ :: IOException) -> return False
-    if ready then Just <$> readEvent conn else return Nothing
-
--- | Drain every event already buffered on the socket, without blocking.
--- Used to see what, if anything, arrived right behind an event worth
--- pairing with its neighbours before acting on either.
-drainReadyEvents :: Connection -> IO [Event]
-drainReadyEvents conn = go []
+-- | Keep one burst finite even if the daemon sends events continuously.
+-- Stop after 256 events or a full line budget. Later reads pick up exactly
+-- where the batch stopped, including an unfinished event.
+drainReadyEvents :: EventReader -> IO [Event]
+drainReadyEvents (EventReader input) = go 256 Lines.maxLineBytes []
   where
-    go acc = do
-        mEvt <- tryReadEvent conn
-        case mEvt of
-            Just evt -> go (evt : acc)
-            Nothing  -> return (reverse acc)
+    go :: Int -> Int -> [Event] -> IO [Event]
+    go count bytes acc
+        | count == 0 || bytes <= 0 = pure (reverse acc)
+        | otherwise = do
+            line <- Lines.next input Lines.Poll
+            case line of
+                Nothing -> pure (reverse acc)
+                Just payload -> do
+                    event <- parseEvent payload
+                    go (count - 1) (bytes - BS.length payload - 1) (event : acc)
 

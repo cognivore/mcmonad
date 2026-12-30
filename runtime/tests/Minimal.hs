@@ -121,6 +121,14 @@ replay h = do
     expect "park omitted tile" (Just [11 :: Int]) (parseMaybe (.: "windowIds") hidden)
     press 0x13  -- 2, empty workspace
     mapM_ command ["hide-windows","reveal"]
+    -- A partial event must neither postpone focus confirmation nor lose
+    -- its prefix when the 250 ms deadline fires.
+    event "user-mouse-down" []
+    event "focused-window-changed" ["windowId" .= (22::Int), "pid" .= (42::Int)]
+    BS.hPut h "{\"event\":\"focused-window-query-"
+    hFlush h
+    mapM_ command ["hide-windows","query-focused-window"]
+    BS.hPutStrLn h "empty\"}"
     press 0x12  -- 1, Full remembered
     tiles [(22,1200)]
     mapM_ command ["show-windows","hide-windows","focus-window","warp-mouse","reveal"]

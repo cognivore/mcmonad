@@ -21,6 +21,7 @@ library
     MCMonad.Persistence
     MCMonad.Wire.Control
   other-modules:
+    MCMonad.Runtime.Lines
     MCMonad.Runtime.Action
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile
@@ -55,6 +56,14 @@ test-suite minimal
   ghc-options: -Wall -threaded
   build-depends: base, mcmonad-runtime, aeson, bytestring, network, process,
                  unix, directory, filepath, text
+
+test-suite socket
+  type: exitcode-stdio-1.0
+  main-is: Socket.hs
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat -threaded
+  build-depends: base, mcmonad-runtime, bytestring, network
 
 test-suite concurrency
   type: exitcode-stdio-1.0

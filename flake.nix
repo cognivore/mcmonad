@@ -6,6 +6,21 @@
     flake-utils.url = "github:numtide/flake-utils";
     awake.url = "path:./contrib/awake";
     awake.inputs.nixpkgs.follows = "nixpkgs";
+
+    # Source inputs can be replaced independently with a Git revision.
+    ask = { url = "path:./contrib/ask"; flake = false; };
+    capture = { url = "path:./contrib/capture"; flake = false; };
+    index = { url = "path:./contrib/index"; flake = false; };
+    later = { url = "path:./contrib/later"; flake = false; };
+    launcher = { url = "path:./contrib/launcher"; flake = false; };
+    links = { url = "path:./contrib/links"; flake = false; };
+    menu = { url = "path:./contrib/menu"; flake = false; };
+    notice = { url = "path:./contrib/notice"; flake = false; };
+    overlay = { url = "path:./contrib/overlay"; flake = false; };
+    query = { url = "path:./contrib/query"; flake = false; };
+    search = { url = "path:./contrib/search"; flake = false; };
+    timer = { url = "path:./contrib/timer"; flake = false; };
+    voice = { url = "path:./contrib/voice"; flake = false; };
   };
 
   outputs = inputs@{ self, nixpkgs, flake-utils, ... }:
@@ -41,118 +56,8 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin (let
           inherit (self.packages.${system}) mcmonad mcmonad-ghc;
         in rec {
-          mcmonad-core = pkgs.stdenv.mkDerivation {
-            pname = "mcmonad-core";
-            version = "0.1.0";
-            src = pkgs.lib.cleanSource ./core;
-
-            # Swift must use the system Xcode/CommandLineTools SDK, not the
-            # Nix-provided apple-sdk.  We clear the Nix cc-wrapper env that
-            # injects the wrong SDK via VFS overlays.
-            dontFixup = true;
-            buildPhase = ''
-              runHook preBuild
-
-              # Clear Nix cc-wrapper environment
-              unset NIX_CFLAGS_COMPILE NIX_LDFLAGS CC CXX
-
-              export DEVELOPER_DIR=/Library/Developer/CommandLineTools
-              export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
-              export PATH="/usr/bin:$PATH"
-
-              # Give SPM a writable cache/config directory
-              export HOME="$TMPDIR"
-
-              /usr/bin/swift build -c release \
-                --package-path . \
-                --scratch-path .build \
-                --disable-sandbox
-
-              runHook postBuild
-            '';
-            doCheck = true;
-            checkPhase = ''
-              runHook preCheck
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/Launcher/ScreenshotCommand.swift \
-                Tests/ScreenshotCommandChecks.swift \
-                -o .build/screenshot-command-checks
-              .build/screenshot-command-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/IPC/Protocol.swift \
-                Sources/MCMonadCore/IPC/WorkspaceWindowLookup.swift \
-                Sources/MCMonadCore/IPC/ParkGeometry.swift \
-                Sources/MCMonadCore/Display/ParkedHome.swift \
-                Sources/MCMonadCore/Accessibility/WindowReading.swift \
-                Sources/MCMonadCore/Display/ScreenRoleMap.swift \
-                Sources/MCMonadCore/Index/TextSearch.swift \
-                Sources/MCMonadCore/Launcher/RecentUse.swift \
-                Sources/MCMonadCore/Launcher/NewWindowCommand.swift \
-                Sources/MCMonadCore/LogTimestamp.swift \
-                Sources/MCMonadCore/Launcher/AskProtocol.swift \
-                Sources/MCMonadCore/Launcher/AskReceipts.swift \
-                Sources/MCMonadCore/Launcher/WhereIsProtocol.swift \
-                Sources/MCMonadCore/Launcher/WhatsUp.swift \
-                Sources/MCMonadCore/Launcher/ClaudeAccess.swift \
-                Sources/MCMonadCore/Launcher/ClaudeRoutes.swift \
-                Sources/MCMonadCore/Launcher/CodexAccess.swift \
-                Sources/MCMonadCore/Launcher/AskRunner.swift \
-                Sources/MCMonadCore/Launcher/WhatsUpCache.swift \
-                Tests/LauncherLogicChecks.swift \
-                -o .build/launcher-logic-checks
-              .build/launcher-logic-checks
-              /usr/bin/swiftc -swift-version 6 -O \
-                Sources/MCMonadCore/Index/PixelTiles.swift \
-                Sources/MCMonadCore/Index/WindowPage.swift \
-                Sources/MCMonadCore/Index/TextHistory.swift \
-                Sources/MCMonadCore/Index/GlancePolicy.swift \
-                Tests/TextHistoryChecks.swift \
-                -o .build/text-history-checks
-              .build/text-history-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/Display/ScreenRoleMap.swift \
-                Tests/ScreenRoleMapChecks.swift \
-                -o .build/screen-role-map-checks
-              .build/screen-role-map-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/Display/SpaceStep.swift \
-                Tests/SpaceStepChecks.swift \
-                -o .build/space-step-checks
-              .build/space-step-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/Later/LaterModel.swift \
-                Sources/MCMonadCore/Later/LaterInbox.swift \
-                Tests/LaterChecks.swift \
-                -o .build/later-checks
-              .build/later-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCMonadCore/Awake/AwakeReport.swift \
-                Sources/MCMonadCore/Awake/AwakeController.swift \
-                Tests/AwakeChecks.swift \
-                -o .build/awake-checks
-              .build/awake-checks
-              /usr/bin/swiftc -swift-version 6 \
-                Sources/MCLinkWire/LinkRequest.swift \
-                Sources/MCMonadCore/Links/LinkNoticeText.swift \
-                Tests/LinkChecks.swift \
-                -o .build/link-checks
-              .build/link-checks
-              runHook postCheck
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out/bin $out/Resources
-              cp .build/release/mcmonad-core .build/release/mcmonad-links $out/bin/
-              cp Sources/MCMonadCore/Resources/MenuBarIcon.png $out/Resources/
-              cp Sources/MCMonadCore/Resources/MenuBarIcon@2x.png $out/Resources/
-              runHook postInstall
-            '';
-            __impureHostDeps = [
-              "/usr/bin"
-              "/Library/Developer/CommandLineTools"
-              "/Applications/Xcode.app"
-            ];
-          };
+          mcmonad-core = import ./nix/swift.nix { inherit pkgs inputs; };
+          mcmonad-core-minimal = import ./nix/swift.nix { inherit pkgs; };
 
           awake = inputs.awake.packages.${system}.default;
 
@@ -168,6 +73,8 @@
           kernel = self.packages.${system}.mcmonad-kernel;
           brain = self.packages.${system}.mcmonad;
           projection = import ./proof { inherit pkgs; kernel = self.checks.${system}.kernel; };
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.isDarwin {
+          inherit (self.packages.${system}) mcmonad-core mcmonad-core-minimal awake;
         };
 
         apps.verify-bundle = {

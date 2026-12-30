@@ -1,3 +1,4 @@
+import MCWindowModel
 import Foundation
 
 /// How many times a window that has just appeared is read, at most, before

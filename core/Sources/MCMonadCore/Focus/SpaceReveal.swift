@@ -1,3 +1,4 @@
+import MCLog
 import AppKit
 
 /// Goes to the macOS Space that shows what the user asked for.

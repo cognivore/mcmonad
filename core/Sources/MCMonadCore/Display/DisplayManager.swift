@@ -1,3 +1,4 @@
+import MCWindowModel
 import AppKit
 import os
 
@@ -28,14 +29,18 @@ final class DisplayManager {
         }
     }
 
-    /// Every display's role right now: the user's choices, then the guess.
-    func currentRoles() -> [String: ScreenRole] {
-        ScreenRoleMap.assign(explicit: roles.explicit, displays: attachedDisplays())
+    /// Compute roles from the very same reading as the reported geometry.
+    func assignedDisplays() -> [(AttachedDisplay, ScreenRole)] {
+        let displays = attachedDisplays()
+        let assigned = ScreenRoleMap.assign(explicit: roles.explicit, displays: displays)
+        return displays.compactMap { display in
+            assigned[display.uuid].map { (display, $0) }
+        }
     }
 
     func currentScreens() -> [ScreenInfo] {
         let displays = attachedDisplays()
-        let assigned = currentRoles()
+        let assigned = ScreenRoleMap.assign(explicit: roles.explicit, displays: displays)
         return displays.enumerated().map { index, d in
             // A display beyond the six roles is reported as primary's
             // overflow; the brain never pins anything there.

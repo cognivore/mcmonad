@@ -1,0 +1,232 @@
+@testable import MCAsk
+import Foundation
+import Testing
+
+enum AskRunnerChecks {
+    /// The real runner against a fake `codex` and a fake `claude`: shell
+    /// scripts that print their CLI's stream. No network, no real CLI.
+    @Test @MainActor static func checkAskRunner() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mcmonad-ask-checks-\(UUID())")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func fake(_ name: String, _ body: String) -> String {
+            let path = dir.appendingPathComponent(name).path
+            try! ("#!/bin/sh\ncat > /dev/null\n" + body).write(toFile: path, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            return path
+        }
+        func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+        let initLine = #"{"type":"system","subtype":"init","model":"m","tools":["StructuredOutput"],"mcp_servers":[],"permissionMode":"dontAsk"}"#
+        let result = #"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"usage":{"input_tokens":1300,"output_tokens":200,"cache_read_input_tokens":5},"structured_output":{"matches":[{"id":7,"reason":"SECRET-REASON"}]}}"#
+        let good = fake("good", "echo '\(initLine)'\necho '\(result)'\n")
+        let silent = fake("silent", "echo '\(result)'\n")
+        let broken = fake("broken", "echo SECRET-STDERR >&2\nexit 3\n")
+        let claudeRan = dir.appendingPathComponent("claude-ran").path
+        let claudeWitness = fake("claude-witness", "touch '\(claudeRan)'\necho '\(initLine)'\necho '\(result)'\n")
+        // Codex: its schema file must hold the contract; it saves its
+        // arguments, which must not hold the prompt.
+        let codexArgs = dir.appendingPathComponent("codex-args").path
+        let codexLines = [#"{"type":"thread.started","thread_id":"t"}"#,
+                          #"{"type":"item.completed","item":{"id":"e","type":"error","message":"Code Mode is unavailable"}}"#,
+                          #"{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"{\"matches\":[{\"id\":7,\"reason\":\"SECRET-REASON\"}]}"}}"#,
+                          #"{"type":"turn.completed","usage":{"input_tokens":1300,"cached_input_tokens":300,"output_tokens":200}}"#]
+        let codexGood = fake("codex-good", """
+            printf '%s\\n' "$@" > '\(codexArgs)'
+            prev=""; for a in "$@"; do if [ "$prev" = "--output-schema" ]; then grep -q matches "$a" || exit 9; fi; prev="$a"; done
+            \(codexLines.map { "printf '%s\\n' '\($0)'" }.joined(separator: "\n"))
+
+            """)
+        let codexBroken = fake("codex-broken", "echo SECRET-CODEX-STDERR >&2\nexit 1\n")
+        let codexTool = fake("codex-tool", """
+            printf '%s\\n' '{"type":"thread.started","thread_id":"t"}'
+            printf '%s\\n' '{"type":"item.started","item":{"id":"c","type":"command_execution","command":"cat ~/x"}}'
+            sleep 30
+
+            """)
+        // Screen text in the prompt, the model's words in the answer, an
+        // error's words on stderr: none of them may reach a log line.
+        let request = Ask.Request(kind: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
+                                  answer: { WhereIs.answer(from: $0, known: [7]) })
+        let answered = Ask.Outcome.answered(.windows(matches: [.init(windowId: 7, reason: "SECRET-REASON")], droppedUnknownIds: 0))
+        let token = String(repeating: "k", count: 40)
+        var logged: [String] = []
+        let ledger = AskLedger(write: { logged.append($0) })
+        func run(_ settings: ClaudeAccess.Settings) async -> Ask.Outcome {
+            let runner = AskRunner(ledger: ledger, loadSettings: { .success(settings) })
+            return await withCheckedContinuation { done in
+                runner.onFinished = { done.resume(returning: $0) }
+                runner.start(request)
+            }
+        }
+        func engines() -> [Ask.Engine] { ledger.recent()[0].runs.map(\.engine) }
+        // Codex answers: Claude is never started.
+        let first = await run(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexGood))
+        precondition(first == answered, "\(first)")
+        precondition(!exists(claudeRan), "Claude was asked after Codex answered")
+        let receipt = ledger.recent()[0]
+        precondition(receipt.kind == .whereIs && receipt.end == .answered && receipt.named == 1 && receipt.dropped == 0)
+        precondition(receipt.runs.count == 1 && receipt.runs[0].engine == .codex && receipt.runs[0].end == .answered)
+        precondition(receipt.runs[0].facts == Ask.Facts(detail: "completed", usage: Ask.Usage(input: 1000, output: 200, cacheRead: 300)),
+                     "\(receipt.runs[0].facts)")
+        precondition(logged.count == 1 && logged[0].hasPrefix("ASK: id=\(receipt.id) kind=where-is end=answered ")
+                     && logged[0].contains(" run=codex:gpt-6-astra:medium:answered/completed,")
+                     && logged[0].hasSuffix(",tokens=1000+200,cache=300+0"), logged[0])
+        let sentArgs = (try? String(contentsOfFile: codexArgs, encoding: .utf8)) ?? ""
+        precondition(sentArgs.contains("--ephemeral") && !sentArgs.contains("SECRET"), "the prompt reached Codex's arguments")
+        // Codex fails: Claude answers, and the receipt keeps both runs.
+        let fellBack = await run(ClaudeAccess.Settings(cli: good, codexCLI: codexBroken))
+        precondition(fellBack == answered, "\(fellBack)")
+        precondition(engines() == [.codex, .claude] && ledger.recent()[0].runs[0].end == .failed
+                     && ledger.recent()[0].runs[0].facts.detail == "exit-1" && ledger.recent()[0].runs[1].end == .answered)
+        precondition(logged.last!.contains(" run=codex:gpt-6-astra:medium:failed/exit-1,")
+                     && logged.last!.contains(" run=claude:claude-fable-5-1:low:answered/success,")
+                     && logged.last!.hasSuffix(",turns=2,tokens=1300+200,cache=5+0"), logged.last!)
+        // No Codex at all, or a Codex that reaches for a tool: Claude answers.
+        let noCodex = await run(ClaudeAccess.Settings(cli: good, codexCLI: dir.appendingPathComponent("none").path))
+        precondition(noCodex == answered, "\(noCodex)")
+        precondition(ledger.recent()[0].runs[0].facts.detail == "not-executable" && ledger.recent()[0].runs[0].end == .unavailable)
+        let refusing = Date()
+        let refused = await run(ClaudeAccess.Settings(cli: good, codexCLI: codexTool))
+        precondition(refused == answered, "\(refused)")
+        precondition(Date().timeIntervalSince(refusing) < 10, "a Codex that used a tool was left running")
+        precondition(ledger.recent()[0].runs[0].facts.detail == "refused-session" && ledger.recent()[0].runs[0].end == .failed)
+        // Neither answers: every reason on screen, only how in the receipt.
+        guard case .failed(let why) = await run(ClaudeAccess.Settings(cli: broken, codexCLI: codexBroken)),
+              why.contains("codex: codex exited with status 1"), why.contains("SECRET-CODEX-STDERR"),
+              why.contains("claude: claude exited with status 3"), why.contains("SECRET-STDERR") else {
+            preconditionFailure("two failed CLIs")
+        }
+        precondition(ledger.recent()[0].runs.map(\.facts.detail) == ["exit-1", "exit-3"] && ledger.recent()[0].end == .failed)
+        guard case .failed(let unbelieved) = await run(ClaudeAccess.Settings(cli: silent, codexCLI: codexBroken)),
+              unbelieved.contains("not believed") else {
+            preconditionFailure("an answer from a session that never described itself was believed")
+        }
+        // An answer in the wrong shape.
+        let prose = fake("prose", "echo '\(initLine)'\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"prose\"}'\n")
+        guard case .malformed = await run(ClaudeAccess.Settings(cli: prose, codexCLI: codexBroken)) else { preconditionFailure("malformed") }
+        // A cancelled run reports nothing.
+        let slow = fake("slow", "sleep 30\n")
+        let runner = AskRunner(ledger: ledger, loadSettings: { .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: slow)) })
+        var reported = 0
+        runner.onFinished = { _ in reported += 1 }
+        runner.start(request)
+        try? await Task.sleep(for: .milliseconds(300))
+        runner.cancel()
+        try? await Task.sleep(for: .milliseconds(300))
+        precondition(reported == 0, "a cancelled run reported an outcome")
+        precondition(ledger.recent()[0].end == .cancelled && !exists(claudeRan), "a cancelled run left no receipt, or fell back")
+        // A CLI that ignores SIGTERM is killed: it holds the prompt.
+        let pidFile = dir.appendingPathComponent("stubborn.pid").path
+        let stubborn = fake("stubborn", "trap '' TERM\necho $$ > '\(pidFile)'\nwhile :; do sleep 1; done\n")
+        let holder = AskRunner(ledger: ledger, loadSettings: { .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: stubborn)) })
+        holder.onFinished = { _ in reported += 1 }
+        holder.start(request)
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
+              let stubbornPid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            preconditionFailure("the stubborn CLI did not start")
+        }
+        holder.cancel()
+        try? await Task.sleep(for: .milliseconds(Int(AskRunner.killGrace * 1000) + 1000))
+        precondition(kill(stubbornPid, 0) != 0, "a CLI that ignored SIGTERM outlived its question")
+        precondition(reported == 0)
+        // Cancelled in the same turn it started: no CLI is launched at all.
+        let marker = dir.appendingPathComponent("launched").path
+        let witness = fake("witness", "touch '\(marker)'\n")
+        let eager = AskRunner(ledger: ledger, loadSettings: { .success(ClaudeAccess.Settings(cli: witness, codexCLI: witness)) })
+        eager.onFinished = { _ in reported += 1 }
+        eager.start(request)
+        eager.cancel()
+        try? await Task.sleep(for: .milliseconds(500))
+        precondition(reported == 0 && !exists(marker), "a run cancelled before it began still ran")
+        // A token command that fails: Claude is not started, and the receipt says why.
+        guard case .failed(let reasons) = await run(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken,
+                                                                         oauthToken: .command(["/usr/bin/false"]))),
+              reasons.contains("OAuth token:") else { preconditionFailure("token command") }
+        precondition(ledger.recent()[0].runs.last?.facts.detail == "token" && !exists(claudeRan))
+        // What reached the screen stays off the log, and off the disk: the
+        // contract files hold the schema and system prompt only.
+        precondition(!logged.isEmpty && !logged.contains { $0.contains("SECRET") }, "\(logged)")
+        let contract = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mcmonad-ask-contract")
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: contract.path)) ?? [] {
+            let body = (try? String(contentsOf: contract.appendingPathComponent(name), encoding: .utf8)) ?? ""
+            precondition(!body.contains("SECRET"), "screen text reached \(name)")
+        }
+        // Kept in memory only: still in the ledger, no longer in the log.
+        let quiet = logged.count
+        var memoryOnly = ClaudeAccess.Settings(cli: good, codexCLI: codexGood)
+        memoryOnly.retention.receipts = .memory
+        _ = await run(memoryOnly)
+        precondition(logged.count == quiet && ledger.recent()[0].end == .answered && ledger.retention.receipts == .memory)
+        // A key command that exits but leaves a child holding its output
+        // open does not hang the question: the deadline answers.
+        let started = Date()
+        guard case .failure = await ClaudeRoutes.fetch(.command(["/bin/sh", "-c", "sleep 5 & echo \(token)"]), deadline: 1) else {
+            preconditionFailure("a held-open pipe was believed")
+        }
+        precondition(Date().timeIntervalSince(started) < 3, "the deadline did not answer")
+        guard case .success(token) = await ClaudeRoutes.fetch(.command(["/bin/echo", token])),
+              case .failure = await ClaudeRoutes.fetch(.command(["/nonexistent/key-command"])) else {
+            preconditionFailure("key commands")
+        }
+        // Codex has the first 70 s, Claude what is left of 115.
+        precondition(AskRunner.cliDeadline(.codex, elapsed: 0) == 70 && AskRunner.cliDeadline(.claude, elapsed: 72) == 43)
+        precondition(AskRunner.cliDeadline(.codex, elapsed: 100) == 15 && AskRunner.cliDeadline(.claude, elapsed: 200) == 1)
+    }
+
+    /// Receipts, the ledger and its retention, and the settings that name it.
+    @Test @MainActor static func checkAskReceipts() {
+        // Only the result line has facts; a detail that could carry words carries nothing.
+        precondition(Ask.Facts.ofResultLine(#"{"type":"assistant"}"#) == nil && Ask.Facts.ofResultLine("x") == nil)
+        let facts = Ask.Facts.ofResultLine(#"{"type":"result","subtype":"error_max_turns","num_turns":4,"usage":{"input_tokens":9,"output_tokens":1}}"#)
+        precondition(facts == Ask.Facts(detail: "error_max_turns", usage: Ask.Usage(input: 9, output: 1), turns: 4), "\(String(describing: facts))")
+        precondition(Ask.Facts(detail: "Not logged in").detail == nil && Ask.Facts(detail: "http-529").detail == "http-529")
+        precondition(Ask.Facts(detail: String(repeating: "a", count: 41)).detail == nil)
+        precondition(Ask.Usage(["input_tokens": 1]) == nil && Ask.Usage(nil) == nil)
+        // A receipt closes with counts, and renders without words.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var r = Ask.Receipt(id: "abcd1234", kind: .whatsUp, started: t0)
+        r.runs = [Ask.CLIRun(engine: .codex, seconds: 0.4, end: .failed, facts: Ask.Facts(detail: "exit-1")),
+                  Ask.CLIRun(engine: .claude, seconds: 3.25, end: .answered,
+                             facts: Ask.Facts(detail: "success", usage: Ask.Usage(input: 1500, output: 100), turns: 2))]
+        r.close(.answered(.workspaces(summaries: [.init(tag: "3", summary: "SECRET", reason: "r")], droppedUnknownTags: 2)), at: t0.addingTimeInterval(3.5))
+        precondition(r.end == .answered && r.named == 1 && r.dropped == 2 && r.tokens == 1600 && r.seconds == 3.5)
+        precondition(r.logLine == "ASK: id=abcd1234 kind=whats-up end=answered seconds=3.5 named=1 dropped=2"
+                     + " run=codex:gpt-6-astra:medium:failed/exit-1,0.4s"
+                     + " run=claude:claude-fable-5-1:low:answered/success,3.2s,turns=2,tokens=1500+100,cache=0+0", r.logLine)
+        precondition(r.menuLine(clock: { _ in "21:40" }) == "21:40  whats-up  answered in 3.5 s · 1.6k tokens · 1 named · codex → claude",
+                     r.menuLine(clock: { _ in "21:40" }))
+        var timedOut = Ask.Receipt(id: "x", kind: .whereIs, started: t0)
+        timedOut.close(.failed("no answer"), end: .timedOut, at: t0)
+        precondition(timedOut.end == .timedOut && timedOut.named == nil)
+        // The ledger keeps receipts for the policy's hours, at most `cap`, newest first.
+        var lines: [String] = []
+        let ledger = AskLedger(write: { lines.append($0) })
+        func receipt(_ id: String, _ at: Date) -> Ask.Receipt { Ask.Receipt(id: id, kind: .whereIs, started: at) }
+        ledger.record(receipt("old", t0), under: nil, at: t0)
+        ledger.record(receipt("new", t0.addingTimeInterval(3600)), under: Ask.Retention(receipts: .log, hours: 1), at: t0.addingTimeInterval(3600))
+        precondition(ledger.recent(at: t0.addingTimeInterval(3600)).map(\.id) == ["new", "old"])
+        precondition(ledger.recent(at: t0.addingTimeInterval(3601)).map(\.id) == ["new"], "an hour's policy keeps an hour")
+        precondition(lines.count == 2)
+        ledger.record(receipt("hushed", t0.addingTimeInterval(3700)), under: Ask.Retention(receipts: .memory, hours: 1), at: t0.addingTimeInterval(3700))
+        precondition(lines.count == 2 && ledger.recent(at: t0.addingTimeInterval(3700)).first?.id == "hushed")
+        // Unreadable settings keep the last policy.
+        ledger.record(receipt("kept", t0.addingTimeInterval(3800)), under: nil, at: t0.addingTimeInterval(3800))
+        precondition(lines.count == 2 && ledger.retention.receipts == .memory)
+        for i in 0..<(AskLedger.cap + 10) { ledger.record(receipt("r\(i)", t0.addingTimeInterval(3900)), under: nil, at: t0.addingTimeInterval(3900)) }
+        precondition(ledger.recent(at: t0.addingTimeInterval(3900)).count == AskLedger.cap)
+        // claude.json's retention section: strict, like the rest of the file.
+        func parse(_ json: String) -> Result<ClaudeAccess.Settings, ClaudeAccess.Problem> { ClaudeAccess.parse(Data(json.utf8)) }
+        guard case .success(let none) = parse("{}"), none.retention == Ask.Retention(receipts: .log, hours: 24),
+              case .success(let mem) = parse(#"{"retention":{"receipts":"memory","hours":6}}"#),
+              mem.retention == Ask.Retention(receipts: .memory, hours: 6),
+              case .success(let half) = parse(#"{"retention":{"hours":168}}"#), half.retention.receipts == .log else {
+            preconditionFailure("retention settings")
+        }
+        for bad in [#"{"retention":{"receipts":"disk"}}"#, #"{"retention":{"hours":0}}"#, #"{"retention":{"hours":169}}"#,
+                    #"{"retention":{"hours":2.5}}"#, #"{"retention":{"hours":true}}"#, #"{"retention":{"keep":"all"}}"#,
+                    #"{"retention":"memory"}"#] {
+            guard case .failure = parse(bad) else { preconditionFailure("accepted \(bad)") }
+        }
+    }
+}

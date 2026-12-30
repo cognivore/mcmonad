@@ -1,3 +1,4 @@
+import MCWindowModel
 import Foundation
 
 /// The user's explicit display → role choices, kept in this app's

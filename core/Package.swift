@@ -1,50 +1,93 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
 
+let windowServer: [Target] = [
+    .target(name: "MCLog"),
+    .target(name: "MCWindowModel"),
+    .target(
+        name: "MCWindowServer",
+        dependencies: ["MCWindowModel", "MCLog"],
+        path: "Sources/MCMonadCore",
+        exclude: ["Resources"],
+        linkerSettings: [
+            .linkedFramework("ApplicationServices"),
+            .linkedFramework("Carbon"),
+            .unsafeFlags(["-F/System/Library/PrivateFrameworks", "-framework", "SkyLight"]),
+        ]
+    ),
+    .executableTarget(name: "mcmonad-minimal", dependencies: ["MCWindowServer"], path: "Sources/MCMinimal"),
+    .testTarget(name: "ServerChecks", dependencies: ["MCWindowModel", "MCWindowServer"], path: "Tests/Server"),
+]
+
+func contrib(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {
+    .target(name: "MC" + name, dependencies: dependencies, path: "Contrib/\(name.lowercased())/swift")
+}
+
+let desktop: [Target] = [
+    .target(name: "MCObjCGuard", path: "Contrib/voice/guard"),
+    .target(name: "MCLinkWire", path: "Contrib/links/wire"),
+    contrib("Search"),
+    contrib("Notice"),
+    contrib("Capture", ["MCSearch"]),
+    contrib("Index", ["MCWindowModel", "MCCapture"]),
+    contrib("Later", ["MCWindowModel", "MCCapture"]),
+    contrib("Ask", ["MCWindowModel", "MCSearch", "MCLog"]),
+    contrib("Awake"),
+    contrib("Voice", ["MCObjCGuard"]),
+    contrib("Timer", ["MCWindowModel"]),
+    contrib("Overlay", ["MCWindowModel", "MCLog"]),
+    contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
+    contrib("Query", ["MCLinkWire", "MCWindowModel"]),
+    contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake"]),
+    contrib("Launcher", [
+        "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
+        "MCVoice", "MCIndex", "MCAsk", "MCLater", "MCAwake",
+    ]),
+    .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire"], path: "Contrib/links/helper"),
+    .executableTarget(
+        name: "mcmonad-core",
+        dependencies: [
+            "MCWindowServer", "MCWindowModel", "MCLog", "MCOverlay", "MCMenu", "MCQuery",
+            "MCLinks", "MCTimer", "MCLater", "MCAwake", "MCAsk", "MCIndex", "MCLauncher",
+        ],
+        path: "Sources/MCDesktop",
+        linkerSettings: [
+            .linkedFramework("Speech"),
+            .linkedFramework("AVFoundation"),
+            // A direct launch needs the microphone and speech usage descriptions
+            // in the executable itself for TCC to offer the permission prompts.
+            .unsafeFlags([
+                "-Xlinker", "-sectcreate",
+                "-Xlinker", "__TEXT",
+                "-Xlinker", "__info_plist",
+                "-Xlinker", "Sources/MCMonadCore/Resources/Info.plist",
+            ]),
+        ]
+    ),
+    checks("Ask", ["MCWindowModel"]),
+    checks("Awake"),
+    checks("Capture", ["MCIndex"]),
+    checks("Index", ["MCCapture", "MCSearch"]),
+    checks("Later", ["MCCapture"]),
+    checks("Launcher"),
+    checks("Links", ["MCLinkWire"]),
+    checks("Query", ["MCWindowModel"]),
+    checks("Search"),
+]
+
+func checks(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {
+    .testTarget(
+        name: name + "Checks",
+        dependencies: [.target(name: "MC" + name)] + dependencies,
+        path: "Contrib/\(name.lowercased())/checks"
+    )
+}
+
+// An independently vendored build can omit the whole Contrib directory.
+let hasDesktop = FileManager.default.fileExists(atPath: Context.packageDirectory + "/Contrib")
 let package = Package(
     name: "mcmonad-core",
     platforms: [.macOS(.v14)],
-    targets: [
-        // Obj-C @try/@catch shim. AVFoundation/AppKit still signal some
-        // failures by raising NSException, which Swift cannot catch and which
-        // corrupts the concurrency runtime if it unwinds through Swift frames.
-        .target(
-            name: "MCObjCGuard",
-            path: "Sources/MCObjCGuard"
-        ),
-        // What mcmonad-core and its link helper say to each other.
-        .target(name: "MCLinkWire", path: "Sources/MCLinkWire",
-                swiftSettings: [.swiftLanguageMode(.v6)]),
-        // The default browser while `linkBrowser` is set; the app bundle puts
-        // it in MCMonadCore.app/Contents/Helpers/MCMonadLinks.app.
-        .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire"],
-                          path: "Sources/MCMonadLinks",
-                          swiftSettings: [.swiftLanguageMode(.v6)]),
-        .executableTarget(
-            name: "mcmonad-core",
-            dependencies: ["MCObjCGuard", "MCLinkWire"],
-            path: "Sources/MCMonadCore",
-            swiftSettings: [.swiftLanguageMode(.v6)],
-            linkerSettings: [
-                .linkedFramework("ApplicationServices"),
-                .linkedFramework("Carbon"),
-                .linkedFramework("Speech"),
-                .linkedFramework("AVFoundation"),
-                // Embed an Info.plist into the bare binary's __TEXT,__info_plist
-                // section. mcmonad-core is exec'd directly by the launcher (not
-                // via `open MCMonad.app`), so macOS does NOT associate it with
-                // the bundle's Info.plist — without this the daemon carries no
-                // NSMicrophoneUsageDescription / NSSpeechRecognitionUsageDescription
-                // and TCC denies mic/speech without ever prompting. Path is
-                // relative to the package root (the swift-build CWD).
-                .unsafeFlags([
-                    "-F/System/Library/PrivateFrameworks", "-framework", "SkyLight",
-                    "-Xlinker", "-sectcreate",
-                    "-Xlinker", "__TEXT",
-                    "-Xlinker", "__info_plist",
-                    "-Xlinker", "Sources/MCMonadCore/Resources/Info.plist",
-                ])
-            ]
-        )
-    ]
+    targets: windowServer + (hasDesktop ? desktop : [])
 )

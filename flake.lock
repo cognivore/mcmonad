@@ -1,5 +1,17 @@
 {
   "nodes": {
+    "ask": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/ask",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/ask",
+        "type": "path"
+      },
+      "parent": []
+    },
     "awake": {
       "inputs": {
         "nixpkgs": [
@@ -12,6 +24,18 @@
       },
       "original": {
         "path": "./contrib/awake",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "capture": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/capture",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/capture",
         "type": "path"
       },
       "parent": []
@@ -34,6 +58,66 @@
         "type": "github"
       }
     },
+    "index": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/index",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/index",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "later": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/later",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/later",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "launcher": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/launcher",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/launcher",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "links": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/links",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/links",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "menu": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/menu",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/menu",
+        "type": "path"
+      },
+      "parent": []
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1776329215,
@@ -50,12 +134,73 @@
         "type": "github"
       }
     },
+    "notice": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/notice",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/notice",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "overlay": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/overlay",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/overlay",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "query": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/query",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/query",
+        "type": "path"
+      },
+      "parent": []
+    },
     "root": {
       "inputs": {
+        "ask": "ask",
         "awake": "awake",
+        "capture": "capture",
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "index": "index",
+        "later": "later",
+        "launcher": "launcher",
+        "links": "links",
+        "menu": "menu",
+        "nixpkgs": "nixpkgs",
+        "notice": "notice",
+        "overlay": "overlay",
+        "query": "query",
+        "search": "search",
+        "timer": "timer",
+        "voice": "voice"
       }
+    },
+    "search": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/search",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/search",
+        "type": "path"
+      },
+      "parent": []
     },
     "systems": {
       "locked": {
@@ -71,6 +216,30 @@
         "repo": "default",
         "type": "github"
       }
+    },
+    "timer": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/timer",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/timer",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "voice": {
+      "flake": false,
+      "locked": {
+        "path": "./contrib/voice",
+        "type": "path"
+      },
+      "original": {
+        "path": "./contrib/voice",
+        "type": "path"
+      },
+      "parent": []
     }
   },
   "root": "root",

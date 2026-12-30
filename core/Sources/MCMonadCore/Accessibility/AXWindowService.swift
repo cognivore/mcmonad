@@ -1,3 +1,4 @@
+import MCWindowModel
 import AppKit
 import ApplicationServices
 import Foundation
@@ -29,7 +30,7 @@ nonisolated(unsafe) private let kAXFullScreen = "AXFullScreen" as CFString
 
 /// AXUIElement wrapper for window metadata reads and frame writes.
 /// All operations are static, safe: errors are logged, never crash.
-enum AXWindowService {
+package enum AXWindowService {
     private static let logger = Logger(
         subsystem: "com.mcmonad.core",
         category: "AXWindowService"
@@ -386,7 +387,7 @@ enum AXWindowService {
     // MARK: - Read frame only
 
     /// Read frame from AX for a given window.
-    static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
+    package static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
         guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
             return nil
         }

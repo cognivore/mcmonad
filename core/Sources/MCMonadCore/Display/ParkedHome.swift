@@ -1,3 +1,4 @@
+import MCWindowModel
 import CoreGraphics
 
 /// Which screen a parked window belongs to: the one it shows a corner on

@@ -1,3 +1,5 @@
+import MCWindowModel
+import MCLog
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -11,8 +13,7 @@ final class CommandExecutor {
     let hotkeyManager: HotkeyManager
     let displayManager: DisplayManager
     let socketServer: SocketServer
-    let statusBarController: StatusBarController
-    let overlayManager: OverlayManager
+    private let desktop: (any Desktop)?
 
     /// Callback invoked with the list of windows produced by
     /// 'executeQueryWindows'. The owner uses it to enrol existing
@@ -21,27 +22,6 @@ final class CommandExecutor {
     /// from Main once the EventBridge that handles it is built.
     var onExistingWindowsEnumerated: (([WindowInfo]) -> Void)?
 
-    /// Invoked when Haskell asks to open the fuzzy window-search dropdown
-    /// (the legacy `show-window-picker` command). Wired in Main to open the
-    /// Spotlight panel in window mode.
-    var onShowWindowPicker: (() -> Void)?
-
-    /// Invoked when Haskell asks to open the Spotlight launcher (the
-    /// `show-spotlight` command), carrying the requested mode string
-    /// ("command" or "window"). Wired in Main to the SpotlightController.
-    var onShowSpotlight: ((String) -> Void)?
-
-    /// Invoked when Haskell pushes the authoritative timer list (the
-    /// `set-timers` command). Wired in Main to TimerController.setTimers.
-    var onSetTimers: (([TimerSpec]) -> Void)?
-
-    /// Invoked when Haskell turns the OCR screen index on or off (the
-    /// `set-ocr-index` command). Wired in Main to ScreenIndex.setEnabled.
-    var onSetOcrIndex: ((Bool) -> Void)?
-
-    /// Links on their way to the browser (`set-link-browsers`, `open-link`).
-    var linkRouter: LinkRouter?
-
     private let spaceReveal = SpaceReveal()
     private let encoder = JSONEncoder()
 
@@ -49,14 +29,12 @@ final class CommandExecutor {
         hotkeyManager: HotkeyManager,
         displayManager: DisplayManager,
         socketServer: SocketServer,
-        statusBarController: StatusBarController,
-        overlayManager: OverlayManager
+        desktop: (any Desktop)?
     ) {
         self.hotkeyManager = hotkeyManager
         self.displayManager = displayManager
         self.socketServer = socketServer
-        self.statusBarController = statusBarController
-        self.overlayManager = overlayManager
+        self.desktop = desktop
     }
 
     func execute(_ command: IPCCommand) {
@@ -79,30 +57,12 @@ final class CommandExecutor {
             executeHideWindows(windowIds)
         case .showWindows(let windowIds):
             executeShowWindows(windowIds)
-        case .setWorkspaceIndicator(let tag):
-            statusBarController.updateWorkspace(tag)
         case .warpMouse(let x, let y):
             CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
-        case .setDebugOverlays(let on):
-            overlayManager.setEnabled(on)
-        case .setOverlayState(let snapshot):
-            overlayManager.apply(snapshot)
         case .queryFocusedWindow:
             executeQueryFocusedWindow()
-        case .showWindowPicker:
-            onShowWindowPicker?()
-        case .showSpotlight(let mode):
-            onShowSpotlight?(mode)
-        case .setTimers(let timers):
-            onSetTimers?(timers)
-        case .setOcrIndex(let on):
-            onSetOcrIndex?(on)
-        case .setLinkBrowsers(let bundleIds):
-            linkRouter?.setBrowsers(bundleIds)
-        case .openLink(let id, let window, let quiet, let from, let workspace):
-            linkRouter?.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
-        case .ignoredAttributionReply(let screenFrame, let windowIds):
-            IgnoredAttributionWaiters.shared.deliver(screenFrame: screenFrame, windowIds: windowIds)
+        case .desktop(let command):
+            desktop?.execute(command)
         }
     }
 

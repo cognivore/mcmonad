@@ -27,8 +27,8 @@ private let kCPSUserGenerated: UInt32 = 0x200
 
 // MARK: - WindowFocus
 
-enum WindowFocus {
-    static func focus(windowId: UInt32, pid: pid_t) {
+package enum WindowFocus {
+    package static func focus(windowId: UInt32, pid: pid_t) {
         focusWindow(pid: pid, windowId: windowId)
     }
 
@@ -38,26 +38,38 @@ enum WindowFocus {
     /// frontmost app, no focused window, or the element has no window id).
     /// Shared by the "jump to active window" query and the window-search
     /// panel's Esc-restores-focus path.
-    static func frontmostFocusedWindow() -> (windowId: UInt32, pid: pid_t)? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        let pid = app.processIdentifier
-        let appElement = AXUIElementCreateApplication(pid)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-                appElement,
-                kAXFocusedWindowAttribute as CFString,
-                &focusedRef
-              ) == .success,
-              let focused = focusedRef,
-              CFGetTypeID(focused) == AXUIElementGetTypeID()
-        else { return nil }
-        let element = unsafeDowncast(focused as AnyObject, to: AXUIElement.self)
-        var wid: CGWindowID = 0
-        guard _AXUIElementGetWindow(element, &wid) == .success else { return nil }
-        return (UInt32(wid), pid)
+    package static func frontmostFocusedWindow() -> (windowId: UInt32, pid: pid_t)? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let window = window(of: pid, attribute: kAXFocusedWindowAttribute) else { return nil }
+        return (window.id, pid)
     }
 
-    static func focusWindow(pid: pid_t, windowId: UInt32) {
+    package static var showsFullscreen: Bool {
+        SkyLight.shared.shownSpaces().contains(where: \.isFullscreen)
+    }
+
+    /// True only once the caller's target is the main window. Request a
+    /// change only while the application still reports this target focused.
+    package static func makeMain(_ target: (windowId: UInt32, pid: pid_t)) -> Bool {
+        if window(of: target.pid, attribute: kAXMainWindowAttribute)?.id == target.windowId { return true }
+        if let focused = window(of: target.pid, attribute: kAXFocusedWindowAttribute), focused.id == target.windowId {
+            AXUIElementSetAttributeValue(focused.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        return false
+    }
+
+    private static func window(of pid: pid_t, attribute: String) -> (element: AXUIElement, id: CGWindowID)? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
+                                            attribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let element = unsafeDowncast(value as AnyObject, to: AXUIElement.self)
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(element, &id) == .success else { return nil }
+        return (element, id)
+    }
+
+    package static func focusWindow(pid: pid_t, windowId: UInt32) {
         let tHash = TitleHash.hash(windowId: windowId, pid: pid)
 
         // Bringing its application to the front would not show a window on

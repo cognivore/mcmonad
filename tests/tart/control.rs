@@ -34,6 +34,9 @@ fn notes(reply: &str, pid: NonZeroU32) -> Run<Notes> {
         ],
         Some(reply.as_bytes()),
     )?;
+    if fields.lines().count() > 3 {
+        return Err(Failure::Setup("TextEdit still has a third managed window."));
+    }
     let mut ids = fields.lines().map(str::parse::<NonZeroU32>);
     if let (Some(Ok(focused)), Some(Ok(a)), Some(Ok(b)), None) =
         (ids.next(), ids.next(), ids.next(), ids.next())
@@ -52,18 +55,17 @@ fn stale(reply: &str) -> Run<()> {
 
 pub fn exercise(guest: &Guest, pid: NonZeroU32) -> Run<()> {
     let status = || notes(&guest.exec("Reading enabled workspace control status", &[CLIENT, "status"])?, pid);
-    // AX can show the new tile before its focus notification reaches
-    // the brain. Wait for an exact selection before sending any commands.
+    // TextEdit can hide Settings instead of destroying its window. Allow
+    // five two-second visibility checks for its retirement. Require exactly
+    // two documents and the corresponding focus before sending any command.
     let mut selected = None;
-    wait("both TextEdit IDs and document focus in workspace status", 6, || {
-        match status() {
-            Ok(pair) => {
-                selected = Some(pair);
-                Ok(None)
-            }
-            Err(Failure::Setup(reason)) => Ok(Some(reason.into())),
-            Err(e) => Err(e),
+    wait("both TextEdit IDs and document focus in workspace status", 14, || match status() {
+        Ok(pair) => {
+            selected = Some(pair);
+            Ok(None)
         }
+        Err(Failure::Setup(reason)) => Ok(Some(reason.into())),
+        Err(e) => Err(e),
     })?;
     let initial = selected.ok_or(Failure::Setup("No TextEdit document was selected."))?;
     let window = initial.focused.to_string();

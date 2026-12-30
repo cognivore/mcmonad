@@ -111,6 +111,29 @@ impl Guest {
         run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
     }
 
+    pub fn compile(&self) -> Run<()> {
+        run(
+            "Compiling a guest configuration with the shipped compiler",
+            "75",
+            &["tart", "exec", &self.0, "/Applications/MCMonad.app/Contents/MacOS/mcmonad", "--recompile"],
+            None,
+        )
+        .map(drop)
+    }
+
+    pub fn configuration(&self, source: &str) -> Run<()> {
+        let written = run(
+            "Writing the disposable guest configuration",
+            "12",
+            &["tart", "exec", "-i", &self.0, "tee", "/Users/admin/.config/mcmonad/mcmonad.hs"],
+            Some(source.as_bytes()),
+        )?;
+        if written != source.trim() {
+            return Err(Failure::Setup("The test configuration did not reach the guest unchanged."));
+        }
+        Ok(())
+    }
+
     /// A refusal must exit 1 and return a protocol error. Keep its stdout
     /// for the caller so a transport failure cannot count as a refusal.
     pub fn rejected(&self, op: &'static str, argv: &[&str]) -> Run<String> {

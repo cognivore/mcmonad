@@ -108,7 +108,9 @@ impl Frame {
             && (self.w - width).abs() <= 12
             && match slot {
                 Slot::StackTop => (0..=60).contains(&self.y) && (470..=570).contains(&(self.y + self.h)),
-                Slot::StackBottom => (470..=570).contains(&self.y) && (940..=1080).contains(&(self.y + self.h)),
+                Slot::StackBottom => {
+                    (470..=570).contains(&self.y) && (940..=1080).contains(&(self.y + self.h))
+                }
                 _ => (0..=60).contains(&self.y) && (940..=1080).contains(&(self.y + self.h)),
             }
     }

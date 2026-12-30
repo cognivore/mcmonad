@@ -21,7 +21,12 @@ fn fullscreen(guest: &Guest) -> Run<()> {
         })
     };
     set("true")?;
-    expect(guest, "Terminal occupies its native fullscreen Space", Some(Terminal), &[(Terminal, Fullscreen)])?;
+    expect(
+        guest,
+        "Terminal occupies its native fullscreen Space",
+        Some(Terminal),
+        &[(Terminal, Fullscreen)],
+    )?;
     set("false")?;
     expect(
         guest,

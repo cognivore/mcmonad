@@ -6,13 +6,15 @@
 //!     nix develop -c rust-script tests/tart/smoke.rs result/Applications
 //!
 //! Use --minimal for a Tall build, or --compatibility for extra live cases
-//! with the desktop bundle, including native fullscreen and shared PIDs.
+//! with the desktop bundle, including native fullscreen, shared PIDs and
+//! a configured hotkey reload after both a bad and a corrected edit.
 //!
 //! Authorize MCMonadCore in the disposable guest window. For headless runs
 //! only, pipe the synthetic test account's password to --guest-password-stdin.
 //! Never use a personal password. No other grants are needed.
 
 mod compatibility;
+mod configuration;
 mod control;
 mod frames;
 mod guest;
@@ -45,7 +47,9 @@ fn accessibility(guest: &Guest, password: Option<&[u8]>) -> Run<()> {
         Ok((!message.contains("MCMonadCore")).then(|| "a different request".into()))
     })?;
     guest.ui(r#"tell process "universalAccessAuthWarn" to click button "Open System Settings" of window "Accessibility Access""#)?;
-    wait("the disabled MCMonadCore checkbox", 30, || Ok((value()? != "0").then(|| "no unchecked row".into())))?;
+    wait("the disabled MCMonadCore checkbox", 30, || {
+        Ok((value()? != "0").then(|| "no unchecked row".into()))
+    })?;
     if let Some(password) = password {
         guest.ui(&format!("{settings}click {checkbox}"))?;
         wait("the guest's focused secure field", 15, || {
@@ -82,8 +86,8 @@ fn dismiss_optional(guest: &Guest) -> Run<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         if permission_request(guest)? {
-            let buttons =
-                guest.ui(r#"tell process "UserNotificationCenter" to get name of every button of window 1"#)?;
+            let buttons = guest
+                .ui(r#"tell process "UserNotificationCenter" to get name of every button of window 1"#)?;
             let name = buttons
                 .split(", ")
                 .find(|s| matches!(*s, "Don’t Allow" | "Deny" | "Cancel"))
@@ -236,6 +240,7 @@ fn desktop(guest: &Guest, mode: Mode) -> Run<()> {
     }
     if mode == Mode::Compatibility {
         compatibility::exercise(guest)?;
+        configuration::exercise(guest)?;
     }
     Ok(())
 }

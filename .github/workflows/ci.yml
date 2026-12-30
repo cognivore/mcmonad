@@ -6,48 +6,44 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-haskell:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v30
         with:
           nix_path: nixpkgs=channel:nixpkgs-unstable
-      - name: Test the kernel, configuration API, socket replays and Lean model
+      - name: Test the kernel, runtime, configuration API and socket replays
         run: nix flake check -L
 
   build-macos:
-    runs-on: macos-26
+    uses: ./.github/workflows/macos.yml
+
+  publish-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test-haskell, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: actions/download-artifact@v4
         with:
-          xcode-version: '26.4'
-      - uses: cachix/install-nix-action@v30
-        with:
-          nix_path: nixpkgs=channel:nixpkgs-unstable
-          extra_nix_config: |
-            extra-platforms = aarch64-darwin
-            allowed-impure-host-deps = /System/Library /bin/sh /dev /usr/lib /usr/bin /Applications/Xcode.app /Library/Developer/CommandLineTools
-      - name: Build .app bundle
-        run: nix build .#mcmonad-app
-      - name: Verify both apps and recompile the example configs
-        run: nix run .#verify-bundle -- result/Applications
-      - name: Package dev release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: result/Applications
-        run: /usr/bin/zip -qry "$GITHUB_WORKSPACE/MCMonad-dev-arm64.zip" MCMonad.app MCMonadCore.app
+          name: macos-pairs
       - name: Update dev release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: dev
           name: Development Build
           prerelease: true
-          files: MCMonad-dev-arm64.zip
+          fail_on_unmatched_files: true
+          files: |
+            MCMonad-dev-arm64.zip
+            MCMonad-minimal-dev-arm64.zip
           body: |
             Latest build from `main` (updated on every push).
 
@@ -55,7 +51,7 @@ jobs:
             **Date:** ${{ github.event.head_commit.timestamp }}
 
             ### Install
-            1. Download and unzip `MCMonad-dev-arm64.zip`
-            2. Move both `MCMonad.app` and `MCMonadCore.app` to `/Applications/`
-            3. Double-click to launch — it will install itself as a login item
-            4. Grant Accessibility permission when prompted
+            1. Download and unzip one archive. Choose `MCMonad-dev-arm64.zip` for the configurable desktop or `MCMonad-minimal-dev-arm64.zip` for the minimal window manager.
+            2. Move both apps from that archive to `/Applications/` together.
+            3. Open `MCMonad.app` to register it as a login item.
+            4. Grant Accessibility permission when prompted.

@@ -5,49 +5,38 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-app:
-    runs-on: macos-26
+    uses: ./.github/workflows/macos.yml
+
+  publish:
+    needs: build-app
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: actions/download-artifact@v4
         with:
-          xcode-version: '26.4'
-
-      - uses: cachix/install-nix-action@v30
-        with:
-          nix_path: nixpkgs=channel:nixpkgs-unstable
-          extra_nix_config: |
-            extra-platforms = aarch64-darwin
-            allowed-impure-host-deps = /System/Library /bin/sh /dev /usr/lib /usr/bin /Applications/Xcode.app /Library/Developer/CommandLineTools
-
-      - name: Build .app bundle
-        run: nix build .#mcmonad-app
-
-      - name: Verify both apps and recompile the example configs
-        run: nix run .#verify-bundle -- result/Applications
-
-      - name: Package
-        working-directory: result/Applications
-        run: /usr/bin/zip -qry "$GITHUB_WORKSPACE/MCMonad-$GITHUB_REF_NAME-arm64.zip" MCMonad.app MCMonadCore.app
-
+          name: macos-pairs
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: MCMonad-*.zip
+          fail_on_unmatched_files: true
+          files: |
+            MCMonad-${{ github.ref_name }}-arm64.zip
+            MCMonad-minimal-${{ github.ref_name }}-arm64.zip
           body: |
             ## MCMonad ${{ github.ref_name }}
 
-            Standalone macOS app bundle (Apple Silicon).
+            Standalone macOS apps for Apple Silicon.
 
             ### Install
-            1. Download and unzip `MCMonad-${{ github.ref_name }}-arm64.zip`
-            2. Move both `MCMonad.app` and `MCMonadCore.app` to `/Applications/`
-            3. Double-click to launch — it will install itself as a login item
-            4. Grant Accessibility permission when prompted
+            1. Download and unzip one archive. Choose `MCMonad-${{ github.ref_name }}-arm64.zip` for the configurable desktop or `MCMonad-minimal-${{ github.ref_name }}-arm64.zip` for the minimal window manager.
+            2. Move both apps from that archive to `/Applications/` together.
+            3. Open `MCMonad.app` to register it as a login item.
+            4. Grant Accessibility permission when prompted.
 
             ### Uninstall
             ```

@@ -89,6 +89,22 @@ fn missing_oversized_and_invalid_protocol_stamps_reject_custom_binaries() {
     assert_eq!(number(&path).unwrap(), 19);
 }
 
+// A concurrent fork can briefly share a descriptor until its exec closes
+// it. A lock still held after that handoff is a real leak. Keep all the
+// exclusion checks below immediate and retry only the post-drop probes.
+fn after_drop<T>(mut probe: impl FnMut() -> io::Result<T>) -> T {
+    let started = Instant::now();
+    loop {
+        match probe() {
+            Ok(value) => return value,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(2) => {
+                sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("Could not reacquire the publication lock after its owner left. {e}"),
+        }
+    }
+}
+
 #[test]
 fn launches_wait_for_a_complete_application_and_configuration() {
     let fixture = Fixture::new("publication");
@@ -99,7 +115,7 @@ fn launches_wait_for_a_complete_application_and_configuration() {
     update.try_lock().unwrap();
     assert!(app.installation().is_err());
     drop(update);
-    let installed = app.installation().unwrap();
+    let installed = after_drop(|| app.installation());
     assert!(File::open(&fixture.0).unwrap().try_lock().is_err());
     drop(installed);
     let writer = append(&dir.join(".recompile.lock")).unwrap();
@@ -107,10 +123,11 @@ fn launches_wait_for_a_complete_application_and_configuration() {
     assert!(app.configuration(false).is_err());
     assert!(app.configuration(true).unwrap().is_none());
     drop(writer);
-    let stamp = app.configuration(false).unwrap().unwrap();
+    let stamp = after_drop(|| app.configuration(false)).unwrap();
     assert!(append(&dir.join(".recompile.lock")).unwrap().try_lock().is_err());
     drop(stamp);
-    append(&dir.join(".recompile.lock")).unwrap().try_lock().unwrap();
+    let next = append(&dir.join(".recompile.lock")).unwrap();
+    after_drop(|| next.try_lock().map_err(Into::into));
 }
 
 #[test]

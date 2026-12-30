@@ -1,0 +1,4 @@
+interface:
+  display_name: "McMonad"
+  short_description: "Inspect workspaces and move macOS windows"
+  default_prompt: "Use $mcmonadctl to tell me which workspace holds the focused window without moving anything."

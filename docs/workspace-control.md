@@ -21,6 +21,17 @@ commands.** That includes background agents. McMonad checks the socket
 user. It grants no separate permissions per application. Turn the option
 off and restart McMonad to revoke access.
 
+## Let an agent use the client
+
+The [McMonad skill](../skills/mcmonadctl/SKILL.md) teaches an agent with
+local command access how to identify one window and verify a move. Copy
+the `skills/mcmonadctl` directory into your agent's skills directory and
+start a fresh session. The skill uses the same client and permissions as
+your terminal. It does not enable control.
+
+Try “Which workspace holds the focused window?” first. Then try “Move
+the focused window to o8 and leave me here” with a tag from your setup.
+
 ## Pick a window and verify its location
 
 ```console

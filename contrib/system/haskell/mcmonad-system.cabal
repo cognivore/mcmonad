@@ -10,10 +10,22 @@ library
   ghc-options: -Wall -Wcompat
   exposed-modules:
     MCMonad.System
+  other-modules:
+    MCMonad.System.Compiler
   build-depends:
     base >= 4.16 && < 5,
     mcmonad-runtime ^>= 0.1,
+    bytestring,
     directory,
     filepath,
     process,
-    unix
+    unix >= 2.8
+
+test-suite compiler
+  type: exitcode-stdio-1.0
+  main-is: Compiler.hs
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat -threaded
+  build-depends:
+    base, mcmonad-system, mcmonad-runtime, directory, filepath, process, unix

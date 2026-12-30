@@ -20,6 +20,11 @@ fn main() {
         let loaded = home.join("agent-loaded");
         match args[0].as_str() {
             "print" if args[1].ends_with("/com.mcmonad.agent") && loaded.is_file() => (),
+            "print"
+                if args[1].ends_with("/org.nix-community.home.mcmonad") && home.join("hm").is_file() =>
+            {
+                ()
+            }
             "print" => process::exit(113),
             "bootstrap" | "bootout" => {
                 writeln!(append(&home.join("actions")), "{}", args.join("\t")).unwrap();

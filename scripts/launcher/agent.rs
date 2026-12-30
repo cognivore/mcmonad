@@ -65,9 +65,19 @@ impl App {
         };
         let bootout =
             || check("bootout", Command::new(&self.launchctl).arg("bootout").arg(&target).status()?);
-        let install = match mode.unwrap_or_default().to_str() {
-            Some("--daemon") => false,
-            Some("--install") => true,
+        const MANAGED: &str = "org.nix-community.home.mcmonad";
+        match mode.unwrap_or_default().to_str() {
+            Some("--daemon") => {
+                fs::create_dir_all(&logs)?;
+                return self.daemon(&logs);
+            }
+            Some("--install") if loaded(MANAGED)? => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Home Manager already runs McMonad. Disable its service before installing a separate login agent.",
+                ));
+            }
+            Some("--install") => (),
             Some("--uninstall") => {
                 if loaded(AGENT)? {
                     bootout()?;
@@ -79,11 +89,11 @@ impl App {
                 return Ok(());
             }
             Some(s) if s.is_empty() || s.starts_with("-psn_") => {
-                // Finder may reopen a copy already started by Home Manager.
-                if loaded(AGENT)? || loaded("org.nix-community.home.mcmonad")? {
+                // An existing plist can outlive a failed bootstrap. A Finder
+                // open is complete only when launchd has a job for this user.
+                if loaded(AGENT)? || loaded(MANAGED)? {
                     return Ok(());
                 }
-                !file.try_exists()?
             }
             _ => {
                 return Err(io::Error::new(
@@ -93,10 +103,6 @@ impl App {
             }
         };
         fs::create_dir_all(&logs)?;
-        if !install {
-            return self.daemon(&logs);
-        }
-
         fs::create_dir_all(&agents)?;
         let text = plist(&self.contents.join("MacOS/mcmonad-launcher"), &logs.join(LAUNCHER_LOG))?;
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));

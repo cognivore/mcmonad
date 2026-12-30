@@ -1,7 +1,7 @@
 use super::logs::rotate_one;
 use super::*;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::process::Stdio;
 
 struct Fixture(PathBuf);
@@ -97,7 +97,9 @@ fn after_drop<T>(mut probe: impl FnMut() -> io::Result<T>) -> T {
     loop {
         match probe() {
             Ok(value) => return value,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(2) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < Duration::from_secs(2) =>
+            {
                 sleep(Duration::from_millis(10));
             }
             Err(e) => panic!("Could not reacquire the publication lock after its owner left. {e}"),
@@ -164,8 +166,25 @@ fn install_check(app: &App) {
     assert!(error.to_string().contains("bootstrap"));
     assert!(error.to_string().contains("78"));
     fs::remove_file(app.home.join("ctl-failure")).unwrap();
-    app.run(Some("--install".as_ref())).unwrap();
+
+    // A failed bootstrap leaves the plist. Hold the daemon lock so a
+    // regression into unsupervised startup cannot hang this test.
     assert!(file.is_file());
+    let lock = append(&app.home.join("Library/Logs/.mcmonad-launcher.lock")).unwrap();
+    lock.try_lock().unwrap();
+    app.run(None).unwrap();
+    assert!(app.home.join("agent-loaded").is_file(), "Finder must retry the failed bootstrap");
+    app.run(Some("--uninstall".as_ref())).unwrap();
+
+    // Only Home Manager may own the agent during a managed session.
+    let previous = read(&actions);
+    write(&app.home.join("hm"), "");
+    app.run(None).unwrap();
+    let error = app.run(Some("--install".as_ref())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(!file.exists());
+    assert_eq!(read(&actions), previous);
+    fs::remove_file(app.home.join("hm")).unwrap();
 }
 
 struct Daemon(Child);

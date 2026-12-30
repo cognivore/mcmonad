@@ -118,6 +118,7 @@ test-suite manage-hooks
   import: replay
   type: exitcode-stdio-1.0
   main-is: ManageHooks.hs
+  build-depends: containers, time
 
 test-suite native-floats
   import: replay

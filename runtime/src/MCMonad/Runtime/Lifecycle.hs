@@ -54,7 +54,7 @@ chooseOriginTag
     -> Maybe String
 chooseOriginTag now liveTags pid origins = do
     (tag, at) <- M.lookup pid origins
-    guard (diffUTCTime now at <= unmanagedOriginTTL && tag `elem` liveTags)
+    guard (recent unmanagedOriginTTL now at && tag `elem` liveTags)
     return tag
 
 -- | What was recorded of this exact window when it left management, if
@@ -62,7 +62,7 @@ chooseOriginTag now liveTags pid origins = do
 freshReclaim :: Ord w => UTCTime -> w -> M.Map w (a, UTCTime) -> Maybe a
 freshReclaim now w reclaims = do
     (a, at) <- M.lookup w reclaims
-    guard (diffUTCTime now at <= reclaimOriginTTL)
+    guard (recent reclaimOriginTTL now at)
     return a
 
 -- | Drop expired reclaim entries and enforce the size cap (newest kept).
@@ -73,11 +73,17 @@ pruneReclaims
     -> M.Map w (a, UTCTime)
 pruneReclaims = pruneRecent reclaimOriginTTL reclaimOriginCap
 
-pruneOrigins
-    :: UTCTime
-    -> M.Map Int32 (String, UTCTime)
-    -> M.Map Int32 (String, UTCTime)
-pruneOrigins = pruneRecent unmanagedOriginTTL unmanagedOriginCap
+-- A clock change can put a previously recorded departure in the future.
+-- It no longer supplies evidence of a recent departure.
+recent :: NominalDiffTime -> UTCTime -> UTCTime -> Bool
+recent ttl now at = at <= now && diffUTCTime now at <= ttl
+
+-- Reserve one slot for this departure, even if the clocks of two
+-- adjacent observations compare equal. Refreshing a key costs no slot.
+remember :: Ord k => NominalDiffTime -> Int -> UTCTime -> k -> a
+         -> M.Map k (a, UTCTime) -> M.Map k (a, UTCTime)
+remember ttl capacity now key value =
+    M.insert key (value, now) . pruneRecent ttl (capacity - 1) now . M.delete key
 
 -- The two histories have different lifetimes and capacities. Both discard
 -- expired entries before selecting the newest survivors in stable order.
@@ -92,7 +98,7 @@ pruneRecent lifetime capacity now entries
         . sortBy (comparing (Down . snd . snd))
         . M.toList $ fresh
   where
-    fresh = M.filter (\(_, at) -> diffUTCTime now at <= lifetime) entries
+    fresh = M.filter (\(_, at) -> recent lifetime now at) entries
 
 windowRef :: WindowInfo -> WindowRef
 windowRef wi = WindowRef (wiWindowId wi) (wiPid wi)
@@ -211,14 +217,11 @@ unmanage w = do
         forM_ (placementOf w ws) $ \place -> do
             -- Reclaiming the exact ID also restores native geometry.
             let !departed = Departed place (M.lookup w natives)
+                rememberWindow = remember reclaimOriginTTL reclaimOriginCap now w departed
+                rememberOwner = remember unmanagedOriginTTL unmanagedOriginCap now (wrPid w) (pwTag place)
             modify $ \s -> s
-                { reclaimOrigin =
-                    M.insert w (departed, now) (pruneReclaims now (reclaimOrigin s))
-                }
-            when lastOfPid $ modify $ \s -> s
-                { unmanagedOrigin =
-                    M.insert (wrPid w) (pwTag place, now)
-                             (pruneOrigins now (unmanagedOrigin s))
+                { reclaimOrigin = rememberWindow (reclaimOrigin s)
+                , unmanagedOrigin = if lastOfPid then rememberOwner (unmanagedOrigin s) else unmanagedOrigin s
                 }
         modify $ \s -> s
             { sticky           = S.delete w (sticky s)

@@ -46,6 +46,15 @@ prop_chooseOrigin_expired pid =
         (Map.singleton pid (aged "chat" (round unmanagedOriginTTL + 1)))
         === Nothing
 
+prop_future_history :: Int32 -> Property
+prop_future_history pid =
+    let future = Map.singleton pid (aged "chat" (-1))
+    in conjoin
+        [ chooseOriginTag originBase liveTags pid future === Nothing
+        , freshReclaim originBase pid future === Nothing
+        , pruneReclaims originBase future === Map.empty
+        ]
+
 -- A tag the config no longer has must never be resurrected.
 prop_chooseOrigin_rejects_dead_tag :: Int32 -> Property
 prop_chooseOrigin_rejects_dead_tag pid =
@@ -250,6 +259,7 @@ properties :: [(String, Property)]
 properties =
     [ ("origin: pid guess", property prop_chooseOrigin_pid)
     , ("origin: expired pid guess is none", property prop_chooseOrigin_expired)
+    , ("origin: a clock rollback invalidates old evidence", property prop_future_history)
     , ("origin: dead tag is not resurrected", property prop_chooseOrigin_rejects_dead_tag)
     , ("origin: nothing known means no opinion", property prop_chooseOrigin_empty_is_nothing)
     , ("reclaim: exact window, while fresh",

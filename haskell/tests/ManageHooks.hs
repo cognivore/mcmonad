@@ -5,20 +5,30 @@ module Main where
 import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (Pair, parseMaybe)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import Data.Monoid (Endo(..))
 import Data.Text (Text)
+import Data.Time.Clock (addUTCTime, getCurrentTime)
 import Data.Word (Word32)
+import System.Directory (getHomeDirectory)
+import System.FilePath ((</>))
 import MCMonad
     ( Full(..), Layout(..), MConfig(..), Rectangle(..), WindowRef(..)
-    , Query(..), appName, debugOverlays, defaultConfig, doFloatNative, doIgnore, modify )
+    , Departed(..), PendingWindow(..), Query(..), appName, debugOverlays
+    , defaultConfig, doFloatNative, doIgnore, gets, io, modify, reclaimOrigin
+    , reclaimOriginCap, unmanagedOrigin )
 
 import Replay
 
 main :: IO ()
 main = replayWith config "manage hooks" replay
   where
-    config = defaultConfig { layoutHook = Layout Full, manageHook = hook }
+    config = defaultConfig
+        { layoutHook = Layout Full
+        , manageHook = hook
+        , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report)])
+        }
     hook = do
         app <- appName
         case app of
@@ -29,11 +39,28 @@ main = replayWith config "manage hooks" replay
                 Query $ modify (\s -> s { debugOverlays = True })
                 pure (Endo (\_ -> error "The user transform failed."))
 
+    -- Start both placement histories at capacity before a real close.
+    fill = do
+        now <- io getCurrentTime
+        let at = addUTCTime (-5) now
+            place = Departed (PendingWindow "1" [] False Nothing) Nothing
+        modify $ \s -> s
+            { unmanagedOrigin = Map.fromList [(pid, ("1",at)) | pid <- [100..163]]
+            , reclaimOrigin = Map.fromList
+                [(WindowRef (fromIntegral i) 100, (place,at)) | i <- [100..99 + reclaimOriginCap]]
+            }
+    report = do
+        exact <- gets reclaimOrigin
+        owners <- gets unmanagedOrigin
+        home <- io getHomeDirectory
+        io $ writeFile (home </> "counts") $ show
+            (Map.size exact, Map.size owners, Map.member (WindowRef 4 43) exact, Map.member 43 owners)
+
 popup :: Rectangle
 popup = Rectangle 100 100 350 250
 
 window :: Word32 -> Text -> [Pair]
-window n app = ["windowId" .= n, "pid" .= (42 :: Int), "appName" .= app, "frame" .= popup]
+window n app = ["windowId" .= n, "pid" .= (if n == 4 then 43 else 42 :: Int), "appName" .= app, "frame" .= popup]
 
 replay :: Brain -> IO ()
 replay brain = do
@@ -45,6 +72,15 @@ replay brain = do
     event brain "menu-toggle-debug" []
     created <- through brain (\o -> parseMaybe (.: "cmd") o == Just ("set-debug-overlays" :: Text))
     check "live creation" [(4, whole)] created
+
+    event brain "hotkey-pressed" ["hotkeyId" .= (0 :: Int)]
+    event brain "window-destroyed" ["windowId" .= (4 :: Int)]
+    event brain "hotkey-pressed" ["hotkeyId" .= (1 :: Int)]
+    event brain "menu-toggle-debug" []
+    _ <- through brain (\o -> parseMaybe (.: "cmd") o == Just ("set-debug-overlays" :: Text))
+    counts <- readFile (brainHome brain </> "counts")
+    unless (counts == show (reclaimOriginCap, 64 :: Int, True, True)) $
+        fail ("A close must keep the latest window and respect both history bounds. Observed " ++ counts)
   where
     whole = Rectangle 0 0 1200 800
 

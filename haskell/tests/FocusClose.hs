@@ -6,16 +6,18 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (unless, void)
 import Data.Aeson
 import Data.Text (Text)
+import Data.Word (Word64)
 
 import Replay
 
 main :: IO ()
 main = replayMain "focus/close" replay
 
-data Effect = Focus Int | Reveal (Maybe Int) | Workspace Text | Cmd Text deriving (Show, Eq)
+data Effect = Query Word64 | Focus Int | Reveal (Maybe Int) | Workspace Text | Cmd Text deriving (Show, Eq)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> o .: "cmd" >>= \case
+        "query-focused-window" -> Query <$> o .: "id"
         "focus-window" -> Focus <$> o .: "windowId"
         "reveal" -> Reveal <$> o .:? "windowId"
         "set-workspace-indicator" -> Workspace <$> o .: "tag"
@@ -30,8 +32,13 @@ replay brain = do
                                           "frame" .= screenFrame, "appName" .= ("Ghostty"::Text)]
         destroy w = ev "window-destroyed" ["windowId" .= (w::Int)]
         focusEvent name = ev name ["windowId" .= (11::Int), "pid" .= (101::Int)]
-        query = Cmd "query-focused-window"
-        answer = focusEvent "focused-window-query-response"
+        query = do
+            replies <- through brain (\case Query _ -> True; _ -> False)
+            case [n | Query n <- replies] of
+                [n] -> pure n
+                _ -> fail "Expected one focus request"
+        answer = query >>= \n -> ev "focused-window-query-response"
+            ["id" .= n, "windowId" .= (11::Int), "pid" .= (101::Int)]
         overlay = Cmd "set-overlay-state"
         quiet = do
             ev "menu-toggle-debug" []
@@ -50,7 +57,7 @@ replay brain = do
     -- macOS has already handed focus to 11, on workspace 1. Window 12
     -- shares its PID and survives the close on r1.
     ev "front-app-changed" ["pid" .= (101::Int)]
-    wait query >> answer
+    answer
     threadDelay 80000
     destroy 13
     effects <- before overlay
@@ -67,8 +74,8 @@ replay brain = do
     -- still reach 11, even though 12 belongs to the same process on r1.
     ev "user-mouse-down" []
     ev "front-app-changed" ["pid" .= (101::Int)]
-    wait query >> answer
-    wait query >> answer
+    answer
+    answer
     wait (Focus 11) >> wait (Workspace "1") >> wait overlay
     ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
     wait (Focus 12) >> wait (Workspace "r1") >> wait overlay >> wait (Reveal (Just 12))
@@ -84,10 +91,10 @@ replay brain = do
     -- confirmation is empty, then a fresh activation succeeds.
     ev "user-mouse-down" []
     focusEvent "focused-window-changed"
-    wait query >> ev "focused-window-query-empty" []
+    query >>= \n -> ev "focused-window-query-empty" ["id" .= n]
     quiet
     ev "front-app-changed" ["pid" .= (101::Int)]
-    wait query >> answer
-    wait query >> answer
+    answer
+    answer
     wait (Focus 11) >> wait (Workspace "1") >> wait overlay
     putStrLn "Focus replay passed: local survivor, empty workspace, and deliberate activation."

@@ -27,6 +27,22 @@ package enum DesktopCommand: Sendable {
     case ignoredAttributionReply(screenFrame: CGRect, windowIds: [UInt32])
 }
 
+/// A reply must echo the caller's exact nonzero integer, including IDs
+/// outside the range that a floating-point number can represent exactly.
+package struct FocusQueryID: Decodable, Sendable {
+    let value: UInt64
+
+    package init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        value = try field.decode(UInt64.self)
+        guard value != 0 else {
+            throw DecodingError.dataCorruptedError(
+                in: field, debugDescription: "Cannot match a focus reply to request ID zero. Use a positive ID."
+            )
+        }
+    }
+}
+
 package enum IPCCommand: Decodable, Sendable {
     case setFrames(frames: [FrameAssignment])
     case focusWindow(windowId: UInt32, pid: Int32)
@@ -40,7 +56,7 @@ package enum IPCCommand: Decodable, Sendable {
     case registerHotkeys(hotkeys: [HotkeySpec])
     case closeWindow(windowId: UInt32, pid: Int32)
     case warpMouse(x: Double, y: Double)
-    case queryFocusedWindow
+    case queryFocusedWindow(id: FocusQueryID)
     case desktop(DesktopCommand)
 
     private enum CmdType: String, Decodable {
@@ -107,7 +123,7 @@ package enum IPCCommand: Decodable, Sendable {
             let snap = try container.decode(OverlaySnapshot.self, forKey: .snapshot)
             self = .desktop(.setOverlayState(snapshot: snap))
         case .queryFocusedWindow:
-            self = .queryFocusedWindow
+            self = .queryFocusedWindow(id: try container.decode(FocusQueryID.self, forKey: .id))
         case .showWindowPicker:
             self = .desktop(.showSpotlight(mode: "window"))
         case .showSpotlight:

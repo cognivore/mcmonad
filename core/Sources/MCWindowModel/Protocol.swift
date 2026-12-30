@@ -1,7 +1,7 @@
 import Foundation
 
 // The paired brain checks this before registering keys or changing windows.
-let windowProtocolVersion = 21
+let windowProtocolVersion = 22
 
 enum WireKey: String, CodingKey {
     case protocolVersion

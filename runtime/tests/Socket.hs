@@ -94,7 +94,7 @@ admission = do
             | wiWindowId wi == maxBound && wiHasCloseButton wi && wiHasFullscreenButton wi
             , not (wiIsDialog wi || wiIsFixedSize wi) -> pure ()
         _ -> fail "Lost v20 defaults, a high window ID, or a legitimate zero-width tile"
-    forM_ [ "{\"event\":\"ready\"}", "{\"event\":\"ready\",\"protocolVersion\":20}"
+    forM_ [ "{\"event\":\"ready\"}", "{\"event\":\"ready\",\"protocolVersion\":21}"
           , windows [live, live], windows [live, info "4294967295" "43" rect]
           , windows [info "0" "42" rect], windows [info "2" "-1" rect]
           , windows [info "2" "42" (frame "0" "-1")]
@@ -201,7 +201,7 @@ writing send receive = do
         pure result
 
 ready :: BS.ByteString
-ready = "{\"event\":\"ready\",\"protocolVersion\":21}"
+ready = "{\"event\":\"ready\",\"protocolVersion\":22}"
 
 expectReady :: EventReader -> IO ()
 expectReady reader = readEvent reader >>= \e -> case e of
@@ -221,7 +221,7 @@ fragments = pair $ \peer reader -> do
     case events of
         [MenuViewWorkspace "☃", Ready, WindowDestroyed 42] -> pure ()
         _ -> fail "Coalesced events were lost or reordered"
-    sendAll peer ("ent\":\"ready\",\"protocolVersion\":21}\n" <> ready <> "\n")
+    sendAll peer ("ent\":\"ready\",\"protocolVersion\":22}\n" <> ready <> "\n")
     expectReady reader
     expired <- readEventBefore reader 0
     case expired of
@@ -240,7 +240,7 @@ deadline = pair $ \peer reader -> do
     -- A fresh timeout for every chunk would consume the complete line.
     let trickle = replicateM_ 20 (threadDelay 10_000 >> sendAll peer " ")
     let due = now + 40_000_000
-    result <- writing (trickle >> sendAll peer "\"ready\",\"protocolVersion\":21}\n") $ do
+    result <- writing (trickle >> sendAll peer "\"ready\",\"protocolVersion\":22}\n") $ do
         event <- readEventBefore reader due
         ended <- getMonotonicTimeNSec
         unless (ended >= due) $ fail "The focus read returned before any event or deadline"

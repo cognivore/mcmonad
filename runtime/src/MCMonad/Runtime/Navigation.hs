@@ -14,6 +14,7 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), ScreenInfo(..), sendCommand)
 import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
 import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
+import qualified MCMonad.Runtime.Queries as Queries
 
 send :: Command -> M ()
 send command = withConnection $ \conn -> io $ sendCommand conn command
@@ -31,12 +32,17 @@ kill = queryFocusedWindow $ \w -> do
         forM_ (W.peek (W.delete w ws)) setFocus
     send (CloseWindow (wrWindowId w) (wrPid w))
 
--- | Queue the continuation in request order. The response handler skips
--- it when macOS reports that no window has focus.
+-- | Ask for native focus, including windows outside the managed set.
+-- An empty answer retires the request without running the action.
 queryFocusedWindow :: (WindowRef -> M ()) -> M ()
-queryFocusedWindow f = do
-    modify $ \s -> s { pendingFocusQueries = pendingFocusQueries s ++ [f] }
-    send QueryFocusedWindow
+queryFocusedWindow action = do
+    pending <- gets pendingFocusQueries
+    result <- io (Queries.register action pending)
+    case result of
+        Left reason -> io $ logTS (show reason)
+        Right (ticket, next) -> do
+            modify $ \s -> s { pendingFocusQueries = next }
+            send (QueryFocusedWindow ticket)
 
 -- | Act on the current managed focus without an asynchronous query.
 withFocused :: (WindowRef -> M ()) -> M ()

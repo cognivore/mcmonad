@@ -141,6 +141,12 @@ package struct WindowTarget: Decodable, Sendable {
     package let windowId: UInt32
     package let pid: Int32
 
+    /// AX can succeed but return a null window or an invalid owner.
+    package init?(observed: (windowId: UInt32, pid: Int32)?) {
+        guard let observed, observed.windowId > 0, observed.pid > 0 else { return nil }
+        (windowId, pid) = observed
+    }
+
     package init(from decoder: Decoder) throws {
         (windowId, pid) = try decoder.container(keyedBy: WireKey.self).windowTarget()
     }

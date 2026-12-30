@@ -59,8 +59,8 @@ final class CommandExecutor {
             executeShowWindows(targets)
         case .warpMouse(let x, let y):
             CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
-        case .queryFocusedWindow:
-            executeQueryFocusedWindow()
+        case .queryFocusedWindow(let id):
+            executeQueryFocusedWindow(id)
         case .desktop(let command):
             desktop?.execute(command)
         }
@@ -350,20 +350,18 @@ final class CommandExecutor {
     /// be resolved the answer says so (no fabricated window): the brain
     /// pairs each answer with the caller that asked, so a query must never
     /// go unanswered.
-    private func executeQueryFocusedWindow() {
-        guard let target = WindowFocus.frontmostFocusedWindow() else {
+    private func executeQueryFocusedWindow(_ id: FocusQueryID) {
+        let target = WindowTarget(observed: WindowFocus.frontmostFocusedWindow())
+        if let target {
+            FocusLog.emit(source: .cmdFocusWindow,
+                          windowId: target.windowId, pid: target.pid,
+                          tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid),
+                          extra: "via=queryFocusedWindow")
+        } else {
             FocusLog.emit(source: .cmdFocusWindow,
                           result: "no-frontmost-focused-window")
-            socketServer.send(.focusedWindowQueryEmpty)
-            return
         }
-        FocusLog.emit(source: .cmdFocusWindow,
-                      windowId: target.windowId, pid: target.pid,
-                      tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid),
-                      extra: "via=queryFocusedWindow")
-        socketServer.send(.focusedWindowQueryResponse(
-            windowId: target.windowId, pid: target.pid
-        ))
+        socketServer.send(.focusedWindowQueryReply(id: id, target: target))
     }
 
     private func executeCloseWindow(windowId: UInt32, pid: Int32) {

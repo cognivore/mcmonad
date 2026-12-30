@@ -93,6 +93,7 @@ import MCMonad.Kernel.Focus
 import MCMonad.Kernel.Geometry (FrameRepair(..), ParkRetries(..))
 import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Profile (Profile(..))
+import MCMonad.Runtime.Queries (Queries)
 import MCMonad.Wire.Instances ()
 
 -- ---------------------------------------------------------------------------
@@ -473,17 +474,9 @@ data MState = MState
       -- looping forever in a pathological case and lets user-initiated
       -- focus changes from outside mcmonad eventually take effect.
       -- See the 'FocusIntent' note at the end of this module.
-    , pendingFocusQueries :: ![WindowRef -> M ()]
-      -- ^ What to do with the answers to the 'MCMonad.IPC.QueryFocusedWindow'
-      -- commands still in flight, oldest first. The daemon answers every
-      -- query exactly once and in order, with either
-      -- 'MCMonad.IPC.FocusedWindowQueryResponse' or
-      -- 'MCMonad.IPC.FocusedWindowQueryEmpty', so the head of this list
-      -- always belongs to the next answer. A single slot was not enough:
-      -- every app switch asks (see 'MCMonad.Main.confirmFrontAppChange'),
-      -- and a close-window keypress that asked a moment earlier had its
-      -- answer handed to the wrong caller. Callers ask because 'windowset'
-      -- cannot tell them: it omits 'MCMonad.ManageHook.doIgnore'd windows.
+    , pendingFocusQueries :: !(Queries (WindowRef -> M ()))
+      -- ^ Outstanding native focus observations. Each continuation only
+      -- accepts a reply to its own request on this connection.
     , pendingWorkspaceFocus :: !(Maybe WorkspaceFocusCheck)
     , suppressFrontAppUntil :: !(Maybe UTCTime)
       -- ^ Native focus notifications and replies can repeat after the

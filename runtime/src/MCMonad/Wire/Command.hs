@@ -16,7 +16,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.Int (Int32)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, Timer(..), WindowRef(..))
@@ -59,16 +59,8 @@ data Command
     | WarpMouse !Double !Double
     | SetDebugOverlays !Bool
     | SetOverlayState !OverlaySnapshot
-    | QueryFocusedWindow
-      -- ^ Ask the daemon which window macOS currently considers focused
-      -- (the frontmost app's AX focused window). Answered asynchronously
-      -- with a 'FocusedWindowQueryResponse' event. Used whenever a caller
-      -- needs the real focused window rather than mcmonad's own
-      -- 'MCMonad.Core.MState.windowset' -- e.g. the "jump to the active
-      -- window's workspace" hotkey (StackSet focus does not follow a Dock
-      -- click into an off-screen workspace) and closing the focused
-      -- window (a 'MCMonad.ManageHook.doIgnore'd window is never a
-      -- 'windowset' member at all).
+    | QueryFocusedWindow !Word64
+      -- ^ The daemon echoes the request ID even when no window has focus.
     | ShowWindowPicker
       -- ^ Ask the daemon to open the fuzzy window-search dropdown. The
       -- daemon owns the UI; selection comes back as a 'MenuFocusWindow'
@@ -271,8 +263,8 @@ instance Aeson.ToJSON Command where
         [ "cmd"      .= ("set-overlay-state" :: Text)
         , "snapshot" .= snap
         ]
-    toJSON QueryFocusedWindow = Aeson.object
-        [ "cmd" .= ("query-focused-window" :: Text)
+    toJSON (QueryFocusedWindow ticket) = Aeson.object
+        [ "cmd" .= ("query-focused-window" :: Text), "id" .= ticket
         ]
     toJSON ShowWindowPicker = Aeson.object
         [ "cmd" .= ("show-window-picker" :: Text)

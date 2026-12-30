@@ -3,10 +3,11 @@ module Main (main) where
 
 import Control.Concurrent
 import Control.Exception
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (foldM, forM_, unless, void, when)
 import Data.IORef
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified MCMonad.Runtime.Action as Action
+import qualified MCMonad.Runtime.Queries as Queries
 import qualified MCMonad.Runtime.Snapshot as Snapshot
 import System.Exit (ExitCode(..))
 import System.Timeout (timeout)
@@ -23,6 +24,29 @@ checks = do
     rearm
     stopDuringHook
     exceptionBoundaries
+    focusRequests
+
+-- The session owns issued IDs. Restoring a hook's old table discards
+-- its continuation but cannot create a second owner of its request.
+focusRequests :: IO ()
+focusRequests = do
+    start <- Queries.new
+    let register table value = Queries.register value table >>= either (fail . show) pure
+    (aborted, _) <- register start (0 :: Int)
+    (first, one) <- register start 1
+    unless (first > aborted && fst (Queries.finish aborted one) == Nothing) $
+        fail "A callback inherited an abandoned request ID"
+    full <- foldM (\table n -> snd <$> register table n) one [2..256]
+    extra <- Queries.register 257 full
+    case extra of
+        Left Queries.Full -> pure ()
+        _ -> fail "The focus request limit failed to protect pending callbacks"
+    let (found, remaining) = Queries.finish first full
+    unless (found == Just 1 && fst (Queries.finish first remaining) == Nothing) $
+        fail "An outstanding request must be returned exactly once"
+    (next, more) <- register remaining 257
+    unless (next > first && fst (Queries.finish next more) == Just 257) $
+        fail "Finishing one focus request must admit one new request"
 
 -- Pause a delayed writer just before it can enter the critical section.
 -- A timer save can complete in that gap. Resuming the older worker must

@@ -17,6 +17,7 @@ import MCMonad.Persistence
     , StateExtras(..), noExtras, pruneExtras, restoreLayouts )
 import MCMonad.Runtime.Config (MConfig(..))
 import MCMonad.Runtime.Profile (Profile)
+import qualified MCMonad.Runtime.Queries as Queries
 import MCMonad.Runtime.StateFile (keepStateCopyFor, loadExtrasFor, loadStateFor, pidAlive)
 
 type Initialize = [ScreenInfo] -> [WindowInfo] -> IO (MState, [WindowInfo])
@@ -89,6 +90,7 @@ prepare profile cfg = case tags of
         logTS $ "mcmonad: screens "
             ++ unwords [show i ++ "=" ++ roleName (siRole si) | (i, si) <- indexed] ++ mode
 
+        queries <- Queries.new
         let state = MState
                 { windowset = placed
                 , mapped = Set.empty
@@ -117,7 +119,7 @@ prepare profile cfg = case tags of
                 , timers = ssTimers saved
                 , nextTimerId = ssNextTimerId saved
                 , focusIntent = Nothing
-                , pendingFocusQueries = []
+                , pendingFocusQueries = queries
                 , pendingWorkspaceFocus = Nothing
                 , suppressFrontAppUntil = Nothing
                 , emptyWorkspaceGuardUntil = Nothing

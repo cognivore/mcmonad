@@ -19,9 +19,54 @@ enum WindowChecks {
         #expect(stagingOrigin(target: target, current: screen.size, screen: screen, others: []) == nil)
     }
 
+    @Test @MainActor static func focusRepliesEchoTheExactRequest() async throws {
+        struct Message: Decodable, Equatable {
+            let event: String
+            let id: UInt64?
+            let windowId: UInt32?
+            let pid: Int32?
+        }
+
+        let server = SocketServer()
+        let peer = try SocketPeer(server)
+        typealias Focus = (windowId: UInt32, pid: Int32)
+        let cases: [(UInt64, Focus?, Focus?)] = [
+            (9_007_199_254_740_993, (7, 42), (7, 42)),
+            (.max, nil, nil),
+            (1, (0, 42), nil),
+            (2, (7, 0), nil),
+            (3, (7, -1), nil),
+            (.max - 1, (.max, .max), (.max, .max)),
+        ]
+        for (id, observation, expected) in cases {
+            server.onCommand = { [weak server] command in
+                guard case .queryFocusedWindow(let request) = command else {
+                    Issue.record("Expected a focus query.")
+                    return
+                }
+                let target = WindowTarget(observed: observation)
+                server?.send(.focusedWindowQueryReply(id: request, target: target))
+                server?.send(.focusedWindowChanged(windowId: 8, pid: 9))
+            }
+            let line = #"{"cmd":"query-focused-window","id":\#(id)}"# + "\n"
+            try await peer.write(Data(line.utf8))
+            let response = Data(try await peer.read().utf8)
+            let reply = try JSONDecoder().decode(Message.self, from: response)
+            if let expected {
+                #expect(reply == Message(event: "focused-window-query-response", id: id,
+                                         windowId: expected.windowId, pid: expected.pid))
+            } else {
+                #expect(reply == Message(event: "focused-window-query-empty", id: id, windowId: nil, pid: nil))
+                let fields = try #require(try JSONSerialization.jsonObject(with: response) as? [String: Any])
+                #expect(Set(fields.keys) == ["event", "id"])
+            }
+            let change = try JSONDecoder().decode(Message.self, from: Data(try await peer.read().utf8))
+            #expect(change == Message(event: "focused-window-changed", id: nil, windowId: 8, pid: 9))
+        }
+        try await peer.close()
+    }
+
     @Test static func checkTitleEvent() {
-        let empty = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(IPCEvent.focusedWindowQueryEmpty)) as! [String: Any]
-        #expect(empty["event"] as? String == "focused-window-query-empty" && empty.count == 1)
         for title: String? in ["HMRC tax filing system in Rust", "", nil] {
             let data = try! JSONEncoder().encode(IPCEvent.windowTitleChanged(windowId: 7, pid: 42, title: title))
             let object = try! JSONSerialization.jsonObject(with: data) as! [String: Any]

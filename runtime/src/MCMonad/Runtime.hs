@@ -33,6 +33,7 @@ import MCMonad.Kernel.Focus
 import MCMonad.IPC
 import MCMonad.Runtime.Operations
 import MCMonad.Runtime.Profile (Profile(..))
+import qualified MCMonad.Runtime.Queries as Queries
 import qualified MCMonad.Runtime.Restore as Restore
 import MCMonad.Runtime.StateFile (flushSnapshot)
 
@@ -367,17 +368,10 @@ handleEvent extensions debug cfg hotkeyIdMap evt = do
                     reassertHiddenWindows
                 _ -> return ()
 
-        FocusedWindowQueryResponse wid pid -> do
-            -- Answer to our own 'QueryFocusedWindow'; run whatever the
-            -- caller (e.g. 'MCMonad.Operations.jumpToActiveWindow',
-            -- 'MCMonad.Operations.kill', or this module's own
-            -- 'confirmFrontAppChange') queued for it.
-            answerFocusQuery (Just (WindowRef wid pid))
-
-        FocusedWindowQueryEmpty ->
-            -- macOS has no focused window to report. The caller that asked
-            -- gets no answer, and its place in the queue is released.
-            answerFocusQuery Nothing
+        FocusedWindowQueryResponse ticket wid pid ->
+            answerFocusQuery ticket (Just (WindowRef wid pid))
+        FocusedWindowQueryEmpty ticket ->
+            answerFocusQuery ticket Nothing
 
         FrontAppChanged pid -> handleFrontAppChanged pid
 
@@ -489,16 +483,13 @@ considerNativeFocus target = do
 closeNotificationGraceNS :: Word64
 closeNotificationGraceNS = 250_000_000
 
--- | Hand the daemon's answer to the oldest outstanding
--- 'queryFocusedWindow' caller. Answers arrive one per query, in order.
-answerFocusQuery :: Maybe WindowRef -> M ()
-answerFocusQuery answer = do
-    pending <- gets pendingFocusQueries
-    case pending of
-        []       -> return ()
-        (f:rest) -> do
-            modify $ \s -> s { pendingFocusQueries = rest }
-            whenJust answer f
+-- Retire the ticket before entering user code. A failed callback can
+-- roll back its own actions without rearming a consumed request.
+answerFocusQuery :: Word64 -> Maybe WindowRef -> M ()
+answerFocusQuery ticket answer = do
+    (callback, rest) <- gets (Queries.finish ticket . pendingFocusQueries)
+    modify $ \s -> s { pendingFocusQueries = rest }
+    whenJust (callback <*> answer) (userCodeDef ())
 
 handleFrontAppChanged :: Int32 -> M ()
 handleFrontAppChanged pid = unlessFocusGuarded (handleFrontAppChangedGenuine pid)

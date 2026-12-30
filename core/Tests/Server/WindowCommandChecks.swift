@@ -15,7 +15,18 @@ enum WindowCommandChecks {
         let bytes = try JSONEncoder().encode(IPCEvent.ready)
         let greeting = try JSONDecoder().decode(Greeting.self, from: bytes)
         #expect(greeting.event == "ready")
-        #expect(greeting.protocolVersion == 21)
+        #expect(greeting.protocolVersion == 22)
+    }
+
+    @Test static func focusQueriesRequireANonzeroUnsignedID() throws {
+        for suffix in [
+            "", #","id":null"#, #","id":0"#, #","id":-1"#, #","id":1.5"#,
+            #","id":"1""#, #","id":true"#, #","id":18446744073709551616"#,
+        ] {
+            #expect(throws: DecodingError.self) {
+                try decode(#"{"cmd":"query-focused-window"\#(suffix)}"#)
+            }
+        }
     }
 
     @Test static func neverExpandAnIncompleteVisibilityRequest() throws {

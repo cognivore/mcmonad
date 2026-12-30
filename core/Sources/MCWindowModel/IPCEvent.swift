@@ -25,12 +25,9 @@ package enum IPCEvent: Encodable, Sendable {
     case menuToggleDebug
     case menuFocusWindow(windowId: UInt32, pid: Int32)
     case menuViewWorkspace(tag: String)
-    case focusedWindowQueryResponse(windowId: UInt32, pid: Int32)
-    /// The answer to `query-focused-window` when macOS has no focused
-    /// window. Every query is answered exactly once, with this or with
-    /// `focusedWindowQueryResponse`, so the brain can pair answers with
-    /// the callers that asked.
-    case focusedWindowQueryEmpty
+    /// Each query gets one answer with the caller's ID, even when AX
+    /// couldn't resolve a target. Unsolicited focus changes carry no ID.
+    case focusedWindowQueryReply(id: FocusQueryID, target: WindowTarget?)
     /// Ask the brain which ignored windows belong to `screenFrame`. Answered
     /// by an `IPCCommand.ignoredAttributionReply` echoing that frame.
     case ignoredAttributionQuery(screenFrame: CGRect, windows: [IgnoredAttributionFact])
@@ -115,12 +112,15 @@ package enum IPCEvent: Encodable, Sendable {
         case .menuViewWorkspace(let tag):
             try container.encode("menu-view-workspace", forKey: .event)
             try container.encode(tag, forKey: .tag)
-        case .focusedWindowQueryEmpty:
-            try container.encode("focused-window-query-empty", forKey: .event)
-        case .focusedWindowQueryResponse(let windowId, let pid):
-            try container.encode("focused-window-query-response", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
+        case .focusedWindowQueryReply(let id, let target):
+            try container.encode(id.value, forKey: .id)
+            if let target {
+                try container.encode("focused-window-query-response", forKey: .event)
+                try container.encode(target.windowId, forKey: .windowId)
+                try container.encode(target.pid, forKey: .pid)
+            } else {
+                try container.encode("focused-window-query-empty", forKey: .event)
+            }
         case .ignoredAttributionQuery(let screenFrame, let windows):
             try container.encode("ignored-attribution-query", forKey: .event)
             try container.encode(FlatRect(screenFrame), forKey: .screenFrame)

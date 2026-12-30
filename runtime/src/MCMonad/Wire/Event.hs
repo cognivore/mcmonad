@@ -14,7 +14,7 @@ import qualified Data.Aeson.Types as Aeson
 import Data.Int (Int32)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole)
@@ -23,7 +23,7 @@ import qualified MCMonad.Wire.Control as Control
 -- | A release includes both peers. The launcher checks the configuration
 -- sidecar and the brain verifies the daemon before sending any commands.
 protocolVersion :: Int
-protocolVersion = 21
+protocolVersion = 22
 
 -- | Events received from the Swift daemon.
 data Event
@@ -37,14 +37,9 @@ data Event
       -- whether to re-send is decided by the brain.
     | FrontAppChanged !Int32
     | FocusedWindowChanged !Word32 !Int32
-    | FocusedWindowQueryResponse !Word32 !Int32
-    | FocusedWindowQueryEmpty
-      -- ^ The answer to a 'QueryFocusedWindow' when macOS has no focused
-      -- window. Every query gets exactly one of the two answers.
-      -- ^ Reply to 'QueryFocusedWindow': the window macOS currently
-      -- considers focused. Distinct from 'FocusedWindowChanged' so it
-      -- bypasses the 'focusIntent' bounce-suppression dispatch and is
-      -- always acted on (it is a direct answer to our own question).
+    | FocusedWindowQueryResponse !Word64 !Word32 !Int32
+    | FocusedWindowQueryEmpty !Word64
+      -- ^ Only these two replies may complete a matching native focus request.
     | ScreensChanged [ScreenInfo]
     | HotkeyPressed !Int
     | MouseEnteredWindow !Word32 !Int32
@@ -120,8 +115,8 @@ eventLogSummary event = case event of
     WindowFrameDefied wid pid want actual -> "WindowFrameDefied " ++ show (wid, pid, want, actual)
     FrontAppChanged pid          -> "FrontAppChanged " ++ show pid
     FocusedWindowChanged wid pid -> "FocusedWindowChanged " ++ show (wid, pid)
-    FocusedWindowQueryResponse wid pid -> "FocusedWindowQueryResponse " ++ show (wid, pid)
-    FocusedWindowQueryEmpty      -> "FocusedWindowQueryEmpty"
+    FocusedWindowQueryResponse ticket wid pid -> "FocusedWindowQueryResponse " ++ show (ticket, wid, pid)
+    FocusedWindowQueryEmpty ticket -> "FocusedWindowQueryEmpty " ++ show ticket
     ScreensChanged screens       -> "ScreensChanged count=" ++ show (length screens)
     HotkeyPressed key            -> "HotkeyPressed " ++ show key
     MouseEnteredWindow wid pid   -> "MouseEnteredWindow " ++ show (wid, pid)
@@ -183,7 +178,7 @@ metadataFromInfo wi = WindowMetadata
 positive :: (Ord a, Num a) => String -> a -> Aeson.Parser a
 positive field n
     | n > 0     = pure n
-    | otherwise = fail ("A managed window needs a positive " ++ field)
+    | otherwise = fail ("Expected a positive " ++ field)
 
 instance Aeson.FromJSON WindowInfo where
     parseJSON = Aeson.withObject "WindowInfo" $ \v -> WindowInfo
@@ -237,8 +232,12 @@ instance Aeson.FromJSON Event where
                 "window-frame-defied"  -> WindowFrameDefied <$> v .: "windowId" <*> v .: "pid" <*> v .: "want" <*> v .: "frame"
                 "front-app-changed"    -> FrontAppChanged    <$> v .: "pid"
                 "focused-window-changed" -> FocusedWindowChanged <$> v .: "windowId" <*> v .: "pid"
-                "focused-window-query-response" -> FocusedWindowQueryResponse <$> v .: "windowId" <*> v .: "pid"
-                "focused-window-query-empty" -> pure FocusedWindowQueryEmpty
+                "focused-window-query-response" -> FocusedWindowQueryResponse
+                    <$> (v .: "id" >>= positive "focus request ID")
+                    <*> (v .: "windowId" >>= positive "window ID")
+                    <*> (v .: "pid" >>= positive "process ID")
+                "focused-window-query-empty" -> FocusedWindowQueryEmpty
+                    <$> (v .: "id" >>= positive "focus request ID")
                 "screens-changed"      -> ScreensChanged     <$> (v .: "screens" >>= distinct siScreenId)
                 "ignored-attribution-query" -> IgnoredAttributionQuery <$> v .: "screenFrame" <*> (v .: "windows" >>= traverse parseIgnoredFact)
                 "hotkey-pressed"       -> HotkeyPressed      <$> v .: "hotkeyId"

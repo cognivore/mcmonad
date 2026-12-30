@@ -7,7 +7,7 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Int (Int32)
 import qualified Data.List as L
 import qualified Data.Text as Text
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import MCMonad.Core (ScreenDetail(..), Rectangle(..))
 import MCMonad.IPC
     ( WindowInfo(..), Command(..), Event(..), eventLogSummary, decodeEvent
@@ -31,12 +31,32 @@ prop_overlayScreen_wire_is_active active =
     let json = BL.unpack (Aeson.encode (OverlayScreenEntry 0 (Rectangle 0 0 1 1) "1" active []))
     in counterexample json (property (("\"isActive\":" ++ (if active then "true" else "false")) `L.isInfixOf` json))
 
--- Every focus query is answered; the "nothing focused" answer decodes.
-prop_focus_query_empty_wire :: Bool
-prop_focus_query_empty_wire =
-    case Aeson.eitherDecode (BL.pack "{\"event\":\"focused-window-query-empty\"}") of
-        Right FocusedWindowQueryEmpty -> True
-        _ -> False
+prop_focus_query :: Positive Word64 -> Bool
+prop_focus_query (Positive ticket) =
+    let wire name fields = Aeson.encode $ Aeson.object
+            (["event" Aeson..= (name :: Text.Text), "id" Aeson..= ticket] ++ fields)
+        empty = wire "focused-window-query-empty" []
+        answer = wire "focused-window-query-response" ["windowId" Aeson..= (11 :: Int), "pid" Aeson..= (42 :: Int)]
+        ask = Aeson.toJSON (QueryFocusedWindow ticket)
+    in ask == Aeson.object ["cmd" Aeson..= ("query-focused-window" :: Text.Text), "id" Aeson..= ticket]
+       && case (Aeson.decode empty, Aeson.decode answer) of
+            (Just (FocusedWindowQueryEmpty a), Just (FocusedWindowQueryResponse b 11 42)) ->
+                a == ticket && b == ticket
+            _ -> False
+
+prop_invalid_focus_reply :: Bool
+prop_invalid_focus_reply = all rejected
+    [ "{\"event\":\"focused-window-query-empty\"}"
+    , "{\"event\":\"focused-window-query-empty\",\"id\":0}"
+    , "{\"event\":\"focused-window-query-empty\",\"id\":18446744073709551616}"
+    , "{\"event\":\"focused-window-query-response\",\"id\":1,\"windowId\":0,\"pid\":42}"
+    , "{\"event\":\"focused-window-query-response\",\"id\":1,\"windowId\":11,\"pid\":-1}"
+    , "{\"event\":\"focused-window-query-response\",\"windowId\":11,\"pid\":42}"
+    ]
+  where
+    rejected message = case decodeEvent message of
+        Left _ -> True
+        Right _ -> False
 
 prop_title_changed_wire :: Bool
 prop_title_changed_wire =
@@ -93,7 +113,8 @@ properties :: [(String, Property)]
 properties =
     [ ("ocr-index wire format", property prop_ocr_index_wire)
     , ("overlay screen wire carries isActive", property prop_overlayScreen_wire_is_active)
-    , ("focus-query-empty wire format", property prop_focus_query_empty_wire)
+    , ("focus request and both answers retain their ID", property prop_focus_query)
+    , ("invalid focus replies cannot select a window", property prop_invalid_focus_reply)
     , ("title-changed wire format", property prop_title_changed_wire)
     , ("event logs redact window and peer content", property prop_event_logs_redact_content)
     , ("decode errors redact payload and parser content", property prop_decode_error_redacts_content)

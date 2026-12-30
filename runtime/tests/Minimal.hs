@@ -13,6 +13,7 @@ import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Text (Text)
+import Data.Word (Word64)
 import MCMonad.Core (Timer(..), WindowRef(..))
 import MCMonad.IPC (Connection(..), connectToCore, protocolVersion)
 import MCMonad.Persistence (SerialState(..), SerStack(..), decodeExtras, seLayouts, slOverrides)
@@ -262,8 +263,10 @@ replay h = do
     event "focused-window-changed" ["windowId" .= (22::Int), "pid" .= (42::Int)]
     BS.hPut h "{\"event\":\"focused-window-query-"
     hFlush h
-    mapM_ command ["hide-windows","query-focused-window"]
-    BS.hPutStrLn h "empty\"}"
+    void (command "hide-windows")
+    request <- command "query-focused-window"
+    ticket <- maybe (fail "No focus request ID") pure (parseMaybe (.: "id") request :: Maybe Word64)
+    BS.hPutStrLn h ("empty\",\"id\":" <> BS.pack (show ticket) <> "}")
     press 0x12  -- 1, Full remembered
     tiles [(22,1200)]
     mapM_ command ["show-windows","hide-windows","focus-window","warp-mouse","reveal"]

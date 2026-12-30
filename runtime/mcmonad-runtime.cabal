@@ -28,6 +28,7 @@ library
     MCMonad.Runtime.Lifecycle
     MCMonad.Runtime.Navigation
     MCMonad.Runtime.Profile
+    MCMonad.Runtime.Queries
     MCMonad.Runtime.Restore
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile
@@ -80,10 +81,11 @@ test-suite concurrency
   hs-source-dirs: tests/concurrency src
   other-modules:
     MCMonad.Runtime.Action
+    MCMonad.Runtime.Queries
     MCMonad.Runtime.Snapshot
   default-language: GHC2021
   ghc-options: -Wall -Wcompat -threaded
-  build-depends: base, time
+  build-depends: base, containers, time
 
 test-suite storage
   type: exitcode-stdio-1.0

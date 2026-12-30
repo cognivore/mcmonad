@@ -45,7 +45,9 @@ jobs:
             MCMonad-dev-arm64.zip
             MCMonad-minimal-dev-arm64.zip
           body: |
-            Latest build from `main` (updated on every push).
+            Development build from `main`. These archives are ad-hoc signed.
+            Changing builds may require another Accessibility grant. For
+            regular upgrades use a signed versioned Installer package.
 
             **Commit:** ${{ github.sha }}
             **Date:** ${{ github.event.head_commit.timestamp }}

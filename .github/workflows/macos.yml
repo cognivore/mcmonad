@@ -31,6 +31,10 @@ jobs:
       - run: result-rust/bin/rustc --edition=2021 -Dwarnings --test scripts/forward.rs -o "$RUNNER_TEMP/forward-tests"
       - run: result-rust/bin/rustc --edition=2021 -Dwarnings --test scripts/bundle/main.rs -o "$RUNNER_TEMP/bundle-tests"
       - run: result-rust/bin/rustc --edition=2021 -Dwarnings --test scripts/install/main.rs -o "$RUNNER_TEMP/install-tests"
+      - run: result-rust/bin/rustc --edition=2021 -Dwarnings --test scripts/release/main.rs -o "$RUNNER_TEMP/signing-tests"
+      - run: result-rust/bin/rustc --edition=2021 -Dwarnings --test tests/tart/smoke.rs -o "$RUNNER_TEMP/guest-tests"
+      - name: Check the upgrade harness without a VM
+        run: '"$RUNNER_TEMP/guest-tests"'
       - name: Test supervision and launch locks
         run: /usr/bin/env PATH="$GITHUB_WORKSPACE/result-rust/bin:$PATH" "$RUNNER_TEMP/launcher-tests"
       - name: Test forwarding
@@ -52,16 +56,26 @@ jobs:
           MCMONAD_TEST_MINIMAL: result-minimal/Applications
         run: '"$RUNNER_TEMP/install-tests" --include-ignored'
 
+      - name: Exercise signing and compatibility checks without a private key
+        env:
+          MCMONAD_TEST_DESKTOP: result-desktop/Applications
+          MCMONAD_TEST_MINIMAL: result-minimal/Applications
+        run: '"$RUNNER_TEMP/signing-tests" --include-ignored'
+      - name: Build both local Installer packages
+        run: nix build -L .#mcmonad-installer .#mcmonad-installer-minimal --no-link
+
+      # Only development snapshots use ad-hoc signatures. A version tag
+      # creates a draft for separately signed and notarized packages.
       - name: Package the desktop pair
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'branch'
         working-directory: result-desktop/Applications
         run: /usr/bin/zip -qry "$RUNNER_TEMP/MCMonad-$VERSION-arm64.zip" MCMonad.app MCMonadCore.app
       - name: Package the minimal pair
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'branch'
         working-directory: result-minimal/Applications
         run: /usr/bin/zip -qry "$RUNNER_TEMP/MCMonad-minimal-$VERSION-arm64.zip" MCMonad.app MCMonadCore.app
       - name: Pass both archives to the release job
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'branch'
         uses: actions/upload-artifact@v4
         with:
           name: macos-pairs

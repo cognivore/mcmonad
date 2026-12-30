@@ -72,6 +72,13 @@
           inherit (packages) mcmonad-core mcmonad-core-minimal awake;
         };
 
+        apps.sign-release = {
+          type = "app";
+          program = builtins.toString ((import ./nix/rust.nix { inherit pkgs; })
+            "mcmonad-sign-release" ./scripts/release);
+          meta.description = "Sign both staged apps and check the previous core's designated requirement";
+        };
+
         apps.verify-bundle = {
           type = "app";
           program = builtins.toString ((import ./nix/rust.nix { inherit pkgs; })

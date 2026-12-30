@@ -11,32 +11,29 @@ jobs:
   build-app:
     uses: ./.github/workflows/macos.yml
 
-  publish:
+  # The publisher signs and notarizes on a Mac with the release identity.
+  # Keep unsigned CI products out of the versioned release.
+  draft:
     needs: build-app
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-pairs
-      - name: Create GitHub Release
+      - name: Prepare the release for notarized Installer packages
         uses: softprops/action-gh-release@v2
         with:
-          fail_on_unmatched_files: true
-          files: |
-            MCMonad-${{ github.ref_name }}-arm64.zip
-            MCMonad-minimal-${{ github.ref_name }}-arm64.zip
+          draft: true
           body: |
             ## MCMonad ${{ github.ref_name }}
 
-            Standalone macOS apps for Apple Silicon.
+            Standalone macOS installers for Apple Silicon.
 
-            ### Install
-            1. Download and unzip one archive. Choose `MCMonad-${{ github.ref_name }}-arm64.zip` for the configurable desktop or `MCMonad-minimal-${{ github.ref_name }}-arm64.zip` for the minimal window manager.
-            2. Move both apps from that archive to `/Applications/` together.
-            3. Open `MCMonad.app` to register it as a login item.
-            4. Grant Accessibility permission when prompted.
+            ### Install or upgrade
+            1. Choose `MCMonad-${{ github.ref_name }}-arm64.pkg` for the configurable desktop or `MCMonad-minimal-${{ github.ref_name }}-arm64.pkg` for the fixed layout and keys.
+            2. Run one package and open **MCMonad** in Applications.
+            3. On first use, allow **MCMonadCore** in Privacy & Security → Accessibility. Switching from an ad-hoc build can require a fresh grant.
+
+            Home Manager users should update their flake input instead of installing a second copy.
 
             ### Uninstall
             ```

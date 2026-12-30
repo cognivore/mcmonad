@@ -12,7 +12,8 @@
 //! Pass a trusted McMonad.pkg as the first argument to upgrade through
 //! macOS Installer in the guest instead. Supply two builds of the same
 //! profile with different Swift executables. Only the old build gets
-//! an Accessibility grant.
+//! an Accessibility grant. Add --ghostty to test the desktop terminal
+//! binding with the host’s /Applications/Ghostty.app.
 //!
 //! Authorize MCMonadCore in the disposable guest window. For headless runs
 //! only, pipe the synthetic test account's password to --guest-password-stdin.
@@ -118,6 +119,8 @@ fn dismiss_optional(guest: &Guest) -> Run<()> {
 }
 
 enum Action {
+    LaunchTerminal,
+    ShiftToThree,
     FocusNext,
     CloseFocused,
     ViewOne,
@@ -130,6 +133,8 @@ use Action::*;
 impl Guest {
     fn press(&self, action: Action) -> Run<()> {
         self.ui(match action {
+            LaunchTerminal => "key code 36 using {option down, shift down}",
+            ShiftToThree => "key code 20 using {option down, shift down}",
             FocusNext => "key code 38 using option down",
             CloseFocused => "key code 8 using {option down, shift down}",
             ViewOne => "key code 18 using option down",
@@ -204,7 +209,7 @@ fn handshakes(guest: &Guest) -> Run<u32> {
         .map_err(|_| Failure::Setup("Missing the brain's startup count."))
 }
 
-fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>) -> Run<()> {
+fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
     // keeps it on brain restarts without changing the guest's launchd domain.
@@ -234,6 +239,23 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>) -> Run<()> {
         } else {
             dismiss_optional(guest)?;
         }
+    }
+    if ghostty {
+        guest.install_ghostty()?;
+        guest.press(LaunchTerminal)?;
+        expect(
+            guest,
+            "Option-Shift-Return tiles a new Ghostty window beside Terminal",
+            Some(Ghostty),
+            &[(Ghostty, Left), (Terminal, Wide)],
+        )?;
+        guest.press(ShiftToThree)?;
+        expect(
+            guest,
+            "Ghostty parks on a separate workspace",
+            Some(Terminal),
+            &[(Terminal, Full), (Ghostty, Parked)],
+        )?;
     }
     guest.exec("Creating a blank TextEdit document", &["touch", "/tmp/mcmonad-note.txt"])?;
     guest.exec("Opening TextEdit", &["open", "-a", "TextEdit", "/tmp/mcmonad-note.txt"])?;
@@ -301,15 +323,17 @@ struct Options {
     upgrade_to: Option<String>,
     mode: Mode,
     headless: bool,
+    ghostty: bool,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
-    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
+    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications] [--ghostty] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
     let path = |arg: &String| !arg.is_empty() && !arg.starts_with("--");
     let apps = args.next().filter(path).ok_or(Failure::Setup(usage))?;
     let mut upgrade_from = None;
     let mut mode = Mode::Desktop;
     let mut headless = false;
+    let mut ghostty = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--minimal" if mode == Mode::Desktop => mode = Mode::Minimal,
@@ -319,6 +343,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
             "--upgrade-from" if mode != Mode::Compatibility && upgrade_from.is_none() => {
                 upgrade_from = Some(args.next().filter(path).ok_or(Failure::Setup(usage))?);
             }
+            "--ghostty" if !ghostty => ghostty = true,
             "--guest-password-stdin" if !headless && !io::stdin().is_terminal() => headless = true,
             _ => return Err(Failure::Setup(usage)),
         }
@@ -328,7 +353,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
         None if apps.ends_with(".pkg") => return Err(Failure::Setup(usage)),
         None => (apps, None),
     };
-    Ok(Options { initial, upgrade_to, mode, headless })
+    if ghostty && mode != Mode::Desktop {
+        return Err(Failure::Setup("The Ghostty shortcut check needs the standard desktop configuration."));
+    }
+    Ok(Options { initial, upgrade_to, mode, headless, ghostty })
 }
 
 #[test]
@@ -343,6 +371,9 @@ fn upgrade_grants_only_the_old_pair_and_requires_a_finder_launch() {
     let package = "next release/McMonad Preview.pkg";
     assert_eq!(parse(&[package, "--upgrade-from", old]).unwrap().upgrade_to.as_deref(), Some(package));
     assert!(parse(&[package]).is_err());
+    assert!(parse(&[package, "--ghostty", "--upgrade-from", old]).unwrap().ghostty);
+    assert!(parse(&[new, "--ghostty", "--minimal"]).is_err());
+    assert!(parse(&[new, "--compatibility", "--ghostty"]).is_err());
     assert_eq!(parse(&[new, "--minimal", "--upgrade-from", old]).unwrap().mode, Mode::Minimal);
     assert_eq!(parse(&[new, "--upgrade-from", old, "--minimal"]).unwrap().mode, Mode::Minimal);
     assert!(parse(&[new, "--compatibility"]).unwrap().upgrade_to.is_none());
@@ -354,7 +385,7 @@ fn upgrade_grants_only_the_old_pair_and_requires_a_finder_launch() {
 }
 
 fn run() -> Run<()> {
-    let Options { initial, upgrade_to, mode, headless } = options(std::env::args().skip(1))?;
+    let Options { initial, upgrade_to, mode, headless, ghostty } = options(std::env::args().skip(1))?;
     let upgrade_to = upgrade_to.as_deref().map(Upgrade::read).transpose()?;
     let mut password = if headless {
         let mut bytes = Vec::new();
@@ -381,7 +412,7 @@ fn run() -> Run<()> {
             bytes.fill(0);
         }
         grant?;
-        desktop(guest, mode, upgrade_to)
+        desktop(guest, mode, upgrade_to, ghostty)
     })
 }
 

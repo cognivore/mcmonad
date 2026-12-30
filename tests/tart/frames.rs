@@ -6,6 +6,7 @@ use crate::guest::{wait, Failure, Guest, Run};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum App {
     Terminal,
+    Ghostty,
     TextEdit,
     OriginalNote,
     SecondNote,
@@ -17,6 +18,9 @@ impl App {
     fn window(self) -> &'static str {
         match self {
             Self::Terminal => r#"window 1 of process "Terminal""#,
+            Self::Ghostty => {
+                r#"window 1 of (first process whose bundle identifier is "com.mitchellh.ghostty")"#
+            }
             Self::TextEdit => r#"window 1 of process "TextEdit""#,
             Self::OriginalNote => {
                 r#"(first window of process "TextEdit" whose name starts with "mcmonad-note")"#
@@ -120,6 +124,7 @@ fn difference(raw: &str, focus: Option<App>, slots: &[(App, Slot)]) -> Run<Optio
     let mut fields = raw.split(", ");
     let front = match fields.next() {
         Some("Terminal") => Some(App::Terminal),
+        Some("Ghostty" | "ghostty") => Some(App::Ghostty),
         Some("TextEdit") => Some(App::TextEdit),
         Some("Finder") => Some(App::Finder),
         Some("Calculator") => Some(App::Calculator),

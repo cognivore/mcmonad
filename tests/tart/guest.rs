@@ -143,6 +143,21 @@ impl Guest {
         run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
     }
 
+    // Transfer only the application. All terminal state belongs to the guest.
+    pub fn install_ghostty(&self) -> Run<()> {
+        run(
+            "Copying Ghostty into the guest",
+            "90",
+            &["understudy", "vm", "push", &self.0, "/Applications", "/Applications", "Ghostty.app"],
+            None,
+        )?;
+        self.exec(
+            "Verifying Ghostty",
+            &["codesign", "--verify", "--deep", "--strict", "/Applications/Ghostty.app"],
+        )?;
+        Ok(())
+    }
+
     pub fn compile(&self) -> Run<()> {
         run(
             "Compiling a guest configuration with the shipped compiler",

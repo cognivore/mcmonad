@@ -187,7 +187,7 @@ fn verify(apps: &Path, work: &Path, profile: Profile) -> Check {
         ));
     }
 
-    for name in ["cognivore", "sway"] {
+    for name in ["cognivore", "sway", "advanced", "reload"] {
         let source = PathBuf::from("example-configs")
             .join(format!("{name}.hs"))
             .canonicalize()

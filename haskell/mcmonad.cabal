@@ -22,6 +22,7 @@ library
     mcmonad-runtime:MCMonad.ManageHook,
     mcmonad-runtime:MCMonad.Persistence,
     mcmonad-links:MCMonad.Links,
+    mcmonad-query:MCMonad.Control,
     mcmonad-overlay:MCMonad.Debug,
     mcmonad-i3:MCMonad.Layout.I3Tree,
     mcmonad-sway:MCMonad.Sway,
@@ -35,6 +36,7 @@ library
     mcmonad-menu ^>= 0.1,
     mcmonad-overlay ^>= 0.1,
     mcmonad-palinchron ^>= 0.1,
+    mcmonad-query ^>= 0.1,
     mcmonad-sway ^>= 0.1,
     mcmonad-system ^>= 0.1,
     mcmonad-timer ^>= 0.1,
@@ -51,6 +53,13 @@ executable mcmonad
     base,
     mcmonad,
     xmonad-contrib
+
+executable mcmonadctl
+  main-is: Control.hs
+  hs-source-dirs: app
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+  build-depends: base, mcmonad-query
 
 test-suite properties
   type: exitcode-stdio-1.0
@@ -77,6 +86,12 @@ common replay
   ghc-options: -Wall -threaded
   build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
                  directory, filepath, text
+
+test-suite workspace-control
+  import: replay
+  type: exitcode-stdio-1.0
+  main-is: WorkspaceControl.hs
+  build-depends: xmonad, time, containers, QuickCheck >= 2.14
 
 test-suite focus-close
   import: replay

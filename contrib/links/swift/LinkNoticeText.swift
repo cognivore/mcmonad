@@ -1,9 +1,12 @@
-/// What the card about a link opened in the background says:
-/// `example.com (w) -> n`, the site, the workspace it was opened on when
-/// that is known, and the one it opened in, or only the browser when no
-/// window was picked. The rest of the link stays off the screen.
+/// A site or executable name, the source workspace when known, and the
+/// destination. The rest of the link or executable path stays off screen.
+func placementText(sender: String, from: String?, to: String) -> String {
+    "\(sender)\(from.map { " (\($0))" } ?? "") -> \(to)"
+}
+
+/// A background link can land in the browser without a known workspace.
 func linkNoticeText(site: String, from: String?, to: String?, browser: String) -> String {
-    "\(site)\(from.map { " (\($0))" } ?? "") -> \(to ?? browser)"
+    placementText(sender: site, from: from, to: to ?? browser)
 }
 
 /// Whether a focus report about the browser is the echo of a quiet delivery

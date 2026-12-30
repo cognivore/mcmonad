@@ -1,0 +1,168 @@
+import Foundation
+@testable import MCQuery
+import MCWindowModel
+import Testing
+
+enum WorkspaceControlChecks {
+    private static let request = Data(#"["v1","shift","11","101","1","o8"]"#.utf8)
+    private static let reply = #"{"version":1,"ok":true,"state":{}}"#
+
+    private static func sockets() throws -> (caller: FileHandle, server: FileHandle) {
+        var ends: [Int32] = [-1, -1]
+        let result = socketpair(AF_UNIX, SOCK_STREAM, 0, &ends)
+        try #require(result == 0, "Could not create a pair of local test sockets (errno \(errno)).")
+        return (FileHandle(fileDescriptor: ends[0], closeOnDealloc: true),
+                FileHandle(fileDescriptor: ends[1], closeOnDealloc: true))
+    }
+
+    private static func failure(_ data: Data) -> String? {
+        struct Rejection: Decodable {
+            let version: Int
+            let ok: Bool
+            let error: String
+            let message: String
+        }
+        guard let response = try? JSONDecoder().decode(Rejection.self, from: data),
+              response.version == 1, !response.ok, !response.message.isEmpty else { return nil }
+        return response.error
+    }
+
+    @Test static func malformedOrUnverifiedCallsNeverReachTheBrain() throws {
+        let pair = try sockets()
+        defer { try? pair.caller.close() }
+        let control = WorkspaceControl()
+        for invalid in [
+            Data(#"{"senderPids":[41],"from":"fake"}"#.utf8),
+            Data(#"["v1","view",42]"#.utf8),
+            Data(#"["v1","shift","11","101","1","o8","extra"]"#.utf8),
+            Data(#"["v1","status"]"#.utf16.flatMap { [UInt8($0), 0] }),
+            request + Data(repeating: 32, count: 4097 - request.count),
+        ] {
+            let result = control.query(invalid, fd: pair.server.fileDescriptor) { _ in
+                Issue.record("Malformed input reached the brain.")
+            }
+            #expect(failure(result) == "InvalidRequest")
+        }
+        let denied = control.query(request, fd: -1) { _ in Issue.record("An unverified peer reached the brain.") }
+        #expect(failure(denied) == "UnverifiedPeer")
+    }
+
+    @Test static func onlyTheFirstMatchingReplyCanAnnouncePlacement() throws {
+        let pair = try sockets()
+        defer { try? pair.caller.close() }
+        let control = WorkspaceControl()
+        var expired: UUID?
+        let late = control.query(request, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) {
+            guard case .workspaceRequest(let id, _, _, _) = $0 else {
+                Issue.record("The core must send a workspace request.")
+                return
+            }
+            expired = id
+        }
+        #expect(failure(late) == "Unconfirmed")
+        let old = try #require(expired)
+        let line = request + Data(repeating: 32, count: 4096 - request.count)
+        let result = control.query(line, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) { event in
+            guard case .workspaceRequest(let id, _, let pids, let args) = event else {
+                Issue.record("The core must send a workspace request.")
+                return
+            }
+            #expect(args == ["v1", "shift", "11", "101", "1", "o8"])
+            #expect(pids.first == getpid())
+            #expect(id != old)
+            #expect(control.deliver(old, reply: reply, from: "x", workspace: "fake") == nil)
+            #expect(control.deliver(id, reply: reply + "\n{}", from: "x", workspace: "fake") == nil)
+            let notice = control.deliver(id, reply: reply, from: "w\n->", workspace: "o8")
+            #expect(notice?.sender.contains("/") == false)
+            #expect(notice?.from == "w_-_")
+            #expect(notice?.to == "o8")
+            #expect(control.deliver(id, reply: "{}", from: "x", workspace: "fake") == nil)
+        }
+        #expect(result == Data(reply.utf8))
+    }
+
+    @Test static func fourPendingCallsCanFinishInReverseOrderAndReleaseCapacity() throws {
+        let pair = try sockets()
+        defer { try? pair.caller.close() }
+        let control = WorkspaceControl()
+        // Each nested send holds its parent open. No scheduler timing is needed.
+        func call(_ depth: Int) {
+            let response = #"{"version":1,"ok":true,"state":{"current":"\#(depth)"}}"#
+            let data = control.query(request, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) { event in
+                guard depth < 4, case .workspaceRequest(let id, _, _, _) = event else {
+                    Issue.record("Only four outstanding requests may reach the brain.")
+                    return
+                }
+                call(depth + 1)
+                #expect(control.deliver(id, reply: response, from: nil, workspace: nil) == nil)
+            }
+            if depth == 4 {
+                #expect(failure(data) == "Busy")
+            } else {
+                #expect(data == Data(response.utf8))
+            }
+        }
+        call(0)
+        call(0)
+    }
+
+    @Test static func workspaceRequestWire() throws {
+        let id = UUID()
+        let event = IPCEvent.workspaceRequest(id: id, issued: 12, senderPids: [19], args: ["v1", "status"])
+        let line = try JSONEncoder().encode(event)
+        let fields = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        #expect(fields["event"] as? String == "workspace-request")
+        #expect(fields["id"] as? String == id.uuidString)
+        #expect(fields["issued"] as? Double == 12)
+        #expect(fields["senderPids"] as? [Int] == [19])
+        #expect(fields["args"] as? [String] == ["v1", "status"])
+    }
+
+    /// Exercise the real one-line reader and writer using anonymous sockets.
+    /// The worker waits for a main-actor reply exactly as the query server does.
+    private static func exchange(_ input: String, with query: QueryServer) async throws -> String {
+        let pair = try sockets()
+        try pair.caller.write(contentsOf: Data(input.utf8))
+        try #require(shutdown(pair.caller.fileDescriptor, SHUT_WR) == 0)
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                query.serve(pair.server)
+                done.resume()
+            }
+        }
+        return String(decoding: try pair.caller.readToEnd() ?? Data(), as: UTF8.self)
+    }
+
+    @MainActor @Test static func oneCallPerClientPreservesBothLegacyProtocols() async throws {
+        var control: WorkspaceControl?
+        var commands: [[String]] = []
+        var links: [[Int32]] = []
+        let query = QueryServer(
+            send: { event in
+                guard case .workspaceRequest(let id, _, let pids, let args) = event else {
+                    Issue.record("The fixture only expects workspace requests.")
+                    return
+                }
+                commands.append(args)
+                #expect(pids.first == getpid())
+                #expect(control?.deliver(id, reply: reply, from: nil, workspace: nil) == nil)
+            },
+            readFrame: { _, _ in nil },
+            openLink: { _, pids in links.append(pids); return true }
+        )
+        control = query.control
+        let screen = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10},"args":["v1","view","o8"]}"#
+        let browser = #"{"openLink":"https://example.org/","senderPids":[41]}"#
+        let status = #"["v1","status"]"#
+        let windowReply = try await exchange(screen + "\n", with: query)
+        let linkReply = try await exchange(browser + "\n", with: query)
+        let incomplete = try await exchange(status, with: query)
+        let statusReply = try await exchange(" \t" + status + "\n" + status + "\n", with: query)
+        #expect(windowReply == "{\"windowIds\":[]}\n")
+        #expect(linkReply == "{\"accepted\":true}\n")
+        #expect(incomplete.isEmpty)
+        #expect(statusReply == reply + "\n")
+        #expect(commands == [["v1", "status"]])
+        #expect(links == [[41]])
+    }
+}

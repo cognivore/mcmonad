@@ -11,6 +11,7 @@ module MCMonad.Runtime.Operations
     , repairStep
     , maxRepairAttempts
     , frameIsParked
+    , nativeFrameOn
     , parkRetry
     , maxParkRetries
       -- * Window lifecycle
@@ -89,7 +90,7 @@ import MCMonad.Kernel
 import MCMonad.Kernel.Affinity (reassignScreens, visibleRoles)
 import MCMonad.Kernel.Geometry
     ( RepairStep(..), repairStep, maxRepairAttempts, retainRepairs, parkRetry, maxParkRetries
-    , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag )
+    , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag, nativeFrameOn )
 import MCMonad.IPC
 import MCMonad.ManageHook (ManageHook, runManageHook)
 import MCMonad.Persistence (placementOf, placePending)
@@ -98,7 +99,13 @@ import MCMonad.Runtime.StateFile
 -- | Apply one edit, then interpret a complete display plan. The user's
 -- layout sees the new workspace and any sticky moves before it runs.
 windows :: (WindowSet -> WindowSet) -> M ()
-windows edit = do
+windows = syncWindows Nothing
+
+-- A repair can repeat one in-flight native move. Other native windows keep
+-- the positions and sizes chosen by their applications.
+syncWindows :: Maybe (WindowRef, Rectangle) -> (WindowSet -> WindowSet) -> M ()
+syncWindows retry edit = do
+    moving <- gets movingNatives
     before <- gets $ \s -> K.Snapshot
         { K.desktop = windowset s
         , K.mapped = mapped s
@@ -119,7 +126,7 @@ windows edit = do
         , lastOnRole = M.union (visibleRoles (screenRoles s) ws) (lastOnRole s)
         , nativeFloats = K.retainedNative change
         }
-    plan <- K.project tryLayout change
+    plan <- K.projectWithMoves moving retry tryLayout change
     forM_ (K.rejected plan) $ \(screen, problem) -> io $ logTS $
         "Layout failed on " ++ show screen ++ ". " ++ K.explainLayoutFault problem
         ++ " Showing the focused tile in full for this pass. Check your layout hook."
@@ -179,7 +186,8 @@ applyPlan plan = withConnection $ \conn -> do
         modify $ \s -> s { emptyWorkspaceGuardUntil = Just (armEmptyWorkspaceGuard now) }
     modify $ \s -> s
         { windowRects = K.positions plan
-        , frameRepairs = retainRepairs (K.positions plan) (frameRepairs s)
+        , movingNatives = M.keysSet (K.moving plan)
+        , frameRepairs = retainRepairs (M.union (K.positions plan) (K.moving plan)) (frameRepairs s)
         , mapped = K.visible plan
         , focusIntent = armingIntent now (K.settling plan) target
         }
@@ -227,7 +235,9 @@ repairFrame :: Word32 -> Int32 -> Rectangle -> Rectangle -> M ()
 repairFrame wid pid want actual = do
     -- Swift rereads a defied frame after a grace period. A newer plan can
     -- have parked the window, reused its id or replaced the target by then.
-    current <- gets (M.lookup (WindowRef wid pid) . windowRects)
+    let wr = WindowRef wid pid
+    current <- gets $ \s -> M.lookup wr $
+        if S.member wr (movingNatives s) then nativeFloats s else windowRects s
     when (current == Just want) $ do
         attempts <- gets (maybe 0 frAttempts . M.lookup wid . frameRepairs)
         case repairStep want actual attempts of
@@ -242,7 +252,7 @@ repairFrame wid pid want actual = do
                 io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
                 let next = FrameRepair pid want (attempts + 1)
                 modify $ \s -> s { frameRepairs = M.insert wid next (frameRepairs s) }
-                windows id
+                syncWindows (Just (wr, want)) id
 
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.
 toFrameAssignment :: (WindowRef, Rectangle) -> FrameAssignment

@@ -4,7 +4,7 @@ module MCMonad.Kernel.Geometry
     ( FrameRepair(..), RepairStep(..), repairStep, maxRepairAttempts, retainRepairs
     , ParkRetries(..), parkRetry, maxParkRetries, frameIsParked
     , rectOverlapArea, findScreenForWindow, screenAt, crossedScreenTag
-    , absoluteFrame, validFrame
+    , absoluteFrame, validFrame, nativeFrameOn
     ) where
 
 import Control.Monad (guard)
@@ -64,6 +64,18 @@ screenAt r ws = List.foldl' nearer (W.current ws) (W.visible ws)
         | area candidate > area best = candidate
         | otherwise = best
     area = rectOverlapArea r . screenRect . W.screenDetail
+
+-- | Keep the application's size and the offset from its old display's
+-- origin, clamping the offset if the destination is smaller. On the same
+-- display, keep even a partly off-screen position the user chose. A saved
+-- frame stranded off the display union after unplugging is brought back.
+nativeFrameOn :: W.StackSet String l a ScreenId ScreenDetail -> Rectangle -> Rectangle -> Rectangle
+nativeFrameOn ws dest r
+    | source == dest && not (frameIsParked [source] r) = r
+    | otherwise = r { rect_x = translate rect_x rect_w, rect_y = translate rect_y rect_h }
+  where
+    source = screenRect (W.screenDetail (screenAt r ws))
+    translate pos size = pos dest + max 0 (min (size dest - size r) (pos r - pos source))
 
 -- | A drag or a title-bar move can put a native float on another display.
 crossedScreenTag :: Eq a => a -> Rectangle -> W.StackSet String l a ScreenId ScreenDetail

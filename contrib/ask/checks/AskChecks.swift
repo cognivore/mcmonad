@@ -187,7 +187,7 @@ enum AskChecks {
         precondition(env["OPENAI_API_KEY"] == nil && env["CODEX_HOME"] == nil && env["RUST_LOG"] == nil)
         precondition(env["HOME"] == "/h" && env["LANG"] == "en_GB.UTF-8" && env["PATH"]!.hasSuffix(":/custom/bin"))
         // The stream: the turn's last agent message is the answer.
-        let request = Ask.Request(kind: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "p",
+        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "p",
                                   answer: { WhereIs.answer(from: $0, known: [7]) })
         var reader = request.reader(for: .codex)
         func message(_ text: String) -> String {

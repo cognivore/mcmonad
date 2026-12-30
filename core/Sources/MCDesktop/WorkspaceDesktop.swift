@@ -96,7 +96,7 @@ final class WorkspaceDesktop: Desktop {
         launcher.screenIndex = index
         launcher.whatsUpCache = summaries
         menu.screenIndexStatus = { [index] in index.status }
-        menu.whatsUpMonitoringEnabled = { [summaries] in summaries.isEnabled }
+        menu.monitoringMinutes = { [summaries] in summaries.remainingMinutes }
         menu.onSetWhatsUpMonitoring = { [summaries] in summaries.setEnabled($0) }
 
         index.onUpdated = { [weak launcher, weak summaries] in
@@ -146,6 +146,10 @@ final class WorkspaceDesktop: Desktop {
             overlay.apply(snapshot)
         case .openLink(let id, let window, let quiet, let from, let workspace):
             links.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
+        case .workspaceReply(let id, let reply, let from, let workspace):
+            if let placement = query.control.deliver(id, reply: reply, from: from, workspace: workspace) {
+                links.showPlacement(sender: placement.sender, from: placement.from, to: placement.to)
+            }
         case .ignoredAttributionReply(let frame, let ids):
             query.deliver(screenFrame: frame, windowIds: ids)
         }

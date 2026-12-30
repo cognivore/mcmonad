@@ -88,7 +88,7 @@ package final class AskRunner: AskRunning {
     }
 
     /// The longest a whole question may take, fetching the OAuth token
-    /// included. "What's up" has no clock of its own.
+    /// included. Monitoring may withdraw permission sooner.
     static let deadline: TimeInterval = 180
 
     package func start(_ request: Ask.Request) {
@@ -109,6 +109,7 @@ package final class AskRunner: AskRunning {
         task = Task { @MainActor [weak self] in
             // Cancelled (or started again) before this body ran: nothing.
             guard let self, self.runID == runID else { return }
+            guard request.permitsSend else { self.cancel(); return }
             let settings: ClaudeAccess.Settings
             switch self.loadSettings() {
             case .failure(let problem): self.finish(.unavailable(problem.why), runID: runID); return
@@ -117,6 +118,8 @@ package final class AskRunner: AskRunning {
             self.retention = settings.retention
             var failures: [(Ask.Engine, Ask.Outcome)] = []
             for engine in Ask.Engine.allCases {
+                guard self.runID == runID else { return }
+                guard request.permitsSend else { self.cancel(); return }
                 let began = Date()
                 let deadline = Self.cliDeadline(engine, elapsed: began.timeIntervalSince(started))
                 guard let run = await self.runCLI(engine, request, settings: settings, deadline: deadline, runID: runID),
@@ -185,7 +188,9 @@ package final class AskRunner: AskRunning {
             arguments = Ask.arguments(schema: request.schema, systemPrompt: request.systemPrompt)
         }
         guard self.runID == runID else { return nil }
+        guard request.permitsSend else { cancel(); return nil }
         onRoute?(engine, cli, arguments)
+        guard self.runID == runID else { return nil }
         return await withCheckedContinuation { (done: CheckedContinuation<CLIResult?, Never>) in
             launch(engine, cli: cli, arguments: arguments, request: request, environment: environment, cwd: cwd,
                    deadline: deadline, runID: runID) { done.resume(returning: $0) }
@@ -308,6 +313,8 @@ package final class AskRunner: AskRunning {
             }
         }
 
+        // Setup or a provider fallback may have outlasted the user's interval.
+        guard request.permitsSend else { cancel(); return }
         do {
             try p.run()
         } catch {
@@ -334,7 +341,7 @@ package final class AskRunner: AskRunning {
         DispatchQueue.global(qos: .userInitiated).async {
             // Cancellation closes stdin; a cancelled write is an expected
             // failure, not an Objective-C exception from FileHandle.write.
-            try? writer.write(contentsOf: data)
+            if request.permitsSend { try? writer.write(contentsOf: data) }
             try? writer.close()
         }
     }

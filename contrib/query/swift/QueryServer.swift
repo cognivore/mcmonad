@@ -1,4 +1,5 @@
 import MCWindowModel
+import MCWindowServer
 import Foundation
 import MCLinkWire
 import os
@@ -66,13 +67,13 @@ final class IgnoredAttributionWaiters: @unchecked Sendable {
     }
 }
 
-/// One-shot, read-only queries against the latest cached `OverlaySnapshot` —
-/// e.g. "which windows are on the workspace currently shown on this screen".
+/// One-shot snapshot queries, link handoffs and workspace control calls.
 /// Unlike `SocketServer` (the persistent brain<->core channel, deliberately
 /// single-client), each connection here is a single request/response that
 /// then closes, so many independent short-lived clients can be served
 /// without contending with each other.
 package final class QueryServer: Sendable {
+    package let control = WorkspaceControl()
     private let path: String
     private let send: @MainActor @Sendable (IPCEvent) -> Void
     private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
@@ -106,122 +107,93 @@ package final class QueryServer: Sendable {
     }
 
     package func start() {
-        let dir = (path as NSString).deletingLastPathComponent
+        let listener: LocalListener
         do {
-            try FileManager.default.createDirectory(
-                atPath: dir,
-                withIntermediateDirectories: true
-            )
+            listener = try LocalListener(path: path, backlog: 8)
         } catch {
-            logger.error("Failed to create socket directory \(dir): \(error)")
+            logger.error("No query listener was started. \(error)")
             return
         }
-
-        unlink(path)
-
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            logger.error("Failed to create query socket: \(String(cString: strerror(errno)))")
-            return
-        }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        let pathCopy = path
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 104) { buf in
-                _ = strncpy(buf, pathCopy, 103)
-            }
-        }
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            logger.error("Failed to bind query socket at \(self.path): \(String(cString: strerror(errno)))")
-            close(fd)
-            return
-        }
-
-        // Backlog > 1: connections here are short-lived (one request, one
-        // response, close), so a few can queue briefly without blocking.
-        guard listen(fd, 8) == 0 else {
-            logger.error("Failed to listen on query socket: \(String(cString: strerror(errno)))")
-            close(fd)
-            return
-        }
-
         logger.info("Query server listening at \(self.path)")
 
+        let clients = DispatchSemaphore(value: 12)
         DispatchQueue.global(qos: .userInitiated).async {
-            while true {
-                let clientFd = accept(fd, nil, nil)
-                guard clientFd >= 0 else {
-                    if errno == EINTR { continue }
-                    logger.error("Query accept failed: \(String(cString: strerror(errno)))")
-                    return
+            do {
+                while true {
+                    let client = try listener.accept()
+                    guard clients.wait(timeout: .now()) == .success else { continue }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { clients.signal() }
+                        self.serve(client)
+                    }
                 }
-                // Each client is handled on its own task so a slow or stuck
-                // one can't block others from connecting.
-                DispatchQueue.global(qos: .userInitiated).async {
-                    self.handleClient(clientFd)
-                }
+            } catch {
+                logger.error("Query listener stopped. \(error)")
             }
         }
     }
 
-    private func handleClient(_ clientFd: Int32) {
-        let handle = FileHandle(fileDescriptor: clientFd, closeOnDealloc: true)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        let newline = UInt8(0x0A)
-
-        while true {
-            var pollFd = pollfd(fd: clientFd, events: Int16(POLLIN), revents: 0)
-            // 1s timeout — a slow or misbehaving client shouldn't hold a
-            // thread forever.
-            let ret = poll(&pollFd, 1, 1000)
-            if ret <= 0 { return }
-            if pollFd.revents & Int16(POLLHUP) != 0 || pollFd.revents & Int16(POLLERR) != 0 { return }
-
-            var buf = [UInt8](repeating: 0, count: 4096)
-            let n = Darwin.read(clientFd, &buf, buf.count)
-            if n <= 0 { return }
-            buffer.append(contentsOf: buf[0..<n])
-
-            guard let newlineIndex = buffer.firstIndex(of: newline) else {
-                // A request is one short JSON object; a client that sends
-                // this much without a newline is not asking anything.
-                if buffer.count > 64 * 1024 { return }
-                continue
-            }
-            let lineData = Data(buffer[buffer.startIndex..<newlineIndex])
-            if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: lineData) {
-                let accepted = offer(request)
-                guard var payload = try? JSONEncoder().encode(OpenLinkResponse(accepted: accepted)) else { return }
-                payload.append(newline)
-                try? handle.write(contentsOf: payload)
-                return
-            }
-            guard let request = try? JSONDecoder().decode(WorkspaceWindowsQuery.self, from: lineData) else {
-                return
-            }
-
-            let target = request.screenFrame.cgRect
-            let windowIds = WorkspaceWindowLookup.windowIds(forScreenFrame: target, in: snapshot) {
-                attributedIgnoredWindowIds(in: $0, forScreenFrame: target)
-            }
-            guard var payload = try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: windowIds)) else {
-                return
-            }
-            payload.append(newline)
-            try? handle.write(contentsOf: payload)
+    func serve(_ client: FileHandle) {
+        defer { try? client.close() }
+        let fd = client.fileDescriptor
+        var limit = timeval(tv_sec: 1, tv_usec: 0)
+        var on: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
+        else {
+            logger.error("Could not bound the query response (errno \(errno)). Closing the connection.")
             return
         }
+        guard let line = Self.readRequest(fd), var payload = response(line, fd: fd) else { return }
+        payload.append(0x0A)
+        do {
+            try client.write(contentsOf: payload)
+        } catch {
+            let cause = error as NSError
+            logger.debug("Query response undelivered (\(cause.domain), code \(cause.code)). No automatic retry.")
+        }
+    }
+
+    private static func readRequest(_ fd: Int32) -> Data? {
+        // One deadline for the whole line, including a slowly arriving prefix.
+        let deadline = DispatchTime.now() + .seconds(1)
+        var line = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return nil }
+            let millis = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
+            var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ret = poll(&pollFd, 1, Int32(millis))
+            if ret < 0, errno == EINTR { continue }
+            guard ret > 0, pollFd.revents & Int16(POLLIN) != 0 else { return nil }
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { return nil }
+            let chunk = buffer.prefix(n).prefix { $0 != 0x0A }
+            guard chunk.count <= 64 * 1024 - line.count else { return nil }
+            line.append(contentsOf: chunk)
+            if chunk.count < n { return line }
+        }
+    }
+
+    private func response(_ line: Data, fd: Int32) -> Data? {
+        // Only an array can request control. Additional keys on legacy
+        // object messages cannot turn a snapshot query into a command.
+        if line.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5B {
+            return control.query(line, fd: fd) { event in
+                Task { @MainActor [send] in send(event) }
+            }
+        }
+        if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: line) {
+            return try? JSONEncoder().encode(OpenLinkResponse(accepted: offer(request)))
+        }
+        guard let request = try? JSONDecoder().decode(WorkspaceWindowsQuery.self, from: line) else { return nil }
+        let target = request.screenFrame.cgRect
+        let windowIds = WorkspaceWindowLookup.windowIds(forScreenFrame: target, in: snapshot) {
+            attributedIgnoredWindowIds(in: $0, forScreenFrame: target)
+        }
+        return try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: windowIds))
     }
 
     /// Put a link to the router on the main thread. If that is too busy to

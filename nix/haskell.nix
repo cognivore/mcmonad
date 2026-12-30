@@ -16,6 +16,7 @@ let
     mcmonad-menu = contrib "menu" { };
     mcmonad-overlay = contrib "overlay" { };
     mcmonad-palinchron = contrib "palinchron" { };
+    mcmonad-query = contrib "query" { inherit mcmonad-links; };
     mcmonad-sway = contrib "sway" { inherit mcmonad-i3 mcmonad-system; };
     mcmonad-system = contrib "system" { };
     mcmonad-timer = contrib "timer" { };

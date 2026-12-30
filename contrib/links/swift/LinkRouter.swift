@@ -53,6 +53,10 @@ package final class LinkRouter {
 
     package init(send: @escaping (IPCEvent) -> Void) { self.send = send }
 
+    package func showPlacement(sender: String, from: String?, to: String) {
+        notice.show(placementText(sender: sender, from: from, to: to))
+    }
+
     // MARK: - Setting up
 
     package func setBrowsers(_ ids: [String]) {

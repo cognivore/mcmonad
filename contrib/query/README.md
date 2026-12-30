@@ -16,5 +16,14 @@ this checkout to compile it with its host and run the Swift tests.
 nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input query "path:$PWD"
 ```
 
+The Haskell library includes `mcmonadctl` request handling and workspace
+planning. The full desktop supplies the client executable. Workspace
+control defaults to off. See the draft protocol and permission model in
+https://github.com/cognivore/mcmonad/blob/elegance/docs/workspace-control.md
+
+```
+nix build github:cognivore/mcmonad/elegance#mcmonad --override-input query "path:$PWD"
+```
+
 The corresponding directory in McMonad is
 https://github.com/cognivore/mcmonad/tree/elegance/contrib/query

@@ -7,8 +7,10 @@ module MCMonad.Main
     ) where
 
 import Control.Applicative ((<|>))
+import System.Environment (lookupEnv)
 
 import MCMonad.Config (MConfig(..))
+import MCMonad.Control.Handler (controlEvent)
 import MCMonad.Core (Layout, SnapshotPoint(..))
 import MCMonad.Debug (setDebugOverlays)
 import MCMonad.IPC (Command(SetLinkBrowsers, SetOcrIndex))
@@ -24,14 +26,16 @@ mcmonad :: MConfig Layout -> IO ()
 mcmonad = launch
 
 launch :: MConfig Layout -> IO ()
-launch cfg = Runtime.launch desktop cfg
+launch cfg = do
+    enabled <- (== Just "1") <$> lookupEnv "MCMONAD_WORKSPACE_CONTROL"
+    Runtime.launch (desktop enabled) cfg
   where
-    desktop = Extensions
+    desktop enabled = Extensions
         { configure = [SetOcrIndex (ocrIndex cfg), SetLinkBrowsers (linkBrowsers cfg)]
         , startup = pushTimers >> setDebugOverlays False
         , snapshot = publish
         , onEvent = \e -> menuEvent e <|> overlayEvent e <|> timerEvent e
-                     <|> linkEvent (linkBrowsers cfg) e
+                     <|> linkEvent (linkBrowsers cfg) e <|> controlEvent enabled e
         }
     publish WindowSnapshot = pushOverlaySnapshot
     publish Indicator = pushIndicator

@@ -24,69 +24,24 @@ final class SocketServer {
     }
 
     func start() {
-        let dir = (path as NSString).deletingLastPathComponent
+        let listener: LocalListener
         do {
-            try FileManager.default.createDirectory(
-                atPath: dir,
-                withIntermediateDirectories: true
-            )
+            listener = try LocalListener(path: path, backlog: 1)
         } catch {
-            logger.error("Failed to create socket directory \(dir): \(error)")
+            logger.error("No brain listener was started. \(error)")
             return
         }
-
-        // Remove stale socket
-        unlink(path)
-
-        // Create socket
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            logger.error("Failed to create socket: \(String(cString: strerror(errno)))")
-            return
-        }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        let pathCopy = path
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 104) { buf in
-                _ = strncpy(buf, pathCopy, 103)
-            }
-        }
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            logger.error("Failed to bind socket at \(self.path): \(String(cString: strerror(errno)))")
-            close(fd)
-            return
-        }
-
-        guard listen(fd, 1) == 0 else {
-            logger.error("Failed to listen on socket: \(String(cString: strerror(errno)))")
-            close(fd)
-            return
-        }
-
         logger.info("Socket server listening at \(self.path)")
 
-        // Accept loop runs on a background thread
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            defer { close(fd) }
-            while true {
-                let clientFd = accept(fd, nil, nil)
-                guard clientFd >= 0 else {
-                    if errno == EINTR { continue }
-                    logger.error("Accept failed: \(String(cString: strerror(errno)))")
-                    return
+            do {
+                while true {
+                    let handle = try listener.accept()
+                    guard let self else { return }
+                    self.serve(handle)
                 }
-                let handle = FileHandle(fileDescriptor: clientFd, closeOnDealloc: true)
-                guard let self else { return }
-                self.serve(handle)
+            } catch {
+                logger.error("Brain listener stopped. \(error)")
             }
         }
     }

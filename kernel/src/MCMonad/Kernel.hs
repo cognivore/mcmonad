@@ -5,7 +5,7 @@ module MCMonad.Kernel
     ( module MCMonad.Kernel.Types
     , Snapshot(..), Transition, transition, destination, retainedNative
     , Problem(..), explainProblem
-    , LayoutResult, Plan(..), Frames, assignments, project
+    , LayoutResult, Plan(..), Frames, assignments, project, projectWithMoves
     , LayoutFault(..), explainLayoutFault
     , hiddenWindows, raiseOrder, windowsToPark, stillNative
     , canReplace, replaceWindowIdentity, placeManaged
@@ -20,7 +20,7 @@ import Data.Word (Word32)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Kernel.Focus (visibleScreenWindows)
-import MCMonad.Kernel.Geometry (absoluteFrame, validFrame)
+import MCMonad.Kernel.Geometry (absoluteFrame, nativeFrameOn, validFrame)
 import MCMonad.Kernel.Types
 
 type Frame = (WindowRef, Rectangle)
@@ -44,6 +44,7 @@ data Transition l = Transition
     , proposed :: !(Desktop l)
     , natives :: !(Map WindowRef Rectangle)
     , floats :: ![Frame]
+    , nativeFrames :: ![Frame]
     }
 
 destination :: Transition l -> Desktop l
@@ -83,13 +84,20 @@ transition edit old = do
     mapM_ checkScreen (W.screens edited)
     mapM_ checkFrame floating
     mapM_ checkFrame (M.toList kept)
-    pure (Transition old ws kept floating)
+    mapM_ checkFrame placements
+    pure (Transition old ws (M.union (M.fromList placements) kept) floating placements)
   where
     edited = edit (desktop old)
     ws = followSticky (sticky old) (desktop old) edited
     screens = W.screens ws
     kept = retain ws (pending old) (native old)
     homes = M.fromList [ (w, W.screenDetail s) | s <- screens, w <- members (W.workspace s) ]
+    -- The workspace owns the destination display. The app still owns
+    -- the size and its offset from that display's origin.
+    placements =
+        [ (w, nativeFrameOn ws (screenRect (W.screenDetail screen)) r)
+        | screen <- screens, w <- members (W.workspace screen)
+        , M.member w (W.floating ws), Just r <- [M.lookup w kept] ]
     floating =
         [ (w, absoluteFrame home rect)
         | (w, rect) <- M.toList (W.floating ws)
@@ -140,6 +148,7 @@ data Plan l = Plan
     { result :: !(Desktop l)
     , frames :: !Frames
     , positions :: !(Map WindowRef Rectangle)
+    , moving :: !(Map WindowRef Rectangle)
     , raise :: ![WindowRef]
     , park :: ![WindowRef]
     , focus :: !(Maybe WindowRef)
@@ -172,7 +181,15 @@ explainLayoutFault (InvalidTile w) =
 project :: Applicative f
         => (Workspace l -> Rectangle -> f (Maybe (LayoutResult l)))
         -> Transition l -> f (Plan l)
-project arrange change = finish <$> traverse render (W.screens ws)
+project = projectWithMoves S.empty Nothing
+
+-- | A native move stays in flight until the application acknowledges it
+-- or a user takes over. Only a repair of this exact target may repeat it.
+projectWithMoves :: Applicative f
+    => Set WindowRef -> Maybe Frame
+    -> (Workspace l -> Rectangle -> f (Maybe (LayoutResult l)))
+    -> Transition l -> f (Plan l)
+projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.screens ws)
   where
     ws = proposed change
     prior = previous change
@@ -203,6 +220,7 @@ project arrange change = finish <$> traverse render (W.screens ws)
         { result = if M.null updates then ws else W.mapWorkspace updateLayout ws
         , frames = Frames (placed ++ restored)
         , positions = known
+        , moving = outstanding
         , raise = toRaise
         , park = windowsToPark (nowVisible /= mapped prior) hidden orphaned
         , focus = if changed || not (null toRaise) then newFocus else Nothing
@@ -218,8 +236,13 @@ project arrange change = finish <$> traverse render (W.screens ws)
         updateLayout wsp = wsp { W.layout = M.findWithDefault (W.layout wsp) (W.tag wsp) updates }
         placed = concat [ xs | (xs, _, _) <- responses ] ++ floats change
         known = M.fromList placed
-        restored = [ (w, r) | w <- incoming, M.member w floating
-                            , Just r <- [M.lookup w (natives change)] ]
+        translated (w,r) = M.lookup w (native prior) /= Just r
+        outstanding = M.fromList
+            [ p | p@(w,_) <- nativeFrames change, translated p || S.member w inFlight ]
+        restored =
+            [ p | p@(w,_) <- nativeFrames change
+            , S.notMember w (mapped prior) || translated p
+              || (S.member w inFlight && retry == Just p) ]
         orphaned = [ w | w <- onScreen, M.notMember w floating, M.notMember w known ]
         center (Rectangle x y w h) = (x + w / 2, y + h / 2)
 

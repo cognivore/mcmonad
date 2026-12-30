@@ -19,6 +19,7 @@ library
     MCMonad.Layout
     MCMonad.ManageHook
     MCMonad.Persistence
+    MCMonad.Wire.Control
   other-modules:
     MCMonad.Runtime.Action
     MCMonad.Runtime.Snapshot

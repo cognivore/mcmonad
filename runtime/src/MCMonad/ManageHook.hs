@@ -1,4 +1,5 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 module MCMonad.ManageHook
     ( -- * Types
@@ -180,10 +181,8 @@ doIgnore = Query $ do
     let wr = WindowRef (wiWindowId wi) (wiPid wi)
     return $ Endo $ W.delete' wr
 
--- | Like 'doFloat', but mcmonad never writes a frame for it — neither
--- when placing it nor on any later layout pass. The window's own
--- position and size stand. Still a normal managed window otherwise: it
--- gets a home workspace, and parks \/ shows with it like any other.
+-- | Float at the application's position and size. Restore that frame
+-- after parking, translating it if the workspace changed displays.
 doFloatNative :: ManageHook
 doFloatNative = Query $ do
     wi <- ask
@@ -199,15 +198,18 @@ doFloatNative = Query $ do
 -- Default manage hook
 
 -- | Default window classification heuristics, derived from OmniWM's
--- WindowDecisionKernel. Dialogs, fixed-size windows, and windows without
+-- WindowDecisionKernel. Dialogs, fixed-size windows, and most windows without
 -- a fullscreen button are floated where the application put them, at the
 -- size it chose ('doFloatNative'). 'doFloat' would ask each of them to
 -- fill the screen: a picture-in-picture popup grew to cover every tiled
 -- window, and a resize by its own edges was undone on the next focus
 -- change.
 defaultManageHook :: ManageHook
-defaultManageHook = composeAll
-    [ isDialog                          --> doFloatNative
-    , isFixedSize                       --> doFloatNative
-    , fmap not hasFullscreenButton      --> doFloatNative
-    ]
+defaultManageHook =
+    isDialog <||> isFixedSize <||> fmap not (hasFullscreenButton <||> terminalWindow)
+        --> doFloatNative
+  where
+    -- Ghostty can launch a resizable terminal without a fullscreen button
+    -- on all four AX reads. Don't float it over the other terminals.
+    terminalWindow = bundleId =? Just "com.mitchellh.ghostty"
+                <&&> subrole =? Just "AXStandardWindow"

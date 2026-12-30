@@ -1,0 +1,218 @@
+@testable import MCLauncher
+import Foundation
+@testable import MCAsk
+import MCWindowModel
+import MCLater
+import Testing
+
+enum LauncherInteractionChecks {
+    @Test static func editorOwnsNavigation() {
+        func key(_ code: UInt16, editing: Bool, shift: Bool = false) -> LauncherKey? {
+            LauncherKey(code: code, command: false, shift: shift, characters: nil, editing: editing)
+        }
+        let navigation: [(UInt16, LauncherKey)] = [
+            (36, .activate), (76, .activate), (53, .cancel), (125, .move(.down)),
+            (126, .move(.up)), (48, .cycle(forward: true)),
+        ]
+        for (code, action) in navigation {
+            #expect(key(code, editing: false) == action)
+            #expect(key(code, editing: true) == nil)
+        }
+        #expect(key(48, editing: false, shift: true) == .cycle(forward: false))
+        #expect(key(0, editing: false) == nil)
+        for editing in [false, true] {
+            let shortcut = LauncherKey(code: 37, command: true, shift: false, characters: "L", editing: editing)
+            #expect(shortcut == .toggleVoice)
+        }
+    }
+
+    @Test static func permissionCanOutliveTheField() {
+        for prime in [false, true] {
+            for stop in [false, true] {
+                for grant in [false, true] {
+                    var permission = VoicePermission.unknown
+                    if prime {
+                        let startup = permission.request(listen: false)
+                        #expect(startup == .request)
+                    }
+                    let first = permission.request(listen: true)
+                    #expect(first == (prime ? .none : .request))
+                    let second = permission.request(listen: true)
+                    #expect(second == .none)
+                    if stop { permission.stop() }
+                    let wantsAudio = permission.resolve(granted: grant)
+                    #expect(wantsAudio == !stop)
+                    #expect(permission == (grant ? .granted : .denied))
+                    let duplicate = permission.resolve(granted: !grant)
+                    #expect(!duplicate)
+                    let reopen = permission.request(listen: true)
+                    #expect(reopen == (grant ? .start : .none))
+                }
+            }
+        }
+        var prime = VoicePermission.unknown
+        _ = prime.request(listen: false)
+        let wantsAudio = prime.resolve(granted: true)
+        #expect(!wantsAudio)
+    }
+
+    @Test static func approvalBelongsToExactlyOneSheetAndQuery() throws {
+        let first = try #require(WhereIsQuery("where is invoice"))
+        let second = try #require(WhereIsQuery("where is draft"))
+        let old = NSObject()
+        let new = NSObject()
+        for reindex in [false, true] {
+            var approval = QuestionApproval<NSObject>()
+            let started = approval.present(first, reindex: !reindex, on: old)
+            let overlap = approval.present(second, reindex: reindex, on: new)
+            #expect(started && !overlap && approval.isOpen)
+            // The menu replaces the search while the first sheet is visible.
+            let ended = approval.dismiss()
+            #expect(ended === old)
+            #expect(!approval.isOpen)
+            let replacement = approval.present(second, reindex: reindex, on: new)
+            #expect(replacement)
+            let late = approval.resolve(old, confirmed: true)
+            #expect(late == .stale)
+            #expect(approval.isOpen)
+            guard case .send(let search) = approval.resolve(new, confirmed: true) else {
+                Issue.record("The current sheet should authorise its own search")
+                return
+            }
+            #expect(search.query == second)
+            #expect(search.reindex == reindex)
+            let duplicate = approval.resolve(new, confirmed: true)
+            #expect(duplicate == .stale)
+            #expect(!approval.isOpen)
+        }
+        var approval = QuestionApproval<NSObject>()
+        _ = approval.present(first, reindex: false, on: old)
+        let cancelled = approval.resolve(old, confirmed: false)
+        let late = approval.resolve(old, confirmed: true)
+        #expect(cancelled == .cancelled)
+        #expect(late == .stale)
+        #expect(!approval.isOpen)
+    }
+
+    @Test static func forcedRefreshResumesOnce() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 0)
+        let query = try #require(WhereIsQuery("where is the invoice"))
+        let sheet = NSObject()
+        var approval = QuestionApproval<NSObject>()
+        _ = approval.present(query, reindex: true, on: sheet)
+        guard case .send(let search) = approval.resolve(sheet, confirmed: true) else {
+            Issue.record("A forced cloud search needs one approval before it can read the windows")
+            return
+        }
+        for next in [AfterIndex.whereIs(search), .whatsUp(MonitoringBurst(now: { .now }))] {
+            var page = LauncherPage.indexing(next, started: now)
+            let ordinary = page.passEnded(forced: false)
+            #expect(ordinary == nil)
+            #expect(page.started == now)
+            let forced = page.passEnded(forced: true)
+            #expect(forced == next)
+            #expect(page == .browsing)
+            let duplicate = page.passEnded(forced: true)
+            #expect(duplicate == nil)
+        }
+        let question = WindowQuestion(query, snapshot: nil, closedWindows: [])
+        let replaced: [LauncherPage] = [.browsing, .timerPrompt, .answered, .summaries,
+                                        .asking(question, engine: .claude, started: now)]
+        for replacement in replaced {
+            var page = replacement
+            let resumed = page.passEnded(forced: true)
+            #expect(resumed == nil)
+            #expect(page == replacement)
+        }
+    }
+
+    @MainActor @Test static func answerResolvesAgainstCurrentWindows() throws {
+        let query = try #require(WhereIsQuery("where is Draft"))
+        let closed = Ask.ManifoldClosedWindow(id: 5, app: "Notes", title: "Draft", workspace: "C",
+                                              closedAt: "14:07", earlier: ["Synthetic previous text"])
+        func snapshot(_ pids: [Int32], tag: String = "A") -> OverlaySnapshot {
+            let windows = pids.map {
+                OverlayWindowEntry(windowId: 7, pid: $0, appName: "Notes", title: "Draft", bundleId: nil,
+                                   workspaceTag: tag, frame: .zero, isFocused: true, isFloating: false)
+            }
+            let screen = OverlayScreenEntry(screenId: 1, frame: .zero, workspaceTag: tag, isActive: true, windows: windows)
+            return OverlaySnapshot(debugOverlays: false, screens: [screen], hiddenWorkspaces: [], ignoredWindows: [])
+        }
+        let question = WindowQuestion(query, snapshot: snapshot([20]), closedWindows: [closed])
+        let gone = WhereIs.Match(windowId: 5, reason: "Saw Draft")
+        let found = WhereIs.Match(windowId: 7, reason: "Draft")
+        let rows = question.results([gone, found], snapshot: snapshot([20], tag: "B"), coverage: "")
+        try #require(rows.count == 2)
+        #expect(!rows[0].activatable)
+        #expect(rows[0].title == "Notes — Draft   ·  closed 14:07 (was on C)")
+        #expect(rows[0].detail?.ranges == [NSRange(location: 4, length: 5)])
+        #expect(rows[1].title == "Notes — Draft   ·  B")
+        guard case .focusWindow(7, 20) = rows[1].action else {
+            Issue.record("Only the original window owner should receive focus")
+            return
+        }
+        for pids: [Int32] in [[], [21], [20, 21], [21, 20]] {
+            let current = snapshot(pids)
+            let stale = question.results([found], snapshot: current, coverage: "test")
+            #expect(stale.allSatisfy { !$0.activatable })
+            let other = WindowQuestion(query, snapshot: current, closedWindows: [])
+            let late = other.results([found], snapshot: snapshot([20]), coverage: "test")
+            #expect(late.allSatisfy { !$0.activatable })
+        }
+        let empty = question.results([], snapshot: nil, coverage: "index off")
+        #expect(empty.map(\.title) == ["No match for “Draft”. Screen evidence: index off."])
+    }
+
+    @MainActor @Test static func monitoringCommandsAndReport() {
+        guard case .whatsUp? = SpokenCommand("what's up", page: .browsing, laterEnabled: false),
+              case .whatsUp(false)? = LauncherQuery("what's up", summariesEnabled: true).builtin?.action,
+              case .whatsUp(true)? = LauncherQuery("!sup", summariesEnabled: true).builtin?.action else {
+            Issue.record("Only an explicit bang requests a fresh screen pass")
+            return
+        }
+        #expect(SpokenCommand("what's up", page: .summaries, laterEnabled: false) == nil)
+        let disabled = WorkspaceSummaries.results(nil, lastPassEnded: nil)
+        #expect(disabled.count == 2)
+        #expect(disabled.allSatisfy { !$0.activatable })
+        let report = WhatsUpCache.Report(minutes: 60, summariesAsOf: nil, rows: [], isRefreshing: false)
+        let enabled = WorkspaceSummaries.results(report, lastPassEnded: nil)
+        #expect(enabled.first?.title.contains("60 min left") == true)
+    }
+
+    @MainActor @Test static func laterRowsAndSpeech() throws {
+        let json = """
+        {"protocol":1,"readAt":0,"unreadable":[],"beads":[
+            {"id":"b1","title":"Stargaze","status":"open","standing":"ready","priority":1,
+             "createdAt":0,"labels":[],"waitsFor":[],"actions":["start","done","unknown"]}]}
+        """
+        let snapshot = try JSONDecoder().decode(LaterSnapshot.self, from: Data(json.utf8))
+        let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
+        let inbox = LauncherInbox(snapshot: snapshot, problem: nil, source: nil, now: Date(timeIntervalSinceReferenceDate: 20))
+        let recent = RecentUse()
+        let search = LauncherQuery("Stargaze", summariesEnabled: false)
+        let results = inbox.list(search, recent: recent)
+        #expect(results.count == 2)
+        guard case .later(.open(id), _)? = results.first?.action,
+              case .later(.save("Stargaze"), _)? = results.last?.action else {
+            Issue.record("The matching bead must precede the option to save the search as a note")
+            return
+        }
+        let specific = LauncherQuery("later Stargaze", summariesEnabled: false)
+        #expect(inbox.commands(specific.text).count == 1)
+        #expect(inbox.list(specific, recent: recent).isEmpty)
+        let actions = inbox.actions(id) { _ in false }
+        #expect(actions.count == 3)
+        #expect(actions.first?.activatable == false)
+        let page = LauncherPage.laterBead(id, returnQuery: "Stargaze")
+        #expect(SpokenCommand("done", page: page, laterEnabled: true) == nil)
+        #expect(SpokenCommand("timer 5", page: .answered, laterEnabled: true) == nil)
+        guard case .later(.save("Stargaze"))? = SpokenCommand("later Stargaze", page: .browsing, laterEnabled: true),
+              case .select? = SpokenCommand("later Stargaze", page: .browsing, laterEnabled: false),
+              case .timer(.start(let timer))? = SpokenCommand("timer five", page: .browsing, laterEnabled: false),
+              case .submitTimer? = SpokenCommand("5", page: .timerPrompt, laterEnabled: false) else {
+            Issue.record("Speech must respect enabled commands and the active prompt")
+            return
+        }
+        #expect(timer.minutes == 5)
+    }
+}

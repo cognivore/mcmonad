@@ -34,6 +34,8 @@ enum LinkChecks {
         precondition(notice("w", "n") == "example.com (w) -> n")
         precondition(notice(nil, "n") == "example.com -> n")
         precondition(notice("w", nil) == "example.com (w) -> LibreWolf")
+        #expect(placementText(sender: "codex", from: "w", to: "o8") == "codex (w) -> o8")
+        #expect(placementText(sender: "codex", from: nil, to: "o8") == "codex -> o8")
 
         func echo(_ pid: Int32, borrowing: Bool, settling: Bool, front: Int32?) -> Bool {
             isDeliveryEcho(reported: pid, browser: 7, borrowing: borrowing, settling: settling, frontmost: front)

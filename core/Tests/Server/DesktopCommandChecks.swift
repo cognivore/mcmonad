@@ -62,6 +62,7 @@ enum DesktopCommandChecks {
             #"{"cmd":"open-link","id":7,"windowId":12,"pid":34,"quiet":true,"from":"3","workspace":"4"}"#,
             #"{"cmd":"open-link","id":8,"quiet":false}"#,
             #"{"cmd":"ignored-attribution-reply","screenFrame":{"x":-200,"y":0,"w":200,"h":400},"windowIds":[42]}"#,
+            #"{"cmd":"workspace-reply","id":"00000000-0000-0000-0000-000000000007","reply":"{}","from":null,"workspace":"o8"}"#,
         ]
         for line in lines {
             let command = try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8))
@@ -78,7 +79,8 @@ enum DesktopCommandChecks {
               case .setLinkBrowsers(let browsers) = events[5],
               case .openLink(7, let target?, true, "3", "4") = events[6],
               case .openLink(8, nil, false, nil, nil) = events[7],
-              case .ignoredAttributionReply(let frame, let ids) = events[8]
+              case .ignoredAttributionReply(let frame, let ids) = events[8],
+              case .workspaceReply(let id, "{}", nil, "o8") = events[9]
         else {
             Issue.record("The desktop must receive every supported command once and in the order sent.")
             return
@@ -91,6 +93,7 @@ enum DesktopCommandChecks {
         #expect(target.windowId == 12 && target.pid == 34)
         #expect(frame == CGRect(x: -200, y: 0, width: 200, height: 400))
         #expect(ids == [42])
+        #expect(id.uuidString == "00000000-0000-0000-0000-000000000007")
     }
 
     @Test static func rejectsIncompleteCommandsBeforeDispatch() {
@@ -100,6 +103,8 @@ enum DesktopCommandChecks {
             #"{"cmd":"set-overlay-state","snapshot":{"debugOverlays":false,"screens":[],"hiddenWorkspaces":[]}}"#,
             #"{"cmd":"set-ocr-index","on":"true"}"#,
             #"{"cmd":"open-link","id":7,"windowId":12,"quiet":true}"#,
+            #"{"cmd":"workspace-reply","id":"not-a-uuid","reply":"{}"}"#,
+            #"{"cmd":"workspace-reply","id":"00000000-0000-0000-0000-000000000007"}"#,
             #"{"cmd":"some-unknown-action"}"#,
         ] {
             #expect(throws: DecodingError.self) {

@@ -1,6 +1,7 @@
 @testable import MCAsk
 import Foundation
 import Testing
+import os
 
 enum AskRunnerChecks {
     /// The real runner against a fake `codex` and a fake `claude`: shell
@@ -45,7 +46,7 @@ enum AskRunnerChecks {
             """)
         // Screen text in the prompt, the model's words in the answer, an
         // error's words on stderr: none of them may reach a log line.
-        let request = Ask.Request(kind: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
+        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
                                   answer: { WhereIs.answer(from: $0, known: [7]) })
         let answered = Ask.Outcome.answered(.windows(matches: [.init(windowId: 7, reason: "SECRET-REASON")], droppedUnknownIds: 0))
         let token = String(repeating: "k", count: 40)
@@ -139,6 +140,45 @@ enum AskRunnerChecks {
         eager.cancel()
         try? await Task.sleep(for: .milliseconds(500))
         precondition(reported == 0 && !exists(marker), "a run cancelled before it began still ran")
+        // The real launcher must refuse an expired recap even when its expiry task is delayed.
+        let now = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        func recap() -> Ask.Request {
+            let burst = MonitoringBurst(now: { now.withLock { $0 } })
+            return Ask.Request(scope: .whatsUp(burst), systemPrompt: "s", schema: WhatsUp.schemaJSON,
+                               prompt: "synthetic", answer: { _ in nil })
+        }
+        let expiring = recap()
+        let recorded = ledger.recent().first?.id
+        eager.onRoute = { _,_,_ in now.withLock { $0 = $0.advanced(by: .seconds(3600)) } }
+        eager.start(expiring)
+        await WhatsUpChecks.settle()
+        precondition(ledger.recent().first?.id != recorded && ledger.recent().first?.end == .cancelled)
+        precondition(ledger.recent().first?.kind == .whatsUp)
+        precondition(!expiring.permitsSend && !exists(marker) && !exists(claudeRan) && reported == 0,
+                     "expiry immediately before launch must prevent both routes")
+        var settingsLoaded = false
+        let queued = AskRunner(ledger: ledger, loadSettings: {
+            settingsLoaded = true
+            return .success(ClaudeAccess.Settings(cli: witness, codexCLI: witness))
+        })
+        queued.start(expiring)
+        await WhatsUpChecks.settle()
+        precondition(!settingsLoaded && !exists(marker), "an expired request must not start provider setup")
+        let fallback = AskRunner(ledger: ledger, loadSettings: {
+            .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken))
+        })
+        let retry = recap()
+        var routes: [Ask.Engine] = []
+        fallback.onRoute = { engine,_,_ in routes.append(engine) }
+        fallback.onTranscript = { text in
+            if text.contains("✗") { now.withLock { $0 = $0.advanced(by: .seconds(3601)) } }
+        }
+        fallback.start(retry)
+        let end = ContinuousClock.now.advanced(by: .seconds(15))
+        while retry.permitsSend && ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(10)) }
+        await WhatsUpChecks.settle()
+        precondition(!retry.permitsSend && routes == [.codex] && !exists(claudeRan),
+                     "an expired Codex request must not fall through to Claude")
         // A token command that fails: Claude is not started, and the receipt says why.
         guard case .failed(let reasons) = await run(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken,
                                                                          oauthToken: .command(["/usr/bin/false"]))),

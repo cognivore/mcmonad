@@ -242,6 +242,22 @@ policies = do
     startup <- step "Restored state" id snapshot { K.mapped = S.empty }
     expect "First pass parks restored hidden windows" [e] (K.park startup)
     expect "First pass does not steal focus" [] (K.raise startup)
+    let live = snapshot { K.native = M.singleton c native }
+        translated = Rectangle (-749) 59 180 260
+        moving = S.singleton c
+    shift <- accept "Move to an already visible display" (K.transition (W.shiftWin "B" c) live)
+    let shifted = runIdentity (K.project draw shift)
+        onLeft = live { K.desktop = K.result shifted, K.native = K.retainedNative shift }
+        nativeWrites = filter ((== c) . fst) . K.assignments . K.frames
+    expect "Move once with both screens visible" [(c,translated)] (nativeWrites shifted)
+    expect "Await only the translated frame" (M.singleton c translated) (K.moving shifted)
+    again <- accept "Relayout during translation" (K.transition id onLeft)
+    let retry target = runIdentity (K.projectWithMoves moving target draw again)
+    expect "Relayout leaves native frames alone" [] (nativeWrites (retry Nothing))
+    expect "Previous display cannot restart a repair" [] (nativeWrites (retry (Just (c,native))))
+    expect "Repair only the current target" [(c,translated)] (nativeWrites (retry (Just (c,translated))))
+    expect "Acknowledged move ignores a late retry" []
+        (nativeWrites (runIdentity (K.projectWithMoves S.empty (Just (c,translated)) draw again)))
     let roles = M.fromList [(S 0,A.Primary),(S 1,A.Secondary)]
         rules = [A.Pin A.Secondary ["B","C"]]
         focusHidden = A.focusByRole rules roles M.empty ["A","B","C"] e

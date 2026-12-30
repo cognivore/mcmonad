@@ -1,0 +1,102 @@
+import Foundation
+import MCAsk
+import MCLater
+import MCWindowModel
+
+/// The action and text for one result. AppKit measures and styles only the rows it needs.
+struct LauncherRow {
+    enum Action {
+        case launchApp(AppIndex.AppEntry)
+        case newWindow(AppIndex.AppEntry)
+        case timer(TimerCommand)
+        case screenshot(ScreenshotCommand)
+        case focusWindow(windowId: UInt32, pid: Int32)
+        case whereIs(WhereIsQuery, reindex: Bool)
+        case whatsUp(reindex: Bool)
+        case viewWorkspace(tag: String)
+        case setScreenRole(uuid: String, role: ScreenRole)
+        case later(LaterAction, symbol: String)
+        case startAwake(length: String)
+        case stopAwake
+        case hint
+    }
+
+    struct Detail: Equatable {
+        let text: String
+        let ranges: [NSRange]
+
+        init(_ text: String, ranges: [NSRange] = []) {
+            self.text = text
+            self.ranges = ranges
+        }
+    }
+
+    let title: String
+    let action: Action
+    let haystack: String
+    let recentKey: String?
+    let detail: Detail?
+
+    init(title: String, action: Action, haystack: String = "", recentKey: String? = nil, detail: Detail? = nil) {
+        self.title = title
+        self.action = action
+        self.haystack = haystack
+        self.recentKey = recentKey
+        self.detail = detail
+    }
+
+    var activatable: Bool {
+        if case .hint = action { return false }
+        return true
+    }
+
+    static func hint(_ text: String, detail: Detail? = nil) -> Self {
+        Self(title: text, action: .hint, detail: detail)
+    }
+
+    static func window(_ window: OverlayWindowEntry, tag: String) -> Self {
+        let app = window.appName ?? "?"
+        let title = window.title ?? ""
+        let body = title.isEmpty ? app : "\(app) — \(title)"
+        return Self(title: "\(body)   ·  \(tag)",
+                    action: .focusWindow(windowId: window.windowId, pid: window.pid),
+                    haystack: "\(app) \(title) \(tag)".lowercased(),
+                    recentKey: RecentUse.window(window.windowId))
+    }
+
+    func withDetail(_ detail: Detail) -> Self {
+        Self(title: title, action: action, haystack: haystack, recentKey: recentKey, detail: detail)
+    }
+
+    static func later(_ row: LaterRow) -> Self {
+        Self(title: row.title, action: .later(row.action, symbol: row.symbol), haystack: row.haystack,
+             detail: row.detail.map { Detail($0) })
+    }
+
+    @MainActor static func timer(_ command: TimerCommand) -> Self {
+        switch command {
+        case .prompt:
+            return Self(title: "Timer — set a countdown", action: .timer(command),
+                        haystack: "timer countdown stopwatch alarm", recentKey: RecentUse.timer)
+        case .start(let countdown):
+            let suffix = countdown.label.isEmpty ? "" : " — \(countdown.label)"
+            let unit = countdown.minutes == 1 ? "minute" : "minutes"
+            return Self(title: "Start \(countdown.minutes)-\(unit) timer\(suffix)",
+                        action: .timer(command), haystack: "timer")
+        }
+    }
+
+    @MainActor static func screenshot(_ command: ScreenshotCommand) -> Self {
+        Self(title: command.title, action: .screenshot(command), haystack: "screenshot",
+             recentKey: RecentUse.screenshot)
+    }
+
+    @MainActor static func whatsUp(enabled: Bool, reindex: Bool = false) -> Self {
+        let title = enabled
+            ? "What's up — workspace summaries · adds 15 min"
+            : "What's up — start an hour from the mcmonad menu"
+        return Self(title: title, action: .whatsUp(reindex: reindex),
+                    haystack: "what's up whats up sup summary workspaces overview",
+                    recentKey: RecentUse.whatsUp)
+    }
+}

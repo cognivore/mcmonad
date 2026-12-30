@@ -11,6 +11,7 @@ module MCMonad.Operations
     , repairStep
     , maxRepairAttempts
     , frameIsParked
+    , nativeFrameOn
     , parkRetry
     , maxParkRetries
     , attributeIgnoredWindows

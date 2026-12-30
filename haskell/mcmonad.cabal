@@ -65,7 +65,16 @@ executable mcmonadctl
 test-suite properties
   type: exitcode-stdio-1.0
   main-is: Main.hs
-  other-modules: Properties
+  other-modules:
+    Properties
+    Properties.Fixtures
+    Properties.StackSet
+    Properties.Focus
+    Properties.Persistence
+    Properties.Displays
+    Properties.Geometry
+    Properties.Lifecycle
+    Properties.Wire
   hs-source-dirs: tests
   default-language: GHC2021
   ghc-options: -Wall

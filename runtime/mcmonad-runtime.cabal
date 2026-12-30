@@ -28,6 +28,7 @@ library
     MCMonad.Runtime.Lifecycle
     MCMonad.Runtime.Navigation
     MCMonad.Runtime.Profile
+    MCMonad.Runtime.Restore
     MCMonad.Runtime.Snapshot
     MCMonad.Runtime.StateFile
     MCMonad.Wire.Command

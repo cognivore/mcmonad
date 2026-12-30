@@ -256,8 +256,9 @@ serialToWindowSet layout allTags screens saved = pruneFloating built
             then cur : filter (/= cur) unused
             else unused
 
-    -- For each present screen, in ScreenId order, pick the tag that
-    -- had affinity for that index, otherwise pop from the pool.
+    -- Leave surplus displays unassigned, as in reassignScreens. Keep
+    -- walking even when the pool runs out. A later screen can still own
+    -- a saved workspace reserved for its index.
     (assignments, leftover) = foldl' assignOne ([], poolInit) screens
       where
         assignOne (acc, pool) (sid@(S i), sd) =
@@ -265,9 +266,7 @@ serialToWindowSet layout allTags screens saved = pruneFloating built
                 Just tag -> (acc ++ [(sid, sd, tag)], pool)
                 Nothing  -> case pool of
                     (t:rest') -> (acc ++ [(sid, sd, t)], rest')
-                    []        -> error
-                        "MCMonad.Persistence.serialToWindowSet: \
-                        \fewer config workspaces than screens"
+                    []        -> (acc, [])
 
     mkScreen (sid, sd, tag) = W.Screen (mkWorkspace tag) sid sd
     (currentSc, visibleScs) =

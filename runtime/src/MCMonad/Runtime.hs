@@ -20,11 +20,10 @@ import Data.Time.Clock (getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.IO (hClose)
 import System.Environment (getArgs, lookupEnv)
-import System.Exit (exitSuccess)
+import System.Exit (die, exitSuccess)
 import System.Posix.Signals (Handler(..), installHandler, sigINT, sigTERM)
 import qualified XMonad.StackSet as W
 
-import MCMonad.Affinity (placeForRoles)
 import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Config
 import MCMonad.Core
@@ -34,11 +33,8 @@ import MCMonad.Kernel.Focus
 import MCMonad.IPC
 import MCMonad.Runtime.Operations
 import MCMonad.Runtime.Profile (Profile(..))
-import MCMonad.Runtime.StateFile (flushSnapshot, keepStateCopyFor, loadExtrasFor, loadStateFor)
-import MCMonad.Persistence
-    ( SerialState(..), serialToWindowSet, partitionPending
-    , StateExtras(..), noExtras, pruneExtras, restoreLayouts
-    )
+import qualified MCMonad.Runtime.Restore as Restore
+import MCMonad.Runtime.StateFile (flushSnapshot)
 
 -- | The handshake commands precede window enumeration. Once the restored
 -- layout is visible, start the extensions before running the user's hook.
@@ -64,22 +60,19 @@ launchMinimal = launchWith Minimal noExtensions minimalConfig
 
 launchWith :: Profile -> Extensions -> MConfig Layout -> IO ()
 launchWith profile extensions cfg = do
+    -- A bad replacement must fail its protocol probe without contacting
+    -- the daemon or touching the running configuration's saved state.
+    initialize <- either (die . show) pure (Restore.prepare profile cfg)
     args <- getArgs
-
-    -- Print the IPC protocol version and exit. Handled before any IO so
-    -- the launcher can probe a binary's protocol stamp without it
-    -- attempting to start the WM. Old binaries that don't recognise the
-    -- flag will not match the launcher's stamp file check anyway, so
-    -- the launcher just falls back to the bundled binary in that case.
     when ("--protocol-version" `elem` args) $ do
         putStrLn (show protocolVersion)
         exitSuccess
 
     -- 1. Connect to mcmonad-core
-    bracket connectToCore (hClose . connHandle) (runConnected profile extensions cfg)
+    bracket connectToCore (hClose . connHandle) (runConnected profile extensions cfg initialize)
 
-runConnected :: Profile -> Extensions -> MConfig Layout -> Connection -> IO ()
-runConnected profile extensions cfg conn = do
+runConnected :: Profile -> Extensions -> MConfig Layout -> Restore.Initialize -> Connection -> IO ()
+runConnected profile extensions cfg initialize conn = do
     reader <- newEventReader conn
 
     -- 2. Wait for Ready. Replay other events once state exists.
@@ -108,42 +101,8 @@ runConnected profile extensions cfg conn = do
     debug <- maybe False (const True) <$> lookupEnv "MCMONAD_DEBUG"
     when debug $ logTS "mcmonad: debug logging enabled (MCMONAD_DEBUG)"
 
-    -- 7. Try to restore from the persisted snapshot. This runs on
-    --    EVERY startup (not just --resume), so windows return to
-    --    their workspaces across any mcmonad-side restart as long
-    --    as the WindowServer is still alive (i.e. the user hasn't
-    --    logged out). After logout / reboot, identities don't
-    --    match anything and every window goes through the manage
-    --    hook — see 'MCMonad.Persistence' for the design. Saved
-    --    windows the daemon did not enumerate are held pending, not
-    --    dropped (see 'rsPending').
-    mSaved <- restoreSnapshot profile cfg screens existingWindows
-    let restored = case mSaved of
-            Just r  -> r
-            Nothing ->
-                let ws = buildInitialWindowSet cfg screens
-                in Restored
-                    { rsWindowSet   = ws
-                    , rsAffinity    = visibleAffinities ws
-                    , rsUnmatched   = existingWindows
-                    , rsTimers      = []
-                    , rsNextTimerId = 1
-                    , rsPending     = Map.empty
-                    , rsExtras      = noExtras
-                    }
-        -- Roles come with the geometry; give each role's screen a
-        -- workspace of its own before the first layout.
-        roles0 = Map.fromList [ (S i, siRole si) | (i, si) <- zip [0 :: Int ..] screens ]
-        ws0 = case viewMode cfg of
-            Affine  -> placeForRoles (affinity cfg) roles0 Map.empty (mcWorkspaces cfg)
-                                     (rsWindowSet restored)
-            Classic -> rsWindowSet restored
-        unmatchedLives = rsUnmatched restored
-
-    logTS $ "mcmonad: screens "
-        ++ unwords [ show i ++ "=" ++ roleName (siRole si) | (i, si) <- zip [0 :: Int ..] screens ]
-        ++ (case viewMode cfg of Affine -> " (affine)"; Classic -> " (classic)")
-
+    -- 7. Restore confirmed placements before managing newly seen windows.
+    (mst0, unmatchedLives) <- initialize screens existingWindows
     snapRef  <- newIORef Nothing
     armedRef <- newIORef False
     let mconf = withStateProfile profile $ withSnapshotHook (snapshot extensions) $ MConf
@@ -152,53 +111,6 @@ runConnected profile extensions cfg conn = do
                  , latestSnapshot = snapRef
                  , saveArmed = armedRef
                  }
-        -- Seed the metadata cache from the daemon's enumeration of
-        -- live windows. After a Haskell-only restart, this covers
-        -- both restored windows (already in ws0) and new windows that
-        -- will go through the manage hook a few lines below — the
-        -- manage hook re-inserts but it's idempotent.
-        seededMetadata = Map.fromList
-            [ (WindowRef (wiWindowId wi) (wiPid wi), metadataFromInfo wi)
-            | wi <- existingWindows
-            ]
-        mst0  = MState { windowset = ws0
-                       , mapped = Set.empty
-                       -- What each screen shows now wins over what was
-                       -- learned before; the rest is the learned history.
-                       , learnedAffinity = Map.union (rsAffinity restored)
-                                               (seLearnedAffinity (rsExtras restored))
-                       , inputMode = "default"
-                       , sticky = Set.empty
-                       , scratchpads = Map.empty
-                       , scratchpadRects = Map.empty
-                       , pendingScratchpad = Nothing
-                       , windowRects = Map.empty
-                       , warpOnSwitch = mouseWarping cfg
-                       , focusFollows = focusFollowsMouse cfg
-                       , affinityRules = affinity cfg
-                       , workspaceViewMode = viewMode cfg
-                       , workspaceOrder = mcWorkspaces cfg
-                       , screenRoles = roles0
-                       , lastOnRole = Map.empty
-                       , windowMetadata = seededMetadata
-                       , debugOverlays = False
-                       , ignoredWindows = Set.empty
-                       , frameRepairs = Map.empty
-                       , parkRetries = Map.empty
-                       , nativeFloats = seNativeFloats (rsExtras restored)
-                       , movingNatives = Set.empty
-                       , lastSaveAt = Nothing
-                       , timers = rsTimers restored
-                       , nextTimerId = rsNextTimerId restored
-                       , focusIntent = Nothing
-                       , pendingFocusQueries = []
-                       , pendingWorkspaceFocus = Nothing
-                       , suppressFrontAppUntil = Nothing
-                       , emptyWorkspaceGuardUntil = Nothing
-                       , unmanagedOrigin = Map.empty
-                       , reclaimOrigin  = Map.empty
-                       , pendingRestore = rsPending restored
-                       }
 
     let deferred = deferred1 ++ deferred2 ++ deferred3
         -- Install handlers inside the scope owning final persistence.
@@ -216,193 +128,6 @@ runConnected profile extensions cfg conn = do
                 let dispatch = handleEvent extensions debug cfg hotkeyIdMap
                 eventLoop reader (userCodeDef () . dispatch) deferred
     Action.runUntilStopped launchAction (flushSnapshot mconf)
-
--- | What 'restoreSnapshot' rebuilds from the saved state.
-data Restored = Restored
-    { rsWindowSet   :: WindowSet
-      -- ^ The saved layout, holding exactly the saved windows the daemon
-      -- confirmed alive.
-    , rsAffinity    :: Map.Map String ScreenId
-    , rsUnmatched   :: [WindowInfo]
-      -- ^ Live windows that appear nowhere in the saved state — they go
-      -- through the manage hook.
-    , rsTimers      :: [Timer]
-    , rsNextTimerId :: Int
-    , rsPending     :: Map.Map WindowRef (PendingWindow WindowRef)
-      -- ^ Saved windows the daemon did not enumerate but whose process
-      -- is still running. Held out of the 'WindowSet' with their saved
-      -- placement, and put back the moment the daemon reports them
-      -- ('MCMonad.Operations.restorePlacement').
-    , rsExtras      :: StateExtras
-      -- ^ State saved beside the main file, cut down to the workspaces and
-      -- windows this restore produced (confirmed or pending).
-    }
-
--- | Try to restore a previous snapshot. Returns 'Nothing' when no save
--- file exists (or it is unreadable — see 'loadStateIO').
---
--- Identity is exact 'WindowRef' equality: a saved window is live iff
--- its @(wid, pid)@ pair appears in the window list mcmonad-core just
--- enumerated. This is correct for every mcmonad-side restart (Mod-q,
--- daemon kick, launchd restart) and intentionally collapses to "fresh
--- start" after logout / reboot, where no IDs match by construction and
--- the manage hook does all the work.
---
--- A saved window that is /absent/ from the enumeration is not thereby
--- dead. The enumeration is one instant's answer from SkyLight and AX,
--- and it has been empty for a daemon restarted while the display was
--- asleep (2026-08-28) — under the old "absent means stale" rule that
--- one answer erased every workspace assignment. The only positive
--- evidence available here is process liveness: a window cannot outlive
--- its process, so saved windows whose pid is gone are dropped, and all
--- others are held pending with their saved placement until the daemon
--- reports them or reports them destroyed.
-restoreSnapshot
-    :: Profile
-    -> MConfig Layout
-    -> [ScreenInfo]
-    -> [WindowInfo]
-    -> IO (Maybe Restored)
-restoreSnapshot profile cfg screens existingWindows = do
-    mSaved <- loadStateFor profile
-    case mSaved of
-        Nothing -> return Nothing
-        Just savedRaw -> do
-            extrasRaw <- loadExtrasFor profile
-            -- A saved workspace this config does not have cannot be
-            -- rebuilt, and its windows are about to be treated as new and
-            -- placed on the current workspace. That is right after a
-            -- deliberate rename and a disaster when the wrong config is
-            -- running (the bundled default started in place of the
-            -- user's own). Either way the first save replaces the file,
-            -- so keep what it said.
-            let lost = [ tag | (tag, Just _) <- ssStacks savedRaw
-                             , tag `notElem` mcWorkspaces cfg ]
-            unless (null lost) $ do
-                logTS $ "mcmonad: WARNING: the saved state has windows on "
-                    ++ show (length lost) ++ " workspace(s) this config does not define; "
-                    ++ "their windows will be placed as new"
-                keepStateCopyFor profile ".unknown-workspaces"
-            let validTags = Set.fromList (mcWorkspaces cfg)
-                saved     = filterToValidTags validTags savedRaw
-                screenTuples =
-                    [ (S i, SD (siFrame si))
-                    | (i, si) <- zip [0 :: Int ..] screens
-                    ]
-                ws0 = restoreLayouts (layoutHook cfg) (seLayouts extrasRaw) $ serialToWindowSet
-                        (layoutHook cfg)
-                        (mcWorkspaces cfg)
-                        screenTuples
-                        saved
-                liveSet = Set.fromList
-                    [ WindowRef (wiWindowId wi) (wiPid wi)
-                    | wi <- existingWindows
-                    ]
-                -- Confirmed windows stay; the rest leave the WindowSet
-                -- (the full 'W.delete', so their floating entries go
-                -- too) and are remembered with their placement.
-                (ws, absent) = partitionPending liveSet ws0
-                -- Live windows we don't have in the saved set go
-                -- through the manage hook.
-                inWs wi =
-                    let wr = WindowRef (wiWindowId wi) (wiPid wi)
-                    in W.member wr ws
-                unmatched = filter (not . inWs) existingWindows
-                aff = Map.fromList
-                        [ (tag, S n)
-                        | (tag, n) <- ssAffinity saved
-                        , Set.member tag validTags
-                        ]
-            -- One liveness check per distinct pid among the absent
-            -- windows; a dead pid retires all of its windows.
-            let pids = Set.toList (Set.fromList (map wrPid (Map.keys absent)))
-            liveness <- Map.fromList <$> mapM (\p -> (,) p <$> pidAlive p) pids
-            let alive w  = Map.findWithDefault False (wrPid w) liveness
-                pending  = Map.filterWithKey (\w _ -> alive w) absent
-                dead     = Map.size absent - Map.size pending
-            logTS $
-                "mcmonad: restored "
-                ++ show (length (W.allWindows ws))
-                ++ " window(s); " ++ show (Map.size pending)
-                ++ " pending (saved, not enumerated yet); "
-                ++ show dead ++ " dead (process gone); "
-                ++ show (length unmatched) ++ " new"
-            when (null (W.allWindows ws) && not (Map.null pending)) $
-                logTS
-                    "mcmonad: the daemon enumerated none of the saved \
-                    \windows; holding every placement until they are reported"
-            return $ Just Restored
-                { rsWindowSet   = ws
-                , rsAffinity    = aff
-                , rsUnmatched   = unmatched
-                , rsTimers      = ssTimers saved
-                , rsNextTimerId = ssNextTimerId saved
-                , rsPending     = pending
-                , rsExtras      = pruneExtras validTags
-                    (Set.fromList (W.allWindows ws) `Set.union` Map.keysSet pending)
-                    extrasRaw
-                }
-  where
-    -- A saved snapshot may carry workspace tags that don't exist in
-    -- the current config (the user renamed a workspace). Drop them
-    -- so 'serialToWindowSet' doesn't try to materialise a workspace
-    -- it can't sensibly produce.
-    filterToValidTags
-        :: Set.Set String
-        -> SerialState WindowRef
-        -> SerialState WindowRef
-    filterToValidTags valid saved = saved
-        { ssStacks =
-            [ entry
-            | entry@(tag, _) <- ssStacks saved
-            , Set.member tag valid
-            ]
-        , ssCurrentTag =
-            if Set.member (ssCurrentTag saved) valid
-                then ssCurrentTag saved
-                else case [ t | (t, _) <- ssStacks saved, Set.member t valid ] of
-                    (t:_) -> t
-                    []    -> ssCurrentTag saved   -- empty WindowSet anyway
-        , ssAffinity =
-            [ pair | pair@(tag, _) <- ssAffinity saved, Set.member tag valid ]
-        }
-
--- ---------------------------------------------------------------------------
--- Initialisation helpers
-
--- | Build the initial 'WindowSet' from config and screen info.
-buildInitialWindowSet :: MConfig Layout -> [ScreenInfo] -> WindowSet
-buildInitialWindowSet cfg screens =
-    W.StackSet
-        { W.current  = currentSc
-        , W.visible  = visibleScs
-        , W.hidden   = hiddenWSs
-        , W.floating = Map.empty
-        }
-  where
-    workspaces' = mcWorkspaces cfg
-    layout'     = layoutHook cfg
-    screenList  = zip [0 :: Int ..] screens
-
-    -- Pair each screen with a workspace; remaining workspaces are hidden
-    (visibleWS, hiddenWS) = splitAt (max 1 (length screenList)) workspaces'
-
-    mkWorkspace tag = W.Workspace tag layout' Nothing
-
-    -- Current (focused) screen -- always the first
-    currentSc = case (visibleWS, screenList) of
-        (tag:_, (sid, si):_) ->
-            W.Screen (mkWorkspace tag) (S sid) (SD (siFrame si))
-        _ -> error "mcmonad: no workspaces or no screens — cannot start"
-
-    -- Other visible screens
-    visibleScs =
-        [ W.Screen (mkWorkspace tag) (S sid) (SD (siFrame si))
-        | (tag, (sid, si)) <- zip (drop 1 visibleWS) (drop 1 screenList)
-        ]
-
-    -- Hidden workspaces (not displayed on any screen)
-    hiddenWSs = map mkWorkspace hiddenWS
 
 -- ---------------------------------------------------------------------------
 -- Event loop

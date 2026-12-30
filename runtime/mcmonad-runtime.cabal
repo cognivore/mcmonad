@@ -25,6 +25,8 @@ library
     MCMonad.Runtime.Startup
     MCMonad.Runtime.Action
     MCMonad.Runtime.Display
+    MCMonad.Runtime.Events
+    MCMonad.Runtime.Focus
     MCMonad.Runtime.Lifecycle
     MCMonad.Runtime.Navigation
     MCMonad.Runtime.Profile

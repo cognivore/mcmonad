@@ -296,6 +296,9 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
     let pair = [(Terminal, left), (TextEdit, right), (Finder, Parked)];
     expect(guest, "shifting Finder returns the pair", Some(Terminal), &pair)?;
     for (which, path) in [("Swift daemon", CORE), ("Haskell brain", BRAIN)] {
+        // Restoring the first tile by default would mask a lost selection.
+        guest.press(FocusNext)?;
+        expect(guest, "TextEdit owns focus before restart", Some(TextEdit), &pair)?;
         eprintln!("Restarting {which}");
         let started = handshakes(guest)?;
         let old = app_pid(guest, path)?;
@@ -307,6 +310,12 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
             let count = handshakes(guest)?;
             Ok((count <= started).then(|| format!("no handshake after start {started}")))
         })?;
+        // The handshake precedes initialLayout. Leave the desktop untouched
+        // through the 600 ms focus settling interval before sampling AX.
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        expect(guest, "restart preserves TextEdit focus before switching views", Some(TextEdit), &pair)?;
+        guest.press(FocusNext)?;
+        expect(guest, "one focus step returns to Terminal after restart", Some(Terminal), &pair)?;
         guest.press(ViewTwo)?;
         expect(
             guest,

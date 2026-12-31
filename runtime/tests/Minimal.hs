@@ -5,7 +5,7 @@
 module Main where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (bracket)
+import Control.Exception (bracket, onException)
 import Control.Monad (forM_, unless, void)
 import Data.Aeson
 import Data.Aeson.Types (Pair, parseMaybe)
@@ -96,9 +96,11 @@ withBrain start dir child run =
                 (client,_) <- accept server
                 bracket (socketToHandle client ReadWriteMode) hClose $ \h -> do
                     hSetBuffering h LineBuffering
-                    run h
-                    terminateProcess ph
-                    waitForProcess ph
+                    -- Wait for the final save before removing the home, even
+                    -- when the first unexpected command ends the replay.
+                    let stop = terminateProcess ph >> waitForProcess ph
+                    run h `onException` void stop
+                    stop
             expect "replay, publication and clean shutdown" (Just ExitSuccess) result
 
 -- A failed protocol probe must never advertise a configuration that cannot
@@ -243,6 +245,11 @@ replay h = do
             _ -> fail ("Missing or duplicate minimal Option binding for key " ++ show k)
     expect "only tiling, focus and workspace bindings" (Just 36) (length <$> bindings)
     void (command "query-windows")
+    -- A notification from an old owner can precede the enumeration reply.
+    -- It must not disarm the filter for the subsequent layout echo.
+    let observed pid = event "focused-window-changed" ["windowId" .= (11::Int), "pid" .= (pid::Int)]
+    observed 101
+    observed 42
     send ["response" .= ("windows"::Text), "windows" .= map win [11,22 :: Int]]
     tiles [(22,600),(11,600)]
 

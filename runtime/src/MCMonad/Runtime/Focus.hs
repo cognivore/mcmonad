@@ -21,24 +21,25 @@ import qualified MCMonad.Runtime.Queries as Queries
 
 changed :: WindowRef -> M ()
 changed target@(WindowRef wid pid) = do
-    unlessGuarded $ do
-        ws <- gets windowset
-        intent <- gets focusIntent
-        now <- io getCurrentTime
-        if onHiddenWorkspace ws target
-            then unless (settlingWindow now target intent) (consider target)
-            else unless (suppressFocusEcho now target intent) $ do
-                when (W.peek ws == Just target) (modify supersedeFocus)
-                modify $ \s -> s { focusIntent = Nothing }
-                forM_ (resolveFocusedWindow wid pid ws) $ \focused ->
-                    if W.currentTag focused == W.currentTag ws
-                        then windows (const focused)
-                        else consider target
-    -- Clicking a window that drifted on screen after a Space change
-    -- can report focus without activating a different application.
     ws <- gets windowset
-    shown <- gets mapped
-    when (W.member target ws && Set.notMember target shown) reassertHiddenWindows
+    -- A retired owner cannot cancel the current layout's focus guard.
+    when (W.member target ws) $ do
+        unlessGuarded $ do
+            intent <- gets focusIntent
+            now <- io getCurrentTime
+            if onHiddenWorkspace ws target
+                then unless (settlingWindow now target intent) (consider target)
+                else unless (suppressFocusEcho now target intent) $ do
+                    when (W.peek ws == Just target) (modify supersedeFocus)
+                    modify $ \s -> s { focusIntent = Nothing }
+                    forM_ (resolveFocusedWindow wid pid ws) $ \focused ->
+                        if W.currentTag focused == W.currentTag ws
+                            then windows (const focused)
+                            else consider target
+        -- Clicking a window that drifted on screen after a Space change
+        -- can report focus without activating a different application.
+        shown <- gets mapped
+        when (Set.notMember target shown) reassertHiddenWindows
 
 -- The frontmost app need not have an AX focus yet. A confirmed
 -- activation is also a chance to undo a silent macOS un-park sweep.

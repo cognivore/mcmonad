@@ -127,6 +127,7 @@ fn run() -> Result<(), Failure> {
         "LaterChecks",
         "LauncherChecks",
         "LinksChecks",
+        "MenuChecks",
         "QueryChecks",
         "SearchChecks",
     ] {

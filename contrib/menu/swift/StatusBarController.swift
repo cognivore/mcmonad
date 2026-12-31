@@ -2,7 +2,6 @@ import MCWindowModel
 import MCAsk
 import MCAwake
 import AppKit
-import os
 
 // AI-assisted update (the "Questions to Claude" submenu, addAsks; Codex
 // first, Claude as fallback): model claude-opus-5-5; reasoning effort
@@ -27,11 +26,6 @@ import os
 @MainActor
 package final class StatusBarController: NSObject, NSMenuDelegate {
     package override init() { super.init() }
-
-    private static let logger = Logger(
-        subsystem: "com.mcmonad.core",
-        category: "StatusBar"
-    )
 
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
@@ -64,9 +58,6 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     /// Fires when the user clicks "Search windows…". The main module
     /// wires this to open the fuzzy window-search dropdown.
     package var onSearchWindows: (() -> Void)?
-
-    /// The menubar button, so the search dropdown can anchor under it.
-    var statusButton: NSStatusBarButton? { statusItem?.button }
 
     package func setup() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -201,110 +192,65 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - NSMenuDelegate
 
     package func menuWillOpen(_ menu: NSMenu) {
-        rebuild(menu: menu)
+        rebuild(menu: menu, audit: PermissionAudit.take)
     }
 
     // MARK: - Menu construction
 
-    private func rebuild(menu: NSMenu) {
-        menu.removeAllItems()
-        let snap = snapshotProvider?()
+    private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+        item.target = self
+        return item
+    }
 
-        // Header
-        let header = NSMenuItem(
-            title: "mcmonad",
-            action: nil,
-            keyEquivalent: ""
-        )
-        header.isEnabled = false
-        menu.addItem(header)
+    func rebuild(menu: NSMenu, audit: () -> [PermissionAudit.Line]) {
+        menu.removeAllItems()
+        let snapshot = snapshotProvider?()
+
+        menu.addNote("mcmonad")
         let minutes = monitoringMinutes?()
         let title = minutes.map { "Turn off What's up · \($0) min left" } ?? "Turn on What's up for 1 hour…"
-        let monitoringItem = NSMenuItem(
-            title: title,
-            action: #selector(toggleWhatsUpMonitoring(_:)), keyEquivalent: "")
-        monitoringItem.target = self
-        monitoringItem.state = minutes == nil ? .off : .on
-        menu.addItem(monitoringItem)
+        let monitoring = action(title, #selector(toggleWhatsUpMonitoring(_:)))
+        monitoring.state = minutes == nil ? .off : .on
+        menu.addItem(monitoring)
         if let status = screenIndexStatus?() {
-            let row = NSMenuItem(title: "Screen index: \(status)", action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            menu.addItem(row)
+            menu.addNote("Screen index: \(status)")
         }
         if let (receipts, retention) = recentAsks?() {
             addAsks(receipts, retention: retention, to: menu)
         }
-        if let awake {
-            addAwake(awake, to: menu)
-        }
-        menu.addItem(NSMenuItem.separator())
+        if let awake { addAwake(awake, to: menu) }
+        menu.addItem(.separator())
+        menu.addItem(action("Search windows…", #selector(searchWindowsClicked(_:))))
+        menu.addItem(.separator())
 
-        // Fuzzy window search — opens the keyboard-driven dropdown.
-        let searchItem = NSMenuItem(
-            title: "Search windows…",
-            action: #selector(searchWindowsClicked(_:)),
-            keyEquivalent: ""
-        )
-        searchItem.target = self
-        menu.addItem(searchItem)
-        menu.addItem(NSMenuItem.separator())
-
-        guard let snap = snap else {
-            let waiting = NSMenuItem(
-                title: "Waiting for state…",
-                action: nil,
-                keyEquivalent: ""
-            )
-            waiting.isEnabled = false
-            menu.addItem(waiting)
-            menu.addItem(NSMenuItem.separator())
-            addDebugToggle(to: menu, currentlyOn: false)
-            addFooter(to: menu)
-            return
-        }
-
-        // DISPLAYED section
-        let displayedHeader = NSMenuItem(
-            title: "DISPLAYED", action: nil, keyEquivalent: ""
-        )
-        displayedHeader.isEnabled = false
-        menu.addItem(displayedHeader)
-
-        for screen in snap.screens {
-            addWorkspaceItem(to: menu,
-                             screenId: screen.screenId,
-                             frame: screen.frame,
-                             tag: screen.workspaceTag,
-                             windows: screen.windows,
-                             isHidden: false)
-        }
-
-        // HIDDEN section
-        if !snap.hiddenWorkspaces.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-            let hiddenHeader = NSMenuItem(
-                title: "HIDDEN", action: nil, keyEquivalent: ""
-            )
-            hiddenHeader.isEnabled = false
-            menu.addItem(hiddenHeader)
-            for ws in snap.hiddenWorkspaces {
-                addWorkspaceItem(to: menu,
-                                 screenId: nil,
-                                 frame: nil,
-                                 tag: ws.tag,
-                                 windows: ws.windows,
-                                 isHidden: true)
+        if let snapshot {
+            menu.addNote("DISPLAYED")
+            for screen in snapshot.screens {
+                addWorkspace(.displayed(screen), to: menu)
             }
+            if !snapshot.hiddenWorkspaces.isEmpty {
+                menu.addItem(.separator())
+                menu.addNote("HIDDEN")
+                for workspace in snapshot.hiddenWorkspaces {
+                    addWorkspace(.hidden(workspace), to: menu)
+                }
+            }
+            menu.addItem(.separator())
+            addPermissions(audit(), to: menu)
+        } else {
+            menu.addNote("Waiting for state…")
+            menu.addItem(.separator())
         }
 
-        menu.addItem(NSMenuItem.separator())
-        addPermissions(to: menu)
-        addDebugToggle(to: menu, currentlyOn: snap.debugOverlays)
-        addFooter(to: menu)
+        let debug = action("Debug frame overlays", #selector(toggleDebugClicked(_:)))
+        debug.state = snapshot?.debugOverlays == true ? .on : .off
+        menu.addItem(debug)
+        menu.addItem(.separator())
+        // Quit follows the application responder chain.
+        menu.addItem(withTitle: "Quit mcmonad-core", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
-    /// The daemon's own view of its grants and identity, read fresh every
-    /// time the menu opens. Nothing in it prompts.
     /// "Questions to models", with a row per receipt kept: when, which
     /// feature, how it ended, how long, tokens, how many windows or
     /// workspaces the answer named, and which CLIs it went to. Never what
@@ -314,85 +260,63 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         let title = receipts.isEmpty
             ? "Questions to models: none in \(retention.hours) h"
             : "Questions to models: \(receipts.count) in \(retention.hours) h · \(tokens) tokens"
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let sub = NSMenu()
         let clock = DateFormatter()
         clock.dateFormat = "HH:mm"
         for receipt in receipts.prefix(40) {
-            let row = NSMenuItem(title: receipt.menuLine(clock: clock.string(from:)), action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            sub.addItem(row)
+            sub.addNote(receipt.menuLine(clock: clock.string(from:)))
         }
         if receipts.count > 40 {
-            let more = NSMenuItem(title: "… \(receipts.count - 40) earlier", action: nil, keyEquivalent: "")
-            more.isEnabled = false
-            sub.addItem(more)
+            sub.addNote("… \(receipts.count - 40) earlier")
         }
-        sub.addItem(NSMenuItem.separator())
-        let kept = NSMenuItem(title: retention.receipts == .log
-                                ? "Kept in memory and in mcmonad-core.log (ASK: lines)"
-                                : "Kept in memory only", action: nil, keyEquivalent: "")
-        kept.isEnabled = false
-        sub.addItem(kept)
-        item.submenu = sub
-        menu.addItem(item)
+        sub.addItem(.separator())
+        sub.addNote(retention.receipts == .log
+            ? "Kept in memory and in mcmonad-core.log (ASK: lines)"
+            : "Kept in memory only")
+        menu.addSubmenu(sub, titled: title)
     }
 
     /// "Keep awake": the running session's line and Stop, or the lengths
     /// to start one with. Everything shown is awake's own words.
     private func addAwake(_ awake: AwakeController, to menu: NSMenu) {
         let sub = NSMenu()
-        func note(_ title: String) {
-            let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            sub.addItem(row)
-        }
         let title: String
         if awake.isRunning {
             let report = awake.report
             title = "Keep awake: \(report?.line ?? "starting…")\(report?.warning == nil ? "" : " ⚠")"
-            if let warning = report?.warning { note("⚠ \(warning)") }
+            if let warning = report?.warning { sub.addNote("⚠ \(warning)") }
             if let holders = report?.holders, !holders.isEmpty {
-                note("Also keeping the Mac awake:")
-                for h in holders { note("   \(h.process) (pid \(h.pid)): \(h.what)") }
+                sub.addNote("Also keeping the Mac awake:")
+                for h in holders { sub.addNote("   \(h.process) (pid \(h.pid)): \(h.what)") }
             }
-            sub.addItem(NSMenuItem.separator())
-            let stop = NSMenuItem(title: "Stop (normal sleep comes back)", action: #selector(stopAwakeClicked(_:)), keyEquivalent: "")
-            stop.target = self
-            sub.addItem(stop)
+            sub.addItem(.separator())
+            sub.addItem(action("Stop (normal sleep comes back)", #selector(stopAwakeClicked(_:))))
         } else {
             title = "Keep awake"
-            note("Locked and dark with the lid closed; then the Mac sleeps")
-            note("Or type “awake 2h” in the launcher")
+            sub.addNote("Locked and dark with the lid closed; then the Mac sleeps")
+            sub.addNote("Or type “awake 2h” in the launcher")
             for choice in AwakeController.choices {
-                let item = NSMenuItem(title: choice.title, action: #selector(startAwakeClicked(_:)), keyEquivalent: "")
-                item.target = self
+                let item = action(choice.title, #selector(startAwakeClicked(_:)))
                 item.representedObject = choice.length
                 sub.addItem(item)
             }
             if let outcome = awake.outcome {
-                sub.addItem(NSMenuItem.separator())
-                note("Last: \(outcome)")
+                sub.addItem(.separator())
+                sub.addNote("Last: \(outcome)")
             }
         }
         // The standing macOS last gave; asking again happens off the main thread.
         AwakeController.refreshGuard()
         if AwakeController.guardStatus != .enabled {
-            sub.addItem(NSMenuItem.separator())
-            note("⚠ Guard \(AwakeController.guardLine)")
-            let open = NSMenuItem(title: "Open Login Items…", action: #selector(openLoginItemsClicked(_:)), keyEquivalent: "")
-            open.target = self
-            sub.addItem(open)
+            sub.addItem(.separator())
+            sub.addNote("⚠ Guard \(AwakeController.guardLine)")
+            sub.addItem(action("Open Login Items…", #selector(openLoginItemsClicked(_:))))
         }
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.submenu = sub
-        menu.addItem(item)
+        menu.addSubmenu(sub, titled: title)
     }
 
-    private func addPermissions(to menu: NSMenu) {
-        let lines = PermissionAudit.take()
+    private func addPermissions(_ lines: [PermissionAudit.Line], to menu: NSMenu) {
         let missing = lines.contains { $0.ok == false }
-        let item = NSMenuItem(title: missing ? "Permissions ⚠" : "Permissions", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         for line in lines {
             let mark: String
@@ -401,100 +325,66 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             case .some(false): mark = "✗ "
             case .none: mark = "   "
             }
-            let row = NSMenuItem(title: "\(mark)\(line.label): \(line.value)", action: nil, keyEquivalent: "")
-            row.isEnabled = false
-            submenu.addItem(row)
+            submenu.addNote("\(mark)\(line.label): \(line.value)")
         }
-        submenu.addItem(NSMenuItem.separator())
-        let open = NSMenuItem(title: "Open Privacy & Security…", action: #selector(openPrivacyClicked(_:)), keyEquivalent: "")
-        open.target = self
-        submenu.addItem(open)
+        submenu.addItem(.separator())
+        submenu.addItem(action("Open Privacy & Security…", #selector(openPrivacyClicked(_:))))
         if awake != nil {
-            let loginItems = NSMenuItem(title: "Open Login Items…", action: #selector(openLoginItemsClicked(_:)), keyEquivalent: "")
-            loginItems.target = self
-            submenu.addItem(loginItems)
+            submenu.addItem(action("Open Login Items…", #selector(openLoginItemsClicked(_:))))
         }
-        let copy = NSMenuItem(title: "Copy audit", action: #selector(copyAuditClicked(_:)), keyEquivalent: "")
-        copy.target = self
-        submenu.addItem(copy)
-        item.submenu = submenu
-        menu.addItem(item)
+        submenu.addItem(action("Copy audit", #selector(copyAuditClicked(_:))))
+        menu.addSubmenu(submenu, titled: missing ? "Permissions ⚠" : "Permissions")
     }
 
-    private func addWorkspaceItem(
-        to menu: NSMenu,
-        screenId: Int?,
-        frame: CGRect?,
-        tag: String,
-        windows: [OverlayWindowEntry],
-        isHidden: Bool
-    ) {
+    private enum Workspace {
+        case displayed(OverlayScreenEntry)
+        case hidden(OverlayHiddenWorkspace)
+    }
+
+    private func addWorkspace(_ workspace: Workspace, to menu: NSMenu) {
+        let tag: String
+        let windows: [OverlayWindowEntry]
         let title: String
-        if isHidden {
-            title = "Workspace \"\(tag)\"  (hidden)  · \(windows.count) win"
-        } else if let sid = screenId, let f = frame {
+        switch workspace {
+        case .displayed(let screen):
+            tag = screen.workspaceTag
+            windows = screen.windows
+            let frame = screen.frame
             title = String(
                 format: "Workspace \"%@\"  Screen %d  [%d×%d @ (%d,%d)]  · %d win",
-                tag, sid,
-                Int(f.width), Int(f.height),
-                Int(f.origin.x), Int(f.origin.y),
-                windows.count
+                tag, screen.screenId, Int(frame.width), Int(frame.height),
+                Int(frame.origin.x), Int(frame.origin.y), windows.count
             )
-        } else {
-            title = "Workspace \"\(tag)\"  · \(windows.count) win"
+        case .hidden(let hidden):
+            tag = hidden.tag
+            windows = hidden.windows
+            title = "Workspace \"\(tag)\"  (hidden)  · \(windows.count) win"
         }
-        let item = NSMenuItem(
-            title: title,
-            action: #selector(viewWorkspaceClicked(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
+
+        let item = action(title, #selector(viewWorkspaceClicked(_:)))
         item.representedObject = tag
-
         let submenu = NSMenu()
-        if windows.isEmpty {
-            let empty = NSMenuItem(
-                title: "(no windows)", action: nil, keyEquivalent: ""
-            )
-            empty.isEnabled = false
-            submenu.addItem(empty)
-        } else {
-            for w in windows {
-                submenu.addItem(makeWindowItem(w))
-            }
-        }
         item.submenu = submenu
-
         menu.addItem(item)
 
-        // Also add the indented window rows directly in the parent menu
-        // (so users see windows without opening the submenu). This matches
-        // the "workspace > window list" shape the user asked for.
-        for w in windows {
-            menu.addItem(makeIndentedWindowItem(w))
+        if windows.isEmpty { submenu.addNote("(no windows)") }
+        // Each window appears both in the submenu and directly below its workspace.
+        for window in windows {
+            submenu.addItem(makeWindowItem(window))
+            let row = makeWindowItem(window)
+            row.indentationLevel = 1
+            menu.addItem(row)
         }
     }
 
     private func makeWindowItem(_ w: OverlayWindowEntry) -> NSMenuItem {
-        let item = NSMenuItem(
-            title: titleForWindow(w),
-            action: #selector(focusWindowClicked(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
+        let item = action(titleForWindow(w), #selector(focusWindowClicked(_:)))
         // Encode (windowId, pid) in representedObject as an NSArray
         item.representedObject = [NSNumber(value: w.windowId),
                                   NSNumber(value: w.pid)]
         if w.isFocused {
             item.state = .on
         }
-        return item
-    }
-
-    /// A flatter, indented entry used directly under the workspace row.
-    private func makeIndentedWindowItem(_ w: OverlayWindowEntry) -> NSMenuItem {
-        let item = makeWindowItem(w)
-        item.indentationLevel = 1
         return item
     }
 
@@ -513,26 +403,6 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         }
         let body = title.isEmpty ? app : "\(app) — \(title)"
         return "\(marker)\(body)  [wid=\(w.windowId) pid=\(w.pid)]"
-    }
-
-    private func addDebugToggle(to menu: NSMenu, currentlyOn: Bool) {
-        let item = NSMenuItem(
-            title: "Debug frame overlays",
-            action: #selector(toggleDebugClicked(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
-        item.state = currentlyOn ? .on : .off
-        menu.addItem(item)
-    }
-
-    private func addFooter(to menu: NSMenu) {
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(
-            title: "Quit mcmonad-core",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        ))
     }
 
     // MARK: - Actions
@@ -603,5 +473,15 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         guard let item = sender as? NSMenuItem,
               let tag = item.representedObject as? String else { return }
         onViewWorkspace?(tag)
+    }
+}
+
+private extension NSMenu {
+    func addNote(_ title: String) {
+        addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+    }
+
+    func addSubmenu(_ submenu: NSMenu, titled title: String) {
+        addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
     }
 }

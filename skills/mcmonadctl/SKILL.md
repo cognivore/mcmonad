@@ -13,7 +13,11 @@ the user must opt in. Leave permissions and configuration alone.
 
 ## Identify the window
 
-Use a fresh successful v1 reply. `state.current` is the active tag and
+For a change, select the window from a fresh `mcmonadctl status --guarded`
+reply. Keep its top-level `revision` with that exact selection. Never guess
+a revision or silently drop the guard on older installations.
+
+Use a successful v1 reply. `state.current` is the active tag and
 `state.focused` is a window reference or null. Each entry in
 `state.workspaces` has a `tag`, a `screen` (null when hidden) and `windows`
 with `windowId` and `pid`. Tags are strings. Check the requested destination
@@ -30,19 +34,22 @@ window. Keep unrelated window details private.
 
 ## Change only what the user requested
 
-- To move one window, run `mcmonadctl shift WINDOW_ID PID FROM TO` with the
-  selected pair, its observed source tag and the requested destination.
+- Move with `mcmonadctl shift WINDOW_ID PID FROM TO --if-current REVISION`.
+  Use the selected pair, its observed source and the user's destination.
   Pass each tag as one literal argument. A shift leaves the current workspace
   in view. Skip it if the window is already there.
-- To switch workspaces, run `mcmonadctl view TAG` only when asked to switch
-  or follow. If following a move, confirm the move first.
+- Run `mcmonadctl view TAG --if-current REVISION` only when asked to switch
+  or follow. After a move, get a new guarded status and confirm the window
+  is still at the destination before following with the new revision.
 
 Check the exit status and the returned state. A successful shift puts the
 same pair under the destination tag. A successful view sets `current`.
 This confirms McMonad's assignment. Claims about the visible frame or a
 native macOS Space require a separate observation.
 
-On `StaleWindow`, discard the selection and identify the target again.
-A timeout, lost reply or `Unconfirmed` can follow an applied change. Read
-status before deciding what remains to do. Never replay a move blindly or
-substitute a focus-based shortcut. Stop if the intended window is uncertain.
+On `StaleWindow` or `StaleRevision`, discard the selection. A timeout, lost
+reply or `Unconfirmed` can follow an applied change. Read fresh status.
+Even identical window IDs and workspace tags can hide a move followed
+by a return. Never replay with a new revision automatically, remove the
+guard or substitute a focus shortcut. If another move could conflict with
+the request, report the current placement and leave the window there.

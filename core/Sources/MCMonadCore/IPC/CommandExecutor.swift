@@ -378,6 +378,10 @@ final class CommandExecutor {
 
     private var parking = Parking()
 
+    static let parkWatchDelays: [Duration] = [
+        .milliseconds(150), .milliseconds(350), .seconds(1), .milliseconds(500)
+    ]
+
     func retired(windowId: UInt32, pid: pid_t) {
         parking.retired(windowId, pid: pid)
     }
@@ -391,8 +395,8 @@ final class CommandExecutor {
         let watches = moved.map { parking.watch($0) }
         Task { @MainActor in
             defer { for watch in watches { parking.finish(watch) } }
-            for wait: UInt64 in [150, 350, 1000] {
-                do { try await Task.sleep(nanoseconds: wait * 1_000_000) }
+            for wait in Self.parkWatchDelays {
+                do { try await Task.sleep(for: wait) }
                 catch { return }
                 guard watches.contains(where: parking.isWatching) else { return }
                 let screens = displayManager.currentScreens()

@@ -1,7 +1,7 @@
 -- | Display coordinates, frame repair and parking. A hidden window must
 -- meet the same two-point sliver rule as the daemon's isAlreadyParked.
 module MCMonad.Kernel.Geometry
-    ( FrameRepair(..), RepairStep(..), repairStep, maxRepairAttempts, retainRepairs
+    ( FrameRepair(..), RepairStep(..), repairStep, maxRepairAttempts, retainRepairs, exhaustRepair
     , ParkRetries(..), parkRetry, maxParkRetries, frameIsParked
     , rectOverlapArea, findScreenForWindow, screenAt, crossedScreenTag
     , absoluteFrame, relativeFrame, validFrame, validScreen, nativeFrameOn
@@ -138,11 +138,17 @@ parkRetry now asked = case asked of
     _ -> Just (ParkRetries now 1)
 
 -- | The attempt count belongs to one frame decision for one live window.
-data FrameRepair = FrameRepair
-    { frPid      :: !Int32
-    , frWant     :: !Rectangle
-    , frAttempts :: !Int
-    } deriving (Show)
+data FrameRepair
+    = FrameRepair { frPid :: !Int32, frWant :: !Rectangle, frAttempts :: !Int }
+    | FrameRefused { frPid :: !Int32, frWant :: !Rectangle, frAttempts :: !Int }
+    deriving (Show)
+
+-- The final resend may still succeed. Only a later failed readback
+-- exhausts the budget. Keep the entry until settlement or a new plan.
+exhaustRepair :: FrameRepair -> Maybe FrameRepair
+exhaustRepair (FrameRepair pid target attempts)
+    | attempts >= maxRepairAttempts = Just (FrameRefused pid target attempts)
+exhaustRepair _ = Nothing
 
 -- | A retry belongs to one visible window and one target. Sending another
 -- window's frames leaves its budget alone. Parking, changing the target

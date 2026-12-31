@@ -303,10 +303,10 @@ policies = do
     expect "Echo deadline and armed target" [True,False,True,False]
         [suppress 0.6 a, suppress 0.601 a, suppress 1 b, suppress 0 c]
     expect "Disarm after user input" False (F.suppressFocusEcho start b Nothing)
-    let exhausted = Just (G.ParkRetries start 5)
-    expect "A fifth retry ends this burst" Nothing (G.parkRetry (addUTCTime 0.999 start) exhausted)
+    let parkBudget = Just (G.ParkRetries start 5)
+    expect "A fifth retry ends this burst" Nothing (G.parkRetry (addUTCTime 0.999 start) parkBudget)
     expect "A new burst can start after one second" (Just 1)
-        (G.prAsked <$> G.parkRetry (addUTCTime 1 start) exhausted)
+        (G.prAsked <$> G.parkRetry (addUTCTime 1 start) parkBudget)
     expect "A refused position exhausts its repair budget"
         [G.RepairResend,G.RepairResend,G.RepairResend,G.RepairDone]
         [G.repairStep screen (screen { rect_x = 12 }) n | n <- [0..3]]
@@ -316,6 +316,13 @@ policies = do
     expect "An ID reused by a different PID cannot inherit attempts" []
         (M.keys (G.retainRepairs (M.singleton (WindowRef 1 99) screen) repairs))
     expect "A matching readback settles even at the cap" G.RepairForget (G.repairStep screen screen 3)
+    let exhausted = G.exhaustRepair (G.FrameRepair 42 screen 3)
+    expect "The last retry is still allowed to land" Nothing
+        (G.frAttempts <$> G.exhaustRepair (G.FrameRepair 42 screen 2))
+    expect "Exhaustion preserves the owner, target and count" (Just (42,screen,3))
+        ((\r -> (G.frPid r, G.frWant r, G.frAttempts r)) <$> exhausted)
+    expect "Independent layouts cannot report this refusal twice" Nothing
+        (G.frAttempts <$> (exhausted >>= G.exhaustRepair))
 
 main :: IO ()
 main = do

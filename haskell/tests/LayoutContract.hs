@@ -101,9 +101,12 @@ replay brain = do
     readback 6 42 wrong target
     readback 5 42 target wrong
     resends 0
-    forM_ [1..4 :: Int] $ \_ -> readback 6 42 target wrong
+    -- A stable size refusal must not start another budget when a later
+    -- layout asks for the same tile. Only a real match or a new target
+    -- can retire this episode.
+    forM_ [1..16 :: Int] $ \_ -> readback 6 42 target (target {rect_w = 950})
     resends 3
-    readback 6 42 target target
+    readback 6 42 target (target {rect_w = 601})
     readback 6 42 target wrong
     resends 1
     -- An empty layout is legal even when the arriving tile has focus.

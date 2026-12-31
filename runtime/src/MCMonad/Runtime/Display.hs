@@ -20,7 +20,7 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), FrameAssignment(..), sendCommand)
 import qualified MCMonad.Kernel as K
 import MCMonad.Kernel.Affinity (visibleRoles)
-import MCMonad.Kernel.Geometry (RepairStep(..), repairStep, retainRepairs)
+import MCMonad.Kernel.Geometry (RepairStep(..), repairStep, retainRepairs, exhaustRepair)
 import MCMonad.Runtime.StateFile (maybeSaveState)
 
 -- | Apply one edit, then interpret a complete display plan. The user's
@@ -155,19 +155,23 @@ repairFrame wid pid want actual = do
     current <- gets $ \s -> M.lookup wr $
         if S.member wr (movingNatives s) then nativeFloats s else windowRects s
     when (current == Just want) $ do
-        attempts <- gets (maybe 0 frAttempts . M.lookup wid . frameRepairs)
+        prior <- gets (M.lookup wid . frameRepairs)
+        let attempts = maybe 0 frAttempts prior
+            remember entry = modify $ \s -> s { frameRepairs = M.insert wid entry (frameRepairs s) }
         case repairStep want actual attempts of
             RepairForget -> do
                 modify $ \s -> s { frameRepairs = M.delete wid (frameRepairs s) }
                 when (attempts > 0) $ io $ logTS $
                     "REPAIR: " ++ show wid ++ " settled after " ++ show attempts ++ " attempt(s)"
-            RepairDone ->
-                io $ logTS $ "REPAIR: " ++ show wid ++ " still off after "
-                           ++ show attempts ++ " attempt(s); giving up"
+            RepairDone -> forM_ (prior >>= exhaustRepair) $ \refused -> do
+                remember refused
+                io $ logTS $ "REPAIR: window " ++ show wid ++ " of pid " ++ show pid
+                    ++ " still differs after " ++ show attempts ++ " retries. Requested " ++ show want
+                    ++ ", observed " ++ show actual ++ ". No more retries for this target."
+                    ++ " If the tile is too small, widen it or switch to Full."
             RepairResend -> do
                 io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
-                let next = FrameRepair pid want (attempts + 1)
-                modify $ \s -> s { frameRepairs = M.insert wid next (frameRepairs s) }
+                remember (FrameRepair pid want (attempts + 1))
                 syncWindows (Just (wr, want)) (K.transition id)
 
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.

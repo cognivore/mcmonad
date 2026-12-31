@@ -82,6 +82,18 @@ replay brain = do
             reply stale
             quiet
     holdAcross (ev "user-mouse-down" [])
+    -- Two native reads can race even without a click. A newer answer
+    -- confirming the existing focus changes neither the stack nor its tag.
+    holdAcross $ do
+        ev "front-app-changed" ["pid" .= (101::Int)]
+        fresh <- query
+        ev "focused-window-query-response"
+            ["id" .= fresh, "windowId" .= (12::Int), "pid" .= (101::Int)]
+    holdAcross $ do
+        ev "front-app-changed" ["pid" .= (101::Int)]
+        query >>= \n -> ev "focused-window-query-empty" ["id" .= n]
+    holdAcross $ ev "focused-window-changed"
+        ["windowId" .= (12::Int), "pid" .= (101::Int)]
     holdAcross $ do
         ev "menu-view-workspace" ["tag" .= ("1"::Text)]
         wait (Reveal (Just 11))

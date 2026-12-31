@@ -28,6 +28,7 @@ changed target@(WindowRef wid pid) = do
         if onHiddenWorkspace ws target
             then unless (settlingWindow now target intent) (consider target)
             else unless (suppressFocusEcho now target intent) $ do
+                when (W.peek ws == Just target) (modify supersedeFocus)
                 modify $ \s -> s { focusIntent = Nothing }
                 forM_ (resolveFocusedWindow wid pid ws) $ \focused ->
                     if W.currentTag focused == W.currentTag ws
@@ -98,14 +99,18 @@ unlessGuarded action = do
     unless (any (shouldSuppressFrontApp now) [suppress, empty]) action
 
 -- Capture the origin without retaining the entire desktop in a callback.
--- A click or navigation while the request is in flight supersedes it.
+-- A newer activation supersedes older reads even when the stack stays
+-- put or the latest native query returns empty.
 askNative :: (WindowRef -> M ()) -> M ()
 askNative follow = do
+    modify supersedeFocus
     let origin s = (focusEpoch s, W.currentTag (windowset s), W.peek (windowset s))
     (!epoch, !tag, !focused) <- gets origin
     queryFocusedWindow $ \actual -> unlessGuarded $ do
         after <- gets origin
-        when (after == (epoch, tag, focused)) (follow actual)
+        pending <- gets pendingWorkspaceFocus
+        when (after == (epoch, tag, focused) && maybe True ((== actual) . checkTarget) pending)
+            (follow actual)
 
 -- Commit retirement before entering user code. A failed callback can
 -- roll back its own actions without rearming a consumed request.

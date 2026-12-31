@@ -13,7 +13,7 @@ import System.Environment (getArgs, getEnv, getEnvironment, getExecutablePath)
 import System.Exit (ExitCode(..), exitFailure, exitWith)
 import System.FilePath ((</>), takeDirectory)
 import System.Info (arch, os)
-import System.IO (hPutStrLn, readFile', stderr)
+import System.IO (hClose, hPutStrLn, readFile', stderr, stdout)
 import System.Posix.Files (createLink, createSymbolicLink, fileID, fileMode, getFileStatus, setFileMode)
 import System.Posix.Temp (mkdtemp)
 import System.Process
@@ -115,6 +115,7 @@ fakeProbe = do
         "empty" -> pure ()
         "large" -> putStr (replicate 1_000_000 '9')
         "timeout" -> threadDelay 20_000_000
+        "timeout-after-eof" -> putStrLn version >> hClose stdout >> threadDelay 20_000_000
         "replace" -> do
             program <- getExecutablePath
             copyProgram (program ++ ".other") program
@@ -145,7 +146,8 @@ tests cli = do
                     ++ filter ((`notElem` ["HOME","EXPECTED_HOME","BUILD_CASE","MCMONAD_GHC"]) . fst) env0
                 , cwd = Just home }
             run command wantSuccess = do
-                (exit,out,err) <- bounded "Recompilation tried to wait for a socket or stuck process" $
+                let fixture = maybe "" (" for " ++) (env command >>= lookup "BUILD_CASE")
+                (exit,out,err) <- bounded ("Recompilation stalled" ++ fixture) $
                     readCreateProcessWithExitCode command ""
                 require (not ("PRIVATE" `isInfixOf` (out ++ err))) "Private output leaked to the public log"
                 require ((exit == ExitSuccess) == wantSuccess) ("Unexpected recompile result. " ++ err)
@@ -182,12 +184,15 @@ tests cli = do
         writeFile source "PRIVATE fixture"
         forM_ ["Main.o","Main.hi"] $ \file -> writeFile (root </> file) "stale"
         forM_ ["compiler-error","missing-output","probe-error","wrong","junk","leading-zero","carriage",
-               "space","extra","empty","large","timeout","replace"] $ \mode -> do
+               "space","extra","empty","large","timeout","timeout-after-eof","replace"] $ \mode -> do
             err <- invoke mode False
             require ("recompile.log" `isInfixOf` err) ("No location for the private report after " ++ mode)
             private report 0o600
             detail <- readFile' report
             require ("PRIVATE compiler details" `isInfixOf` detail) "Lost compiler diagnostic"
+            when ("timeout" `isPrefixOf` mode) $
+                require ("within five seconds" `isInfixOf` detail)
+                    ("The protocol check lost the reason for rejecting " ++ mode)
             when (mode == "probe-error") $
                 require ("PRIVATE probe details" `isInfixOf` detail && "43" `isInfixOf` detail)
                     "Lost probe cause and exit status"

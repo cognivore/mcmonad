@@ -35,6 +35,11 @@ enum WorkspaceControlChecks {
             Data(#"{"senderPids":[41],"from":"fake"}"#.utf8),
             Data(#"["v1","view",42]"#.utf8),
             Data(#"["v1","shift","11","101","1","o8","extra"]"#.utf8),
+            Data(#"["v1","shift","11","101","1","o8","--if-current"]"#.utf8),
+            Data(#"["v1","shift","11","101","1","o8","--other","rev"]"#.utf8),
+            Data(#"["v1","view","11","101","1","o8","--if-current","rev"]"#.utf8),
+            Data(#"["v2","shift","11","101","1","o8","--if-current","rev"]"#.utf8),
+            Data(#"["v1","shift","11","101","1","o8","--if-current","rev","extra"]"#.utf8),
             Data(#"["v1","status"]"#.utf16.flatMap { [UInt8($0), 0] }),
             request + Data(repeating: 32, count: 4097 - request.count),
         ] {
@@ -157,6 +162,9 @@ enum WorkspaceControlChecks {
     }
 
     @MainActor @Test static func oneCallPerClientPreservesBothLegacyProtocols() async throws {
+        let revision = UUID()
+        let guardedStatus = ["v1", "status", "--guarded"]
+        let guardedReply = #"{"version":1,"ok":true,"revision":"\#(revision.uuidString)","state":{}}"#
         var control: WorkspaceControl?
         var commands: [[String]] = []
         var links: [[Int32]] = []
@@ -168,7 +176,9 @@ enum WorkspaceControlChecks {
                 }
                 commands.append(args)
                 #expect(pids.first == getpid())
-                #expect(control?.deliver(id, reply: reply, from: nil, workspace: nil) == nil)
+                #expect(id != revision)
+                let response = args == guardedStatus ? guardedReply : reply
+                #expect(control?.deliver(id, reply: response, from: nil, workspace: nil) == nil)
             },
             readFrame: { _, _ in nil },
             openLink: { _, pids in links.append(pids); return true }
@@ -186,6 +196,17 @@ enum WorkspaceControlChecks {
         #expect(incomplete.isEmpty)
         #expect(statusReply == reply + "\n")
         #expect(commands == [["v1", "status"]])
+        let view = ["v1", "view", "o8", "--if-current", revision.uuidString]
+        let shift = ["v1", "shift", "11", "101", "1", "o8", "--if-current", revision.uuidString]
+        for (args, expected) in [(guardedStatus, guardedReply), (view, reply), (shift, reply)] {
+            let line = String(decoding: try JSONEncoder().encode(args), as: UTF8.self)
+            let padded = line + String(repeating: " ", count: 4096 - line.utf8.count)
+            let accepted = try await exchange(padded + "\n", with: query)
+            let rejected = try await exchange(padded + " \n", with: query)
+            #expect(accepted == expected + "\n")
+            #expect(failure(Data(rejected.utf8)) == "InvalidRequest")
+        }
+        #expect(commands == [["v1", "status"], guardedStatus, view, shift])
         #expect(links == [[41]])
     }
 }

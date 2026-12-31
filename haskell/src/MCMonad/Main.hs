@@ -10,7 +10,7 @@ import Control.Applicative ((<|>))
 import System.Environment (lookupEnv)
 
 import MCMonad.Config (MConfig(..))
-import MCMonad.Control.Handler (controlEvent)
+import MCMonad.Control.Handler (controlEvent, invalidate, newSession)
 import MCMonad.Core (Layout, SnapshotPoint(..))
 import MCMonad.Debug (setDebugOverlays)
 import MCMonad.IPC (Command(SetLinkBrowsers, SetOcrIndex))
@@ -28,14 +28,15 @@ mcmonad = launch
 launch :: MConfig Layout -> IO ()
 launch cfg = do
     enabled <- (== Just "1") <$> lookupEnv "MCMONAD_WORKSPACE_CONTROL"
-    Runtime.launch (desktop enabled) cfg
+    session <- newSession enabled
+    Runtime.launch (desktop session) cfg
   where
-    desktop enabled = Extensions
+    desktop session = Extensions
         { configure = [SetOcrIndex (ocrIndex cfg), SetLinkBrowsers (linkBrowsers cfg)]
         , startup = pushTimers >> setDebugOverlays False
-        , snapshot = publish
+        , snapshot = publish session
         , onEvent = \e -> menuEvent e <|> overlayEvent e <|> timerEvent e
-                     <|> linkEvent (linkBrowsers cfg) e <|> controlEvent enabled e
+                     <|> linkEvent (linkBrowsers cfg) e <|> controlEvent session e
         }
-    publish WindowSnapshot = pushOverlaySnapshot
-    publish Indicator = pushIndicator
+    publish _ WindowSnapshot = pushOverlaySnapshot
+    publish session Indicator = invalidate session >> pushIndicator

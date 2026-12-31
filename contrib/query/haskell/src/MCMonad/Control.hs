@@ -1,8 +1,8 @@
 -- | Plan workspace control against the actual StackSet and check receipts.
 module MCMonad.Control
-    ( Request, parseRequest, requestArgs
-    , Change(..), plan, destination, observed
-    , Reply(..), Failure(..), explain, snapshot, confirms
+    ( Request(GuardedStatus), Revision, revisionFor, parseRequest, requestArgs
+    , Change(..), plan, planAt, destination, observed
+    , Reply(..), Failure(..), explain, snapshot, confirms, confirmsReply
     ) where
 
 import qualified Data.Set as Set
@@ -21,17 +21,27 @@ destination (Move _ to) = to
 -- Refuse a stale selection even if a different window now has focus.
 plan :: Request -> Set.Set WindowRef -> W.StackSet String l WindowRef s d
      -> Either Failure (Maybe Change)
-plan Status _ _ = Right Nothing
-plan (View to) _ ws
-    | not (W.tagMember to ws) = Left UnknownWorkspace
-    | W.currentTag ws == to = Right Nothing
-    | otherwise = Right (Just (Select to))
-plan (Shift w from to) sticky ws
-    | not (W.tagMember to ws) = Left UnknownWorkspace
-    | W.findTag w ws /= Just from = Left StaleWindow
-    | from == to = Right Nothing
-    | Set.member w sticky = Left StickyWindow
-    | otherwise = Right (Just (Move w to))
+plan = planAt Nothing
+
+planAt :: Maybe Revision -> Request -> Set.Set WindowRef -> W.StackSet String l WindowRef s d
+       -> Either Failure (Maybe Change)
+planAt live request sticky ws = case request of
+    Status -> Right Nothing
+    GuardedStatus -> Right Nothing
+    View to guard
+        | stale guard -> Left StaleRevision
+        | not (W.tagMember to ws) -> Left UnknownWorkspace
+        | W.currentTag ws == to -> Right Nothing
+        | otherwise -> Right (Just (Select to))
+    Shift w from to guard
+        | stale guard -> Left StaleRevision
+        | not (W.tagMember to ws) -> Left UnknownWorkspace
+        | W.findTag w ws /= Just from -> Left StaleWindow
+        | from == to -> Right Nothing
+        | Set.member w sticky -> Left StickyWindow
+        | otherwise -> Right (Just (Move w to))
+  where
+    stale = maybe False (\r -> live /= Just r)
 
 observed :: Change -> W.StackSet String l WindowRef s d -> Bool
 observed (Select to) ws = W.currentTag ws == to
@@ -50,5 +60,13 @@ confirms :: Request -> Snapshot -> Bool
 confirms request result =
     case request of
         Status -> [() | w <- workspaces result, tag w == current result] == [()]
-        View to -> current result == to
-        Shift w _ to -> [tag space | space <- workspaces result, w `elem` windows space] == [to]
+        GuardedStatus -> confirms Status result
+        View to _ -> current result == to
+        Shift w _ to _ -> [tag space | space <- workspaces result, w `elem` windows space] == [to]
+
+-- Never silently downgrade a guarded read on a mixed-version installation.
+confirmsReply :: Request -> Reply -> Bool
+confirmsReply GuardedStatus (Guarded _ s) = confirms Status s
+confirmsReply GuardedStatus _ = False
+confirmsReply request (Confirmed s) = confirms request s
+confirmsReply _ _ = False

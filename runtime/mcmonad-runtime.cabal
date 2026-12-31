@@ -50,7 +50,8 @@ library
     network,
     text,
     time,
-    unix
+    unix,
+    uuid-types
 
 executable mcmonad
   main-is: Main.hs

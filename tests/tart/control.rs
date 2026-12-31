@@ -15,46 +15,59 @@ struct Notes {
     other: NonZeroU32,
 }
 
-fn notes(reply: &str, pid: NonZeroU32) -> Run<Notes> {
-    // Project only IDs from the single v1 receipt. Do not assume a workspace
-    // index or a particular order of the windows in the stack.
+fn receipt(reply: &str, pid: NonZeroU32) -> Run<(Notes, Option<String>)> {
+    // Read the IDs and revision together. Keep the JSON types of IDs so
+    // that a quoted number cannot pass as a window number.
     let fields = run(
         "Reading the workspace control receipt",
         "4",
         &[
             "jq",
-            "-s",
+            "-rs",
             "--argjson",
             "pid",
             &pid.to_string(),
             r#"select(length == 1) | .[0] | select(.version == 1 and .ok == true)
+               | ((.revision | strings
+                  | select(test("\\A[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\\z"))) // "-") as $revision
                | .state | select(.current == "1" and .focused.pid == $pid)
-               | .focused.windowId, (.workspaces[] | select(.tag == "1")
-                 | .windows[] | select(.pid == $pid) | .windowId)"#,
+               | $revision, ((.focused.windowId, (.workspaces[] | select(.tag == "1")
+                 | .windows[] | select(.pid == $pid) | .windowId)) | @json)"#,
         ],
         Some(reply.as_bytes()),
     )?;
-    if fields.lines().count() > 3 {
-        return Err(Failure::Setup("TextEdit still has a third managed window."));
-    }
-    let mut ids = fields.lines().map(str::parse::<NonZeroU32>);
-    if let (Some(Ok(focused)), Some(Ok(a)), Some(Ok(b)), None) =
-        (ids.next(), ids.next(), ids.next(), ids.next())
-    {
-        if a != b && (focused == a || focused == b) {
-            return Ok(Notes { focused, other: if focused == a { b } else { a } });
+    let mut fields = fields.lines();
+    let revision = fields.next().filter(|value| *value != "-").map(str::to_owned);
+    let mut ids = fields.map(str::parse::<NonZeroU32>);
+    match (ids.next(), ids.next(), ids.next(), ids.next()) {
+        (_, _, _, Some(_)) => Err(Failure::Setup("TextEdit still has a third managed window.")),
+        (Some(Ok(focused)), Some(Ok(a)), Some(Ok(b)), None) if a != b && (focused == a || focused == b) => {
+            Ok((Notes { focused, other: if focused == a { b } else { a } }, revision))
         }
+        _ => Err(Failure::Setup("Expected two distinct TextEdit windows on workspace 1 with one of them focused.")),
     }
-    Err(Failure::Setup("Expected two distinct TextEdit windows on workspace 1 with one of them focused."))
 }
 
-fn stale(reply: &str) -> Run<()> {
-    let check = r#"length == 1 and (.[0] | .version == 1 and .ok == false and .error == "StaleWindow")"#;
-    run("Verifying StaleWindow", "4", &["jq", "-es", check], Some(reply.as_bytes())).map(drop)
+fn guarded_target(reply: &str, pid: NonZeroU32, expected: &Notes) -> Run<(NonZeroU32, String)> {
+    let (pair, revision) = receipt(reply, pid)?;
+    if pair != *expected {
+        return Err(Failure::Setup("A stale shift changed the selected windows or their focus."));
+    }
+    let stamp = revision.ok_or(Failure::Setup("Guarded status requires a valid layout revision UUID."))?;
+    Ok((pair.other, stamp))
+}
+
+fn stale(reply: &str, expected: &str) -> Run<()> {
+    let check = r#"length == 1 and (.[0] | .version == 1 and .ok == false and .error == $expected)"#;
+    let args = ["jq", "-es", "--arg", "expected", expected, check];
+    run("Verifying the exact stale request rejection", "4", &args, Some(reply.as_bytes())).map(drop)
 }
 
 pub fn exercise(guest: &Guest, pid: NonZeroU32) -> Run<()> {
-    let status = || notes(&guest.exec("Reading enabled workspace control status", &[CLIENT, "status"])?, pid);
+    let status = || {
+        let reply = guest.exec("Reading enabled workspace control status", &[CLIENT, "status"])?;
+        receipt(&reply, pid).map(|(pair, _)| pair)
+    };
     // TextEdit can hide Settings instead of destroying its window. Allow
     // five two-second visibility checks for its retirement. Require exactly
     // two documents and the corresponding focus before sending any command.
@@ -87,10 +100,7 @@ pub fn exercise(guest: &Guest, pid: NonZeroU32) -> Run<()> {
         return Err(Failure::Setup("The brain and TextEdit disagree on the focused document."));
     }
 
-    stale(&guest.rejected("Submitting a stale source workspace", &shift("2", "3"))?)?;
-    if status()? != reversed {
-        return Err(Failure::Setup("A stale shift changed the selected windows or their focus."));
-    }
+    stale(&guest.rejected("Submitting a stale source workspace", &shift("2", "3"))?, "StaleWindow")?;
     let home = [(Terminal, Middle), (SecondNote, Left), (OriginalNote, Right), (Finder, Parked)];
     expect(
         guest,
@@ -99,8 +109,12 @@ pub fn exercise(guest: &Guest, pid: NonZeroU32) -> Run<()> {
         &home,
     )?;
 
-    // Never retry a mutation. Only poll the independent AX observations.
-    guest.exec("Moving the second document to workspace 3", &shift("1", "3"))?;
+    // Each command runs once. Only poll the independent AX observations.
+    let reply = guest.exec("Reading the current layout revision", &[CLIENT, "status", "--guarded"])?;
+    let (target, revision) = guarded_target(&reply, pid, &reversed)?;
+    let target = target.to_string();
+    let guarded = [CLIENT, "shift", &target, &owner, "1", "3", "--if-current", &revision];
+    guest.exec("Moving the second document with its current revision", &guarded)?;
     expect(
         guest,
         "workspace control parks only the selected TextEdit document",
@@ -122,6 +136,8 @@ pub fn exercise(guest: &Guest, pid: NonZeroU32) -> Run<()> {
         &[(SecondNote, Parked), (OriginalNote, Parked), (Terminal, Parked), (Finder, Parked)],
     )?;
     guest.exec("Returning to the original workspace", &[CLIENT, "view", "1"])?;
+    // The ID, PID and source match again. Only the revision is stale.
+    stale(&guest.rejected("Replaying the earlier layout revision", &guarded)?, "StaleRevision")?;
     expect(guest, "workspace control restores both documents and Terminal", Some(TextEdit), &home)?;
     front_document("mcmonad-second")?;
     if status()? != initial {
@@ -138,16 +154,32 @@ fn select_exactly_two_real_ids_and_only_the_expected_rejection() {
     let status = r#"{"version":1,"ok":true,"state":{"current":"1","focused":{"windowId":51,"pid":7},
         "workspaces":[{"tag":"3","screen":null,"windows":[]},{"tag":"1","screen":0,"windows":[
           {"windowId":41,"pid":7},{"windowId":42,"pid":9},{"windowId":51,"pid":7}]}]}}"#;
-    let pair = notes(status, pid).unwrap();
+    let (pair, revision) = receipt(status, pid).unwrap();
+    assert_eq!(revision, None);
     assert_eq!((pair.focused.get(), pair.other.get()), (51, 41));
-    assert!(notes(&status.replace("41", "51"), pid).is_err());
-    assert!(notes(&status.replace("51", "0"), pid).is_err());
-    assert!(notes(&status.replace("51", r#""51""#), pid).is_err());
-    assert!(notes(&status.replacen("51", "42", 1), pid).is_err());
-    assert!(notes(&status.replace(r#""tag":"1""#, r#""tag":"2""#), pid).is_err());
+    assert!(receipt(&status.replace("41", "51"), pid).is_err());
+    assert!(receipt(&status.replace("51", "0"), pid).is_err());
+    assert!(receipt(&status.replace("51", r#""51""#), pid).is_err());
+    assert!(receipt(&status.replacen("51", "42", 1), pid).is_err());
+    assert!(receipt(&status.replace(r#""tag":"1""#, r#""tag":"2""#), pid).is_err());
+
+    let uuid = "00112233-4455-4677-8899-aabbccDDeeFF";
+    let guarded = status.replacen('{', &format!(r#"{{"revision":"{uuid}","#), 1);
+    let (target, stamp) = guarded_target(&guarded, pid, &pair).unwrap();
+    assert_eq!((target.get(), stamp.as_str()), (41, uuid));
+    assert!(guarded_target(status, pid, &pair).is_err());
+    for bad in ["null", "42", r#""invalid""#] {
+        assert!(guarded_target(&guarded.replace(&format!(r#""{uuid}""#), bad), pid, &pair).is_err());
+    }
+    assert!(guarded_target(&guarded.replacen("51", "41", 1), pid, &pair).is_err());
+    assert!(guarded_target(&guarded.replace("41", "99"), pid, &pair).is_err());
+    assert!(guarded_target(&format!("{guarded}\n{guarded}"), pid, &pair).is_err());
+
     let rejected = r#"{"version":1,"ok":false,"error":"StaleWindow"}"#;
-    assert!(stale(rejected).is_ok());
-    assert!(stale(&rejected.replace("StaleWindow", "Disabled")).is_err());
-    assert!(stale(status).is_err());
-    assert!(stale("").is_err());
+    assert!(stale(rejected, "StaleWindow").is_ok());
+    assert!(stale(&rejected.replace("StaleWindow", "Disabled"), "StaleWindow").is_err());
+    assert!(stale(status, "StaleWindow").is_err());
+    assert!(stale("", "StaleWindow").is_err());
+    assert!(stale(rejected, "StaleRevision").is_err());
+    assert!(stale(&rejected.replace("StaleWindow", "StaleRevision"), "StaleRevision").is_ok());
 }

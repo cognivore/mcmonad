@@ -77,9 +77,11 @@ package final class WorkspaceControl: Sendable {
     func query(_ line: Data, fd: Int32, timeout: DispatchTimeInterval = .seconds(3),
                send: (IPCEvent) -> Void) -> Data {
         // JSONDecoder also accepts UTF-16 and UTF-32. Neither is a UTF-8 line.
+        // Only a guarded shift needs more than six fields. The brain parses the operands and revision.
         guard line.count <= 4096, !line.contains(0),
               let args = try? JSONDecoder().decode([String].self, from: line),
-              args.count <= 6 else { return Failure.invalid.data }
+              args.count <= 6 || (args.count == 8 && args.starts(with: ["v1", "shift"]) && args[6] == "--if-current")
+        else { return Failure.invalid.data }
         guard let peer = WorkspaceSender(fd) else { return Failure.peer.data }
         let id = UUID()
         let call = Waiting(binary: peer.binary)

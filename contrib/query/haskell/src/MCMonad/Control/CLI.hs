@@ -19,9 +19,10 @@ import MCMonad.Control
 
 usage :: String
 usage = unlines
-    [ "mcmonadctl status"
-    , "mcmonadctl view WORKSPACE"
-    , "mcmonadctl shift WINDOW_ID PID FROM_WORKSPACE TO_WORKSPACE"
+    [ "mcmonadctl status [--guarded]"
+    , "mcmonadctl view WORKSPACE [--if-current REVISION]"
+    , "mcmonadctl shift WINDOW_ID PID FROM_WORKSPACE TO_WORKSPACE [--if-current REVISION]"
+    , "Use the revision from guarded status to reject intervening desktop changes."
     ]
 
 main :: IO ()
@@ -50,7 +51,7 @@ main = getArgs >>= \args -> case args of
                     sendAll sock (BS.snoc line 10)
                     readReply sock
                 case result of
-                    Just (Right (Just reply@(Confirmed s))) | confirms request s ->
+                    Just (Right (Just reply)) | confirmsReply request reply ->
                         BL.putStrLn (encode reply)
                     Just (Right (Just reply@(Failed _))) ->
                         BL.putStrLn (encode reply) >> exitFailure

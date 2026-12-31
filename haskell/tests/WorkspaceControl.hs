@@ -30,8 +30,10 @@ main = do
         replayMain "disabled control" $ \brain -> do
             void (startEmpty brain)
             reject brain ["v1", "view", "o8"] C.Disabled
+            reject brain ["v1", "status", "--guarded"] C.Disabled
         setEnv "MCMONAD_WORKSPACE_CONTROL" "1"
         replayMain "control" replay
+        replayMain "guarded control" checkRevisions
         replayMain "moving a popup between displays" replayDisplays
 
 -- A model with two tags and the home of just one window. Deliberately
@@ -152,6 +154,51 @@ replay brain = do
         fail ("A shift during the gap in window 12's lifetime should be stale. Got " ++ show reply)
     accepted [] ["shift","12","101","o8","o8"] quiet (elem "hide-windows")
     putStrLn "Workspace replay passed with two windows, stale selectors, placement notices and a closed window."
+
+-- A workspace round trip can restore the entire observation. The older
+-- selection must still lose, even when all three source fields match.
+checkRevisions :: Brain -> IO ()
+checkRevisions brain = do
+    void (startEmpty brain)
+    event brain "window-created" ["windowId" .= (11::Int), "pid" .= (101::Int), "frame" .= screenFrame]
+    void (through brain ((== Just "set-overlay-state") . cmd))
+    let first = "12345678-1234-4234-8234-123456789021"
+        later = "12345678-1234-4234-8234-123456789022"
+        status = ["v1","status","--guarded"]
+        view tag = ["v1","view",tag,"--if-current",first]
+        move = ["v1","shift","11","101","1","o8"]
+        guarded = move ++ ["--if-current",first]
+        readAt ident wanted = do
+            submit brain (T.pack ident) [] status 0
+            result <- receive brain (T.pack ident)
+            case result of
+                (C.Guarded r s, [], Nothing, Nothing)
+                    | show r == wanted, Right request <- C.parseRequest status
+                    , C.confirmsReply request (C.Guarded r s)
+                    , not (C.confirmsReply request (C.Confirmed s)) -> pure ()
+                _ -> fail "Guarded status must return a live revision without effects."
+        accepted args = do
+            (reply, _, _, _) <- call brain [] args 0
+            case C.parseRequest args of
+                Right request | C.requestArgs request == args, C.confirmsReply request reply -> pure ()
+                _ -> fail "A current guarded command did not confirm the selected change."
+    reject brain guarded C.StaleRevision
+    reject brain (move ++ ["--if-current"]) C.InvalidRequest
+    reject brain (move ++ ["--if-current","bad"]) C.InvalidRequest
+    readAt first first
+    readAt later first
+    accepted (view "1")
+    event brain "menu-view-workspace" ["tag" .= ("o8"::T.Text)]
+    void (through brain ((== Just "reveal") . cmd))
+    event brain "menu-view-workspace" ["tag" .= ("1"::T.Text)]
+    void (through brain ((== Just "reveal") . cmd))
+    reject brain guarded C.StaleRevision
+    reject brain (view "o8") C.StaleRevision
+    let fresh = "12345678-1234-4234-8234-123456789023"
+    readAt fresh fresh
+    accepted (move ++ ["--if-current", fresh])
+    accepted ["v1","shift","11","101","o8","1"]
+    reject brain (move ++ ["--if-current", fresh]) C.StaleRevision
 
 -- Leave the original acknowledgement unread, as when the Swift wait expires.
 -- Even a second caller using the original selection must not move it twice.

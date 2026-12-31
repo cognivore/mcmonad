@@ -4,6 +4,36 @@ import Foundation
 import Testing
 
 enum AXWindowChecks {
+    @MainActor @Test static func enrollingAppsReportsOnlyTheFrontmostWindow() {
+        let owners = (1...36).map(pid_t.init)
+        for order in [owners, owners.reversed()] {
+            var reads = [pid_t]()
+            let reports = order.compactMap { pid in
+                AXFocusTracker.initialFocus(pid, frontmost: { 17 }) {
+                    reads.append(pid)
+                    return UInt32(pid + 100)
+                }
+            }
+            #expect(reads == [17])
+            #expect(reports == [117])
+        }
+    }
+
+    @MainActor @Test static func enrollmentDiscardsAMissingOrSupersededFocus() {
+        let missing = AXFocusTracker.initialFocus(3, frontmost: { nil }) {
+            Issue.record("An app without the keyboard must not be queried for initial focus")
+            return 5
+        }
+        #expect(missing == nil)
+        #expect(AXFocusTracker.initialFocus(3, frontmost: { 3 }, read: { nil }) == nil)
+        var active: pid_t = 3
+        let stale = AXFocusTracker.initialFocus(3, frontmost: { active }) {
+            active = 4
+            return 5
+        }
+        #expect(stale == nil)
+    }
+
     @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {
         var point = CGPoint(x: -12.5, y: 9), size = CGSize(width: 8, height: 0)
         var error = AXError.cannotComplete

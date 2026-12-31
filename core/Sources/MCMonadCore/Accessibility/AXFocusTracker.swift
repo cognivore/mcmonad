@@ -54,16 +54,17 @@ final class AXFocusTracker {
         observers[pid] = observer
         Self.logger.debug("Tracking AX focus for pid \(pid)")
 
-        // Subscribing to kAXFocusedWindowChangedNotification only delivers
-        // *changes*, not the current state. Query the focused window now so
-        // apps that were already focused when we started tracking — e.g. the
-        // active window at mcmonad-core launch, or a browser whose first
-        // window was opened before we registered the observer — get a
-        // focusedWindowChanged event immediately. Without this, focus inside
-        // such apps would stay wrong until the user clicks again.
-        if let wid = WindowFocus.focusedWindow(of: appElement)?.id {
+        // The observer only sends changes. A background app can remember a
+        // focused window of its own while another app has the keyboard.
+        if let wid = Self.initialFocus(pid, frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+                                       read: { WindowFocus.focusedWindow(of: appElement)?.id }) {
             onFocusedWindowChanged?(wid, pid)
         }
+    }
+
+    static func initialFocus(_ pid: pid_t, frontmost: () -> pid_t?, read: () -> UInt32?) -> UInt32? {
+        guard frontmost() == pid, let id = read(), frontmost() == pid else { return nil }
+        return id
     }
 
     func untrackApp(pid: pid_t) {

@@ -378,11 +378,11 @@
     "system": {
       "flake": false,
       "locked": {
-        "lastModified": 1798635929,
-        "narHash": "sha256-OQuKae50Ygru+mA9J+B2rP11wKjAkmf2TnIhjSKko7g=",
+        "lastModified": 1798686973,
+        "narHash": "sha256-qDs1plitxpSYOLV6EEbcI490AaKfdVp0VzphA9yD8Aw=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-system",
-        "rev": "513dafaf51dd19e51b6cea6380a2c9677a69e461",
+        "rev": "27e23681ca389ba9c1bb6e0fbfae2a471014841b",
         "type": "github"
       },
       "original": {

@@ -29,17 +29,15 @@ This knowledge lives in mcmonad-core (Swift).*
 
 **Layer 1: SkyLight (private framework)**
 `/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight` via `dlopen`/`dlsym`.
-The fast path — low-latency window enumeration, bulk moves, event observation.
+Use SkyLight for window enumeration, bounds, Spaces and event observation.
 
 - `SLSMainConnectionID()` — window server connection
 - `SLSWindowQueryWindows` + iterator API — bulk window enumeration with
   `GetWindowID`, `GetPID`, `GetBounds`, `GetLevel`, `GetTags`, `GetAttributes`,
   `GetParentID`
-- Transactional moves: `SLSTransactionCreate` → `SLSTransactionMoveWindowWithGroup`
-  → `SLSTransactionCommit` — atomic batch repositioning
-- `SLSDisableUpdate`/`SLSReenableUpdate` — suppress redraws during batch ops
-- Border windows: `SLSNewWindow` (type=2) + `SLWindowContextCreate` +
-  `SLSSetWindowShape`
+- `SLSDisableUpdate`/`SLSReenableUpdate` suppress redraws during batches.
+  Each move uses Accessibility and can fail independently. Check the
+  observed frame before declaring that the target was reached.
 
 **Layer 2: Accessibility (AXUIElement)**
 Required for metadata, size constraints, and resize operations.

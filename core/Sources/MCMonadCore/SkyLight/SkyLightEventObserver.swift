@@ -43,21 +43,21 @@ final class SkyLightEventObserver {
 
     // MARK: - Lifecycle
 
+    private static let connectionEvents: [CGSEventType] = [
+        .spaceWindowCreated,
+        .spaceWindowDestroyed,
+        .windowMoved,
+        .windowResized,
+        .windowTitleChanged,
+        .frontmostApplicationChanged,
+    ]
+
     func start() {
         guard !isRegistered else { return }
         let skyLight = SkyLight.shared
 
-        let eventsViaConnectionNotify: [CGSEventType] = [
-            .spaceWindowCreated,
-            .spaceWindowDestroyed,
-            .windowMoved,
-            .windowResized,
-            .windowTitleChanged,
-            .frontmostApplicationChanged,
-        ]
-
         var successCount = 0
-        for event in eventsViaConnectionNotify {
+        for event in Self.connectionEvents {
             if skyLight.registerForNotification(
                 event: event,
                 callback: skyLightConnectionCallback,
@@ -97,16 +97,7 @@ final class SkyLightEventObserver {
         let skyLight = SkyLight.shared
 
         if isRegistered {
-            let eventsToUnregister: [CGSEventType] = [
-                .spaceWindowCreated,
-                .spaceWindowDestroyed,
-                .windowMoved,
-                .windowResized,
-                .windowTitleChanged,
-                .frontmostApplicationChanged,
-            ]
-
-            for event in eventsToUnregister {
+            for event in Self.connectionEvents {
                 _ = skyLight.unregisterForNotification(
                     event: event,
                     callback: skyLightConnectionCallback
@@ -207,11 +198,7 @@ private func enqueueEvent(_ event: CGSWindowEvent) {
                 state.orderedEvents.append(event)
             }
 
-        case let .destroyed(windowId, _):
-            clearPendingFrame(windowId: windowId, state: &state)
-            state.orderedEvents.append(event)
-
-        case let .closed(windowId):
+        case let .destroyed(windowId, _), let .closed(windowId):
             clearPendingFrame(windowId: windowId, state: &state)
             state.orderedEvents.append(event)
 
@@ -244,135 +231,62 @@ private func clearPendingFrame(
 
 // MARK: - Raw event decoding
 
-private enum DecodedEvent {
+enum DecodedSkyLightEvent: Equatable {
     case ignored
     case malformed
     case event(CGSWindowEvent)
-}
 
-private func decodeRawEvent(
-    eventType: UInt32,
-    data: UnsafeMutableRawPointer?,
-    length: Int
-) -> DecodedEvent {
-    guard let cgsEvent = CGSEventType(rawValue: eventType) else {
-        return .ignored
-    }
+    static func decode(_ rawType: UInt32, data: UnsafeRawPointer?, length: Int) -> Self {
+        guard let type = CGSEventType(rawValue: rawType) else { return .ignored }
 
-    switch cgsEvent {
-    case .spaceWindowCreated:
-        guard let spaceId = readUInt64(from: data, length: length, offset: 0),
-              let windowId = readUInt32(from: data, length: length, offset: 8)
-        else { return .malformed }
-        return .event(.created(windowId: windowId, spaceId: spaceId))
+        // Borrow native-endian bytes only for this callback. Alignment is unspecified.
+        func read<T: FixedWidthInteger & BitwiseCopyable>(_ field: T.Type, at offset: Int = 0) -> T? {
+            let size = MemoryLayout<T>.size
+            guard let data, offset >= 0, length >= size, offset <= length - size else { return nil }
+            return data.loadUnaligned(fromByteOffset: offset, as: field)
+        }
 
-    case .spaceWindowDestroyed:
-        guard let spaceId = readUInt64(from: data, length: length, offset: 0),
-              let windowId = readUInt32(from: data, length: length, offset: 8)
-        else { return .malformed }
-        return .event(.destroyed(windowId: windowId, spaceId: spaceId))
+        switch type {
+        case .spaceWindowCreated, .spaceWindowDestroyed:
+            guard let spaceId = read(UInt64.self), let windowId = read(UInt32.self, at: 8)
+            else { return .malformed }
+            return .event(type == .spaceWindowCreated
+                ? .created(windowId: windowId, spaceId: spaceId)
+                : .destroyed(windowId: windowId, spaceId: spaceId))
 
-    case .windowClosed:
-        guard let windowId = readUInt32(from: data, length: length, offset: 0)
-        else { return .malformed }
-        return .event(.closed(windowId: windowId))
+        case .windowClosed:
+            guard let windowId = read(UInt32.self) else { return .malformed }
+            return .event(.closed(windowId: windowId))
 
-    case .windowMoved, .windowResized:
-        guard let windowId = readUInt32(from: data, length: length, offset: 0)
-        else { return .malformed }
-        return .event(.frameChanged(windowId: windowId))
+        case .windowMoved, .windowResized:
+            guard let windowId = read(UInt32.self) else { return .malformed }
+            return .event(.frameChanged(windowId: windowId))
 
-    case .frontmostApplicationChanged:
-        guard let pid = readInt32(from: data, length: length, offset: 0)
-        else { return .malformed }
-        FocusLog.emit(source: .skylightFrontmost, pid: pid)
-        return .event(.frontAppChanged(pid: pid))
+        case .frontmostApplicationChanged:
+            guard let pid = read(Int32.self) else { return .malformed }
+            return .event(.frontAppChanged(pid: pid))
 
-    case .windowTitleChanged:
-        guard let windowId = readUInt32(from: data, length: length, offset: 0)
-        else { return .malformed }
-        return .event(.titleChanged(windowId: windowId))
+        case .windowTitleChanged:
+            guard let windowId = read(UInt32.self) else { return .malformed }
+            return .event(.titleChanged(windowId: windowId))
 
-    default:
-        return .ignored
+        case .all:
+            return .ignored
+        }
     }
 }
 
 private func handleRawEvent(
     eventType: UInt32,
-    data: UnsafeMutableRawPointer?,
+    data: UnsafeRawPointer?,
     length: Int
 ) {
-    switch decodeRawEvent(eventType: eventType, data: data, length: length) {
-    case .ignored:
-        return
-    case .malformed:
-        return
-    case let .event(event):
-        enqueueEvent(event)
+    guard case let .event(event) = DecodedSkyLightEvent.decode(eventType, data: data, length: length)
+    else { return }
+    if case let .frontAppChanged(pid) = event {
+        FocusLog.emit(source: .skylightFrontmost, pid: pid)
     }
-}
-
-// MARK: - Safe memory reads
-
-private func readUInt32(
-    from data: UnsafeMutableRawPointer?,
-    length: Int,
-    offset: Int
-) -> UInt32? {
-    guard let data else { return nil }
-    let size = MemoryLayout<UInt32>.size
-    guard length >= offset + size else { return nil }
-    var value: UInt32 = 0
-    withUnsafeMutableBytes(of: &value) { dest in
-        dest.copyBytes(
-            from: UnsafeRawBufferPointer(
-                start: UnsafeRawPointer(data).advanced(by: offset),
-                count: size
-            )
-        )
-    }
-    return value
-}
-
-private func readUInt64(
-    from data: UnsafeMutableRawPointer?,
-    length: Int,
-    offset: Int
-) -> UInt64? {
-    guard let data else { return nil }
-    let size = MemoryLayout<UInt64>.size
-    guard length >= offset + size else { return nil }
-    var value: UInt64 = 0
-    withUnsafeMutableBytes(of: &value) { dest in
-        dest.copyBytes(
-            from: UnsafeRawBufferPointer(
-                start: UnsafeRawPointer(data).advanced(by: offset),
-                count: size
-            )
-        )
-    }
-    return value
-}
-
-private func readInt32(
-    from data: UnsafeMutableRawPointer?,
-    length: Int,
-    offset: Int
-) -> Int32? {
-    guard let data else { return nil }
-    let size = MemoryLayout<Int32>.size
-    guard length >= offset + size else { return nil }
-    var value: Int32 = 0
-    withUnsafeMutableBytes(of: &value) { dest in
-        dest.copyBytes(
-            from: UnsafeRawBufferPointer(
-                start: UnsafeRawPointer(data).advanced(by: offset),
-                count: size
-            )
-        )
-    }
-    return value
+    enqueueEvent(event)
 }
 
 // MARK: - C callbacks (free functions, called on arbitrary threads)

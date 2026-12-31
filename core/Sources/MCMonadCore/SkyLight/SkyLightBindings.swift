@@ -1,14 +1,5 @@
-import MCLog
 import CoreGraphics
 import Foundation
-import os
-
-// MARK: - Window ordering constants
-
-enum SkyLightWindowOrder: Int32, Sendable {
-    case above = 0
-    case below = -1
-}
 
 // MARK: - SkyLight event type enum
 
@@ -43,17 +34,11 @@ struct WindowSnapshot: Equatable, Sendable {
 final class SkyLight: @unchecked Sendable {
     static let shared = SkyLight()
 
-    private static let logger = Logger(
-        subsystem: "com.mcmonad.core",
-        category: "SkyLight"
-    )
-
     // MARK: - Function pointer typedefs
 
     private typealias MainConnectionIDFunc = @convention(c) () -> Int32
     private typealias WindowQueryWindowsFunc = @convention(c) (Int32, CFArray, UInt32) -> CFTypeRef?
     private typealias WindowQueryResultCopyWindowsFunc = @convention(c) (CFTypeRef) -> CFTypeRef?
-    private typealias WindowIteratorGetCountFunc = @convention(c) (CFTypeRef) -> Int32
     private typealias WindowIteratorAdvanceFunc = @convention(c) (CFTypeRef) -> Bool
     private typealias WindowIteratorGetBoundsFunc = @convention(c) (CFTypeRef) -> CGRect
     private typealias WindowIteratorGetWindowIDFunc = @convention(c) (CFTypeRef) -> UInt32
@@ -62,13 +47,8 @@ final class SkyLight: @unchecked Sendable {
     private typealias WindowIteratorGetTagsFunc = @convention(c) (CFTypeRef) -> UInt64
     private typealias WindowIteratorGetAttributesFunc = @convention(c) (CFTypeRef) -> UInt32
     private typealias WindowIteratorGetParentIDFunc = @convention(c) (CFTypeRef) -> UInt32
-    private typealias TransactionCreateFunc = @convention(c) (Int32) -> CFTypeRef?
-    private typealias TransactionCommitFunc = @convention(c) (CFTypeRef, Int32) -> CGError
-    private typealias TransactionOrderWindowFunc = @convention(c) (CFTypeRef, UInt32, Int32, UInt32) -> Void
-    private typealias TransactionMoveWindowWithGroupFunc = @convention(c) (CFTypeRef, UInt32, CGPoint) -> CGError
     private typealias DisableUpdateFunc = @convention(c) (Int32) -> Void
     private typealias ReenableUpdateFunc = @convention(c) (Int32) -> Void
-    private typealias MoveWindowFunc = @convention(c) (Int32, UInt32, UnsafePointer<CGPoint>) -> CGError
     private typealias GetWindowBoundsFunc = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> CGError
     private typealias CopyManagedDisplaySpacesFunc = @convention(c) (Int32) -> Unmanaged<CFArray>?
     private typealias SpaceGetTypeFunc = @convention(c) (Int32, UInt64) -> Int32
@@ -126,11 +106,7 @@ final class SkyLight: @unchecked Sendable {
     private let _mainConnectionID: MainConnectionIDFunc
     private let _windowQueryWindows: WindowQueryWindowsFunc
     private let _windowQueryResultCopyWindows: WindowQueryResultCopyWindowsFunc
-    private let _windowIteratorGetCount: WindowIteratorGetCountFunc
     private let _windowIteratorAdvance: WindowIteratorAdvanceFunc
-    private let _transactionCreate: TransactionCreateFunc
-    private let _transactionCommit: TransactionCommitFunc
-    private let _transactionOrderWindow: TransactionOrderWindowFunc
     private let _disableUpdate: DisableUpdateFunc
     private let _reenableUpdate: ReenableUpdateFunc
 
@@ -143,9 +119,7 @@ final class SkyLight: @unchecked Sendable {
     private let _windowIteratorGetAttributes: WindowIteratorGetAttributesFunc
     private let _windowIteratorGetParentID: WindowIteratorGetParentIDFunc
 
-    // Movement — required (can't tile without moving windows)
-    private let _transactionMoveWindowWithGroup: TransactionMoveWindowWithGroupFunc
-    private let _moveWindow: MoveWindowFunc
+    // Window bounds
     private let _getWindowBounds: GetWindowBoundsFunc
 
     // Spaces — required (can't tell a window that moved from one that died)
@@ -204,11 +178,7 @@ final class SkyLight: @unchecked Sendable {
         let r01 = required("SLSMainConnectionID", as: MainConnectionIDFunc.self)
         let r02 = required("SLSWindowQueryWindows", as: WindowQueryWindowsFunc.self)
         let r03 = required("SLSWindowQueryResultCopyWindows", as: WindowQueryResultCopyWindowsFunc.self)
-        let r04 = required("SLSWindowIteratorGetCount", as: WindowIteratorGetCountFunc.self)
         let r05 = required("SLSWindowIteratorAdvance", as: WindowIteratorAdvanceFunc.self)
-        let r06 = required("SLSTransactionCreate", as: TransactionCreateFunc.self)
-        let r07 = required("SLSTransactionCommit", as: TransactionCommitFunc.self)
-        let r08 = required("SLSTransactionOrderWindow", as: TransactionOrderWindowFunc.self)
         let r09 = required("SLSDisableUpdate", as: DisableUpdateFunc.self)
         let r10 = required("SLSReenableUpdate", as: ReenableUpdateFunc.self)
 
@@ -221,9 +191,7 @@ final class SkyLight: @unchecked Sendable {
         let r16 = required("SLSWindowIteratorGetAttributes", as: WindowIteratorGetAttributesFunc.self)
         let r17 = required("SLSWindowIteratorGetParentID", as: WindowIteratorGetParentIDFunc.self)
 
-        // Movement — all required
-        let r18 = required("SLSTransactionMoveWindowWithGroup", as: TransactionMoveWindowWithGroupFunc.self)
-        let r19 = required("SLSMoveWindow", as: MoveWindowFunc.self)
+        // Window bounds
         let r20 = required("SLSGetWindowBounds", as: GetWindowBoundsFunc.self)
 
         // Notifications — all required (unregister has alternate names on some macOS versions)
@@ -248,24 +216,19 @@ final class SkyLight: @unchecked Sendable {
             fatalError("SkyLight missing required symbols: \(missing.joined(separator: ", "))")
         }
 
-        guard let r01, let r02, let r03, let r04, let r05,
-              let r06, let r07, let r08, let r09, let r10,
-              let r11, let r12, let r13, let r14, let r15, let r16, let r17,
-              let r18, let r19, let r20,
+        guard let r01, let r02, let r03, let r05, let r09, let r10,
+              let r11, let r12, let r13, let r14, let r15, let r16, let r17, let r20,
               let r21, let r22, let r23, let r24, let r25, let r26, let r27, let r28
         else { fatalError("SkyLight symbol resolution failed") }
 
         _mainConnectionID = r01;  _windowQueryWindows = r02
         _windowQueryResultCopyWindows = r03
-        _windowIteratorGetCount = r04;  _windowIteratorAdvance = r05
-        _transactionCreate = r06;  _transactionCommit = r07
-        _transactionOrderWindow = r08
+        _windowIteratorAdvance = r05
         _disableUpdate = r09;  _reenableUpdate = r10
         _windowIteratorGetBounds = r11;  _windowIteratorGetWindowID = r12
         _windowIteratorGetPID = r13;  _windowIteratorGetLevel = r14
         _windowIteratorGetTags = r15;  _windowIteratorGetAttributes = r16
         _windowIteratorGetParentID = r17
-        _transactionMoveWindowWithGroup = r18;  _moveWindow = r19
         _getWindowBounds = r20
         _registerConnectionNotifyProc = r21
         _unregisterConnectionNotifyProc = r22
@@ -296,10 +259,6 @@ final class SkyLight: @unchecked Sendable {
     }
 
     // MARK: Iterator
-
-    func iteratorGetCount(_ iterator: CFTypeRef) -> Int32 {
-        _windowIteratorGetCount(iterator)
-    }
 
     func iteratorAdvance(_ iterator: CFTypeRef) -> Bool {
         _windowIteratorAdvance(iterator)
@@ -333,41 +292,7 @@ final class SkyLight: @unchecked Sendable {
         _windowIteratorGetParentID(iterator)
     }
 
-    // MARK: Transactions
-
-    func transactionCreate(_ cid: Int32) -> CFTypeRef? {
-        _transactionCreate(cid)
-    }
-
-    func transactionCommit(_ transaction: CFTypeRef, flags: Int32 = 0) -> CGError {
-        _transactionCommit(transaction, flags)
-    }
-
-    func transactionOrderWindow(
-        _ transaction: CFTypeRef,
-        windowId: UInt32,
-        order: Int32,
-        relativeTo: UInt32
-    ) {
-        _transactionOrderWindow(transaction, windowId, order, relativeTo)
-    }
-
-    func transactionMoveWindowWithGroup(
-        _ transaction: CFTypeRef,
-        windowId: UInt32,
-        point: CGPoint
-    ) -> CGError {
-        _transactionMoveWindowWithGroup(transaction, windowId, point)
-    }
-
-    // MARK: Direct window operations
-
-    func moveWindow(_ wid: UInt32, to point: CGPoint) -> Bool {
-        let cid = getMainConnectionID()
-        guard cid != 0 else { return false }
-        var pt = point
-        return _moveWindow(cid, wid, &pt) == .success
-    }
+    // MARK: Window bounds
 
     func getWindowBounds(_ wid: UInt32) -> CGRect? {
         let cid = getMainConnectionID()
@@ -421,45 +346,6 @@ final class SkyLight: @unchecked Sendable {
 
     func reenableUpdate() {
         _reenableUpdate(getMainConnectionID())
-    }
-
-    // MARK: Window ordering
-
-    /// Orders one of this process's own windows (overlays, borders). It
-    /// cannot order another application's window: the transaction is
-    /// accepted and nothing moves. Those are raised with AXRaise.
-
-    func orderWindow(
-        _ wid: UInt32,
-        relativeTo targetWid: UInt32,
-        order: SkyLightWindowOrder = .above
-    ) {
-        let cid = getMainConnectionID()
-        guard let transaction = _transactionCreate(cid) else {
-            Self.logger.error("Failed to create SkyLight transaction for orderWindow")
-            return
-        }
-        defer { releaseCF(transaction) }
-        _transactionOrderWindow(transaction, wid, order.rawValue, targetWid)
-        _ = _transactionCommit(transaction, 0)
-    }
-
-    // MARK: Batch operations
-
-    func batchMoveWindows(_ positions: [(windowId: UInt32, origin: CGPoint)]) {
-        let cid = getMainConnectionID()
-        guard let transaction = _transactionCreate(cid) else {
-            Self.logger.error("Failed to create SkyLight transaction for batchMoveWindows")
-            return
-        }
-        defer { releaseCF(transaction) }
-
-        for (wid, origin) in positions {
-            let err = _transactionMoveWindowWithGroup(transaction, wid, origin)
-            logStderr("SKYLIGHT: batchMove wid=\(wid) to=(\(origin.x),\(origin.y)) err=\(err.rawValue)\n")
-        }
-        let commitErr = _transactionCommit(transaction, 0)
-        logStderr("SKYLIGHT: batchCommit err=\(commitErr.rawValue)\n")
     }
 
     // MARK: Window title (via CGWindowListCopyWindowInfo)

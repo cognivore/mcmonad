@@ -7,6 +7,7 @@ module Main where
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, unless)
 import Data.Aeson
+import qualified Data.Aeson.KeyMap as Keys
 import Data.Aeson.Types (parseMaybe)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
@@ -29,6 +30,7 @@ instance LayoutClass Custom WindowRef where
         3 -> repeat (w, narrow)
         4 -> [(w, error "The user layout did not compute its frame.")]
         5 -> [(w, area { rect_w = 0/0 })]
+        7 -> []
         _ -> [(w, narrow)]
       where
         w = W.focus stack
@@ -104,6 +106,18 @@ replay brain = do
     readback 6 42 target target
     readback 6 42 target wrong
     resends 1
+    -- An empty layout is legal even when the arriving tile has focus.
+    -- No command can ask the daemon to bring a parked window back.
+    event brain "window-created"
+        ["windowId" .= (7 :: Int), "pid" .= (42 :: Int), "frame" .= screenFrame]
+    empty <- through brain ((== Just "set-overlay-state") . command)
+    unless (mapMaybe command empty == ["hide-windows", "set-workspace-indicator", "set-overlay-state"]) $
+        fail ("An empty layout should only park its tiles. Got " ++ show (mapMaybe command empty))
+    forM_ ["r1", "1" :: Text] $ \tag -> do
+        event brain "menu-view-workspace" ["tag" .= tag]
+        changed <- through brain ((== Just "reveal") . command)
+        unless (all (not . Keys.member "windowId") changed) $
+            fail ("Workspace " ++ show tag ++ " tried to reveal a window its layout omitted.")
     event brain "hotkey-pressed" ["hotkeyId" .= (1 :: Int)]
     _ <- through brain ((== Just "query-focused-window") . command)
     putStrLn "Layout contract passed. Stopping the brain during a hotkey action."

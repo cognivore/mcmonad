@@ -37,8 +37,9 @@ replay brain = do
             case [n | Query n <- replies] of
                 [n] -> pure n
                 _ -> fail "Expected one focus request"
-        answer = query >>= \n -> ev "focused-window-query-response"
+        reply n = ev "focused-window-query-response"
             ["id" .= n, "windowId" .= (11::Int), "pid" .= (101::Int)]
+        answer = query >>= reply
         overlay = Cmd "set-overlay-state"
         quiet = do
             ev "menu-toggle-debug" []
@@ -69,6 +70,23 @@ replay brain = do
         fail ("Closing 13 should focus survivor 12 on r1. Observed " ++ show effects)
     threadDelay 300000
     quiet
+
+    -- A click on the current survivor and a round trip between workspaces
+    -- both leave the original tag and stack focus when the reply arrives.
+    let holdAcross :: IO () -> IO ()
+        holdAcross newer = do
+            ev "user-mouse-down" []
+            focusEvent "focused-window-changed"
+            stale <- query
+            newer
+            reply stale
+            quiet
+    holdAcross (ev "user-mouse-down" [])
+    holdAcross $ do
+        ev "menu-view-workspace" ["tag" .= ("1"::Text)]
+        wait (Reveal (Just 11))
+        ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
+        wait (Reveal (Just 12))
 
     -- With the same two surviving windows, a deliberate app switch should
     -- still reach 11, even though 12 belongs to the same process on r1.

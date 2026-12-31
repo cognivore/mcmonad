@@ -1,7 +1,7 @@
 -- | Interpret the kernel's display plans. Every relayout, including repairs
 -- and layout messages, goes through the same checked transition.
 module MCMonad.Runtime.Display
-    ( windows, reassertHiddenWindows, repairFrame
+    ( windows, initialLayout, reassertHiddenWindows, repairFrame, supersedeFocus
     , sendMessage, sendMessageWithNoRefresh
     ) where
 
@@ -26,12 +26,17 @@ import MCMonad.Runtime.StateFile (maybeSaveState)
 -- | Apply one edit, then interpret a complete display plan. The user's
 -- layout sees the new workspace and any sticky moves before it runs.
 windows :: (WindowSet -> WindowSet) -> M ()
-windows = syncWindows Nothing
+windows edit = syncWindows Nothing (K.transition edit)
+
+initialLayout :: M ()
+initialLayout = syncWindows Nothing K.initialLayout
 
 -- A repair can repeat one in-flight native move. Other native windows keep
 -- the positions and sizes chosen by their applications.
-syncWindows :: Maybe (WindowRef, Rectangle) -> (WindowSet -> WindowSet) -> M ()
-syncWindows retry edit = do
+syncWindows :: Maybe (WindowRef, Rectangle)
+            -> (K.Snapshot (Layout WindowRef) -> Either K.Problem (K.Transition (Layout WindowRef)))
+            -> M ()
+syncWindows retry prepare = do
     moving <- gets movingNatives
     before <- gets $ \s -> K.Snapshot
         { K.desktop = windowset s
@@ -40,7 +45,7 @@ syncWindows retry edit = do
         , K.native = nativeFloats s
         , K.pending = M.keysSet (pendingRestore s)
         }
-    change <- case K.transition edit before of
+    change <- case prepare before of
         Left problem -> io $ do
             let rejected = RejectedEdit problem
             logTS (displayException rejected)
@@ -91,7 +96,7 @@ applyPlan plan = withConnection $ \conn -> do
     let send = io . sendCommand conn
         frames = K.assignments (K.frames plan)
         ws = K.result plan
-        target = W.peek ws
+        target = K.visibleFocus ws (K.visible plan)
     debug <- io (isJust <$> lookupEnv "MCMONAD_DEBUG")
     when debug $ io $ do
         logTS $ "WINDOWS: visible=" ++ show (S.size (K.visible plan))
@@ -107,9 +112,8 @@ applyPlan plan = withConnection $ \conn -> do
     forM_ (K.focus plan) $ \w -> send (FocusWindow (wrWindowId w) (wrPid w))
 
     now <- io getCurrentTime
-    when (K.movedFocus plan) $
-        modify $ \s -> s { pendingWorkspaceFocus = Nothing, emptyWorkspaceGuardUntil = Nothing }
-    when (isNothing target) $
+    when (K.movedFocus plan) (modify supersedeFocus)
+    when (isNothing (W.peek ws)) $
         modify $ \s -> s { emptyWorkspaceGuardUntil = Just (armEmptyWorkspaceGuard now) }
     modify $ \s -> s
         { windowRects = K.positions plan
@@ -123,13 +127,20 @@ applyPlan plan = withConnection $ \conn -> do
     warp <- gets warpOnSwitch
     when warp $ forM_ (K.warp plan) (send . uncurry WarpMouse)
 
+-- | Cancel both a scheduled workspace check and any check already sent.
+-- Explicit user queries (such as close) keep their own tickets.
+supersedeFocus :: MState -> MState
+supersedeFocus s = s { pendingWorkspaceFocus = Nothing, emptyWorkspaceGuardUntil = Nothing
+                     , focusEpoch = focusEpoch s + 1 }
+
 -- | Space transitions can silently unpark every hidden window. Reassert
 -- the whole hidden set on the next signal. Swift skips unchanged AX writes.
 reassertHiddenWindows :: M ()
 reassertHiddenWindows = do
     ws <- gets windowset
     stickySet <- gets sticky
-    let toHide = K.hiddenWindows stickySet ws
+    shown <- gets mapped
+    let toHide = K.hiddenWindows stickySet ws ++ filter (`S.notMember` shown) (visibleScreenWindows ws)
     unless (null toHide) $ do
         conn <- asks connection
         io $ sendCommand conn (HideWindows toHide)
@@ -157,7 +168,7 @@ repairFrame wid pid want actual = do
                 io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
                 let next = FrameRepair pid want (attempts + 1)
                 modify $ \s -> s { frameRepairs = M.insert wid next (frameRepairs s) }
-                syncWindows (Just (wr, want)) id
+                syncWindows (Just (wr, want)) (K.transition id)
 
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.
 toFrameAssignment :: (WindowRef, Rectangle) -> FrameAssignment

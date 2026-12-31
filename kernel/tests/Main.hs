@@ -98,8 +98,6 @@ edge old@(State prev shown away) new@(State tag here hidden) = do
         goal = fst <$> selected here
         changed = goal /= (fst <$> selected shown)
         added = [(w,k) | (w,k) <- slots here, w `notElem` before]
-        raised = if null added then [] else
-            [w | (w,Tile) <- added] ++ [w | (w,k) <- slots here, k /= Tile]
         tiles = [w | (w,Tile) <- slots here]
         chosen = case selected here of
             Just (w,Tile) -> Just w
@@ -127,7 +125,13 @@ edge old@(State prev shown away) new@(State tag here hidden) = do
                 All -> tiles
                 Full -> maybe [] pure chosen
             placed = [(w,screen) | w <- drawn] ++ [(w,floating) | w <- floated]
-            parked = (if sort before /= sort now then elsewhere else [])
+            presented = [w | (w,k) <- slots here, k /= Tile || w `elem` drawn]
+            arriving = [(w,k) | (w,k) <- added, w `elem` presented]
+            raised = if null arriving then [] else
+                [w | (w,Tile) <- arriving] ++ [w | (w,k) <- slots here, k /= Tile]
+            sweep = sort before /= sort now || sort before /= sort presented
+                 || any (`notElem` map fst (slots away)) elsewhere
+            parked = (if sweep then elsewhere else [])
                   ++ [w | w <- tiles, w `notElem` drawn]
             check field = context ++ " / " ++ show policy ++ " / " ++ field
         expect (check "layout inputs") calls actualCalls
@@ -140,7 +144,7 @@ edge old@(State prev shown away) new@(State tag here hidden) = do
         expect (check "focus") (if changed || not (null raised) then goal else Nothing) (K.focus plan)
         expect (check "focus guard") (moved || changed) (K.movedFocus plan)
         expect (check "warp") pointer (K.warp plan)
-        expect (check "visible") (S.fromList now) (K.visible plan)
+        expect (check "visible") (S.fromList presented) (K.visible plan)
         expect (check "settling") (S.fromList (now ++ elsewhere)) (K.settling plan)
 
 
@@ -183,7 +187,13 @@ layouts = do
             expect (checkResult "per-screen state")
                 [("A",if legal then 1 else 0),("B",2),("C",0)] versions
             expect (checkResult "fault locality") [S 0 | not legal] (map fst (K.rejected plan))
-            expect (checkResult "omissions") [w | w <- [a,b], w `notElem` map fst expected] (K.park plan)
+            let omitted = [w | w <- [a,b], w `notElem` map fst expected]
+            expect (checkResult "omissions") ([e | not (null omitted)] ++ omitted) (K.park plan)
+            expect (checkResult "visible") (S.fromList (c:d:map fst expected)) (K.visible plan)
+            again <- accept witness (K.transition id snapshot { K.mapped = K.visible plan })
+            let repeated = runIdentity (K.project reply again)
+            expect (checkResult "no extra hidden sweep on replay") omitted (K.park repeated)
+            expect (checkResult "no extra raises on replay") [] (K.raise repeated)
     expect "Number of finite layout replies" 820 (length answers)
     forM_ answers $ \xs -> do
         let legal = xs `elem` [[],[x],[y],[x,y],[y,x]]
@@ -246,7 +256,8 @@ policies = do
     focused <- step "Another display" (W.view "B") pinned
     expect "Sticky stays on a visible display" (Just "A") (W.findTag c (K.result focused))
     expect "Pointer uses the left display's origin" (Just (-390,300)) (K.warp focused)
-    startup <- step "Restored state" id snapshot { K.mapped = S.empty }
+    restored <- accept "Restored state" (K.initialLayout snapshot)
+    let startup = runIdentity (K.project draw restored)
     expect "First pass parks restored hidden windows" [e] (K.park startup)
     expect "First pass does not steal focus" [] (K.raise startup)
     let live = snapshot { K.native = M.singleton c native }

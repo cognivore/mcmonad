@@ -364,6 +364,7 @@ data WorkspaceFocusCheck = WorkspaceFocusCheck
 data MState = MState
     { windowset         :: !WindowSet
     , mapped            :: !(Set WindowRef)
+      -- ^ Windows presented by the last layout, excluding omitted tiles.
     , learnedAffinity   :: !(Map.Map String ScreenId)
     , inputMode         :: !String
       -- ^ Current input mode (\"default\", \"resize\", etc.).
@@ -463,21 +464,15 @@ data MState = MState
       -- 'timers' so ids never repeat across a restart — the daemon's
       -- fired-id guard relies on uniqueness.
     , focusIntent      :: !(Maybe FocusIntent)
-      -- ^ The window 'MCMonad.Operations.windows' most-recently told
-      -- macOS to focus. While set, mcmonad's StackSet is the source of
-      -- truth for focus: AX\/NSWorkspace events that match this target
-      -- are confirmations (no-op), events for a different window of
-      -- the same app are intra-app focus changes (accepted and clear
-      -- the intent), and any other divergent event triggers a re-issue
-      -- of 'FocusWindow' to push macOS back to the target. A bounded
-      -- countdown on 're-issues remaining' prevents the algorithm from
-      -- looping forever in a pathological case and lets user-initiated
-      -- focus changes from outside mcmonad eventually take effect.
-      -- See the 'FocusIntent' note at the end of this module.
+      -- ^ Suppress echoes of the presented target and briefly suppress
+      -- observations of other windows still settling after a layout.
     , pendingFocusQueries :: !(Queries (WindowRef -> M ()))
       -- ^ Outstanding native focus observations. Each continuation only
       -- accepts a reply to its own request on this connection.
     , pendingWorkspaceFocus :: !(Maybe WorkspaceFocusCheck)
+    , focusEpoch :: !Integer
+      -- ^ A click or focus change supersedes earlier native observations,
+      -- even if the same window on the same workspace has focus again.
     , suppressFrontAppUntil :: !(Maybe UTCTime)
       -- ^ Native focus notifications and replies can repeat after the
       -- focused window closes. A physical click clears this deadline.

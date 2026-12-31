@@ -12,6 +12,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.IPC (Command(..), ScreenInfo(..), sendCommand)
+import MCMonad.Kernel (visibleFocus)
 import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
 import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
 import qualified MCMonad.Runtime.Queries as Queries
@@ -29,7 +30,8 @@ kill = queryFocusedWindow $ \w -> do
         when (W.peek ws == Just w) $ do
             now <- io getCurrentTime
             modify $ \s -> s { suppressFrontAppUntil = Just (armKillChurnSuppression now) }
-        forM_ (W.peek (W.delete w ws)) setFocus
+        shown <- gets mapped
+        forM_ (visibleFocus (W.delete w ws) shown) setFocus
     send (CloseWindow (wrWindowId w) (wrPid w))
 
 -- | Ask for native focus, including windows outside the managed set.
@@ -66,8 +68,10 @@ revealing action = do
     let place ws = (W.currentTag ws, W.peek ws)
     before <- gets (place . windowset)
     action
-    after <- gets (place . windowset)
-    when (after /= before) $ send (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> snd after))
+    after <- gets windowset
+    when (place after /= before) $ do
+        target <- gets (visibleFocus after . mapped)
+        send (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> target))
 
 screenWorkspace :: ScreenId -> M (Maybe String)
 screenWorkspace sc = gets (W.lookupWorkspace sc . windowset)

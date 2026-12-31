@@ -121,6 +121,7 @@ prepare profile cfg = case tags of
                 , focusIntent = Nothing
                 , pendingFocusQueries = queries
                 , pendingWorkspaceFocus = Nothing
+                , focusEpoch = 0
                 , suppressFrontAppUntil = Nothing
                 , emptyWorkspaceGuardUntil = Nothing
                 , unmanagedOrigin = Map.empty

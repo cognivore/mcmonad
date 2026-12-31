@@ -23,7 +23,8 @@ import MCMonad.Core
 import MCMonad.Kernel.Focus (confirmedFocusTarget, onHiddenWorkspace)
 import MCMonad.Runtime.Events (eventLoop, handleEvent, pairBurst)
 import MCMonad.IPC
-import MCMonad.Runtime.Operations
+import MCMonad.Runtime.Display (initialLayout)
+import MCMonad.Runtime.Lifecycle (manageSilent)
 import MCMonad.Runtime.Profile (Profile(..))
 import qualified MCMonad.Runtime.Restore as Restore
 import MCMonad.Runtime.StateFile (flushSnapshot)
@@ -107,7 +108,7 @@ runConnected profile extensions cfg initialize conn = do
             _ <- installHandler sigINT  (Catch stopOnSignal) Nothing
             void $ runM mconf mst0 $ do
                 mapM_ (\wi -> manageSilent wi (manageHook cfg)) unmatchedLives
-                windows id
+                initialLayout
                 startup extensions
                 userCodeDef () (startupHook cfg)
                 let dispatch = handleEvent (onEvent extensions) debug cfg hotkeyIdMap

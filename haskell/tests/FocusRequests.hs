@@ -11,7 +11,7 @@ import Data.Aeson.Types (Parser)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Word (Word64)
-import MCMonad (MConfig(..), defaultConfig, io, kill, queryFocusedWindow)
+import MCMonad (Full(..), Layout(..), MConfig(..), defaultConfig, io, kill, queryFocusedWindow)
 import Replay
 
 main :: IO ()
@@ -19,7 +19,8 @@ main = replayWith config "focus requests" replay
   where
     failure = io (fail "Synthetic hook failure")
     config = defaultConfig
-        { mcKeys = const $ Map.fromList
+        { layoutHook = Layout Full
+        , mcKeys = const $ Map.fromList
             [ ((0,0), queryFocusedWindow (const (pure ())) >> failure)
             , ((0,1), kill)
             , ((0,2), queryFocusedWindow (const failure))
@@ -49,12 +50,14 @@ replay brain = do
         expect label wanted = do
             event brain "menu-toggle-debug" []
             batch <- through brain (== Barrier)
-            let actual = [cmd | cmd@Close{} <- batch]
+            let actual = filter (/= Barrier) batch
             unless (actual == wanted) $
                 fail (label ++ " expected " ++ show wanted ++ ", observed " ++ show actual)
 
     aborted <- press 0
     valid <- press 1
+    -- Clicking cancels automatic focus checks, never a requested close.
+    event brain "user-mouse-down" []
     reply aborted 11
     reply valid 12
     expect "A failed hotkey must not redirect the next close" [Close 12 101]
@@ -65,6 +68,12 @@ replay brain = do
     reply next 12
     expect "A failed callback must not consume the following answer" [Close 12 101]
 
+    -- Full has parked 11. Until the close is confirmed it cannot be
+    -- activated as 12's successor.
+    let create wid = event brain "window-created"
+            ["windowId" .= (wid :: Int), "pid" .= (101 :: Int), "frame" .= screenFrame]
+    create 11
+    create 12
     first <- press 1
     second <- press 1
     event brain "focused-window-query-empty" ["id" .= second]

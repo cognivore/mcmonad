@@ -3,14 +3,15 @@
 -- which workspaces are visible, or which application receives focus.
 module MCMonad.Kernel
     ( module MCMonad.Kernel.Types
-    , Snapshot(..), Transition, transition, destination, retainedNative
+    , Snapshot(..), Transition, transition, initialLayout, destination, retainedNative
     , Problem(..), explainProblem
     , LayoutResult, Plan(..), Frames, assignments, project, projectWithMoves
     , LayoutFault(..), explainLayoutFault
-    , hiddenWindows, raiseOrder, windowsToPark, stillNative
+    , hiddenWindows, visibleFocus, raiseOrder, windowsToPark, stillNative
     , canReplace, replaceWindowIdentity, placeManaged
     ) where
 
+import Control.Monad (mfilter)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust, mapMaybe)
@@ -41,6 +42,7 @@ data Snapshot l = Snapshot
 -- window ownership and usable floating frames. Keep the fields private.
 data Transition l = Transition
     { previous :: !(Snapshot l)
+    , previouslyHidden :: Set WindowRef
     , proposed :: !(Desktop l)
     , natives :: !(Map WindowRef Rectangle)
     , floats :: ![Frame]
@@ -73,6 +75,13 @@ explainProblem (InvalidFloat w) =
     "The floating frame for window " ++ show (wrWindowId w)
     ++ " is non-finite or has a negative size. It cannot be applied."
 
+-- | Enumeration restores logical stacks, but no previous parking commands
+-- can be assumed. Even an empty current workspace needs its first sweep.
+initialLayout :: Snapshot l -> Either Problem (Transition l)
+initialLayout before = do
+    change <- transition id before { mapped = S.empty }
+    pure change { previouslyHidden = S.empty }
+
 -- | Check the raw edit before a sticky move can collapse duplicate slots.
 -- W.allWindows removes duplicates, so inspect the raw zippers. On a valid
 -- StackSet, shifting and focusing a sticky window preserve unique ownership.
@@ -85,8 +94,9 @@ transition edit old = do
     mapM_ checkFrame floating
     mapM_ checkFrame (M.toList kept)
     mapM_ checkFrame placements
-    pure (Transition old ws (M.union (M.fromList placements) kept) floating placements)
+    pure (Transition old hidden ws (M.union (M.fromList placements) kept) floating placements)
   where
+    hidden = S.fromList (hiddenWindows (sticky old) (desktop old))
     edited = edit (desktop old)
     ws = followSticky (sticky old) (desktop old) edited
     screens = W.screens ws
@@ -194,13 +204,11 @@ projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.s
     ws = proposed change
     prior = previous change
     old = desktop prior
-    oldVisible = S.fromList (visibleScreenWindows old)
+    oldMembers = S.fromList (visibleScreenWindows old)
     onScreen = visibleScreenWindows ws
-    nowVisible = S.fromList onScreen
-    incoming = filter (`S.notMember` oldVisible) onScreen
+    nowMembers = S.fromList onScreen
     hidden = hiddenWindows (sticky prior) ws
     floating = W.floating ws
-    toRaise = raiseOrder (M.keysSet floating) incoming onScreen
     newFocus = W.peek ws
     changed = newFocus /= W.peek old
     switched = W.currentTag ws /= W.currentTag old
@@ -222,13 +230,13 @@ projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.s
         , positions = known
         , moving = outstanding
         , raise = toRaise
-        , park = windowsToPark (nowVisible /= mapped prior) hidden orphaned
-        , focus = if changed || not (null toRaise) then newFocus else Nothing
+        , park = windowsToPark sweep hidden omitted
+        , focus = if changed || not (null toRaise) then visibleFocus ws shown else Nothing
         , movedFocus = changed || switched
         , warp = if switched || screenChanged
                    then center <$> (newFocus >>= (`M.lookup` known)) else Nothing
-        , visible = nowVisible
-        , settling = S.union nowVisible (S.fromList hidden)
+        , visible = shown
+        , settling = S.union nowMembers (S.fromList hidden)
         , rejected = mapMaybe (\(_, _, issue) -> issue) responses
         }
       where
@@ -243,7 +251,15 @@ projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.s
             [ p | p@(w,_) <- nativeFrames change
             , S.notMember w (mapped prior) || translated p
               || (S.member w inFlight && retry == Just p) ]
-        orphaned = [ w | w <- onScreen, M.notMember w floating, M.notMember w known ]
+        -- A displayed workspace can still have parked tiles (e.g. Full).
+        -- Native floats stay on display even without a new frame write.
+        shown = S.union (M.keysSet known) (S.fromList (map fst (nativeFrames change)))
+        -- A hook can route a new window straight to a hidden workspace.
+        sweep = nowMembers /= oldMembers || shown /= mapped prior
+             || any (`S.notMember` previouslyHidden change) hidden
+        omitted = filter (`S.notMember` shown) onScreen
+        incoming = [w | w <- onScreen, S.notMember w oldMembers, S.member w shown]
+        toRaise = raiseOrder (M.keysSet floating) incoming onScreen
         center (Rectangle x y w h) = (x + w / 2, y + h / 2)
 
 -- | A layout may omit tiles (Full does), but never name a window twice
@@ -260,6 +276,10 @@ checkTiles stack (Just answer@(xs, _)) = go S.empty xs
         | S.member w seen = Left (DuplicateTile w)
         | not (validFrame r) = Left (InvalidTile w)
         | otherwise = go (S.insert w seen) rest
+
+-- | Preserve the logical focus of an omitted tile without activating it.
+visibleFocus :: Desktop l -> Set WindowRef -> Maybe WindowRef
+visibleFocus ws shown = mfilter (`S.member` shown) (W.peek ws)
 
 hiddenWindows :: Set WindowRef -> Desktop l -> [WindowRef]
 hiddenWindows pins ws = [ w | wsp <- W.hidden ws, w <- members wsp, S.notMember w pins ]

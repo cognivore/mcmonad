@@ -15,7 +15,7 @@ import qualified XMonad.StackSet as W
 import MCMonad.Core
 import MCMonad.Kernel.Focus
     ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
-import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
+import MCMonad.Runtime.Display (reassertHiddenWindows, supersedeFocus, windows)
 import MCMonad.Runtime.Navigation (focusWindowAnywhere, queryFocusedWindow)
 import qualified MCMonad.Runtime.Queries as Queries
 
@@ -62,10 +62,8 @@ mouseEntered target@(WindowRef wid pid) = do
         forM_ (resolveFocusedWindow wid pid ws) (windows . const)
 
 mouseDown :: M ()
-mouseDown = modify $ \s -> s
-    { focusIntent = Nothing, emptyWorkspaceGuardUntil = Nothing
-    , movingNatives = Set.empty
-    , suppressFrontAppUntil = Nothing, pendingWorkspaceFocus = Nothing }
+mouseDown = modify $ \s -> (supersedeFocus s)
+    { focusIntent = Nothing, movingNatives = Set.empty, suppressFrontAppUntil = Nothing }
 
 -- macOS can hand focus to a different workspace about 100 ms before
 -- reporting the close. Give the local survivor priority. Repeated
@@ -99,15 +97,15 @@ unlessGuarded action = do
     empty <- gets emptyWorkspaceGuardUntil
     unless (any (shouldSuppressFrontApp now) [suppress, empty]) action
 
--- A close or navigation while the request is in flight supersedes it.
--- Check both the guards and the original workspace on receipt.
+-- Capture the origin without retaining the entire desktop in a callback.
+-- A click or navigation while the request is in flight supersedes it.
 askNative :: (WindowRef -> M ()) -> M ()
 askNative follow = do
-    let origin ws = (W.currentTag ws, W.peek ws)
-    before <- gets (origin . windowset)
+    let origin s = (focusEpoch s, W.currentTag (windowset s), W.peek (windowset s))
+    (!epoch, !tag, !focused) <- gets origin
     queryFocusedWindow $ \actual -> unlessGuarded $ do
-        after <- gets (origin . windowset)
-        when (before == after) (follow actual)
+        after <- gets origin
+        when (after == (epoch, tag, focused)) (follow actual)
 
 -- Commit retirement before entering user code. A failed callback can
 -- roll back its own actions without rearming a consumed request.

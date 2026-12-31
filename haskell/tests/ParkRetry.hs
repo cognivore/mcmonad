@@ -11,12 +11,16 @@ import Control.Monad (replicateM_, unless, void)
 import Data.Aeson
 import Data.Text (Text)
 
-import MCMonad (WindowRef(..))
+import MCMonad (Full(..), Layout(..), MConfig(..), WindowRef(..), appName, defaultConfig, doShift, (=?), (-->))
 import MCMonad.Operations (maxParkRetries)
 import Replay
 
 main :: IO ()
-main = replayMain "park retry" replay
+main = replayWith config "park retry" replay
+  where
+    config = defaultConfig
+        { layoutHook = Layout Full
+        , manageHook = appName =? Just "background" --> doShift "3" }
 
 data Effect = Hide [WindowRef] | Cmd Text deriving (Show, Eq)
 
@@ -27,7 +31,6 @@ instance FromJSON Effect where
 
 replay :: Brain -> IO ()
 replay brain = do
-    void $ startEmpty brain
     let pass = void (through brain (== Cmd "set-overlay-state"))
         -- The windows parked so far, as soon as the brain has read every
         -- event sent before this.
@@ -35,7 +38,7 @@ replay brain = do
             event brain "menu-toggle-debug" []
             effects <- through brain (== Cmd "set-debug-overlays")
             pure [ ids | Hide ids <- effects ]
-        reportOnScreen = event brain "window-frame-changed" ["windowId" .= (41 :: Int), "frame" .= screenFrame]
+        reportOnScreen wid = event brain "window-frame-changed" ["windowId" .= (wid :: Int), "frame" .= screenFrame]
         expect what wanted = do
             hides <- parked
             unless (hides == wanted) $
@@ -43,11 +46,30 @@ replay brain = do
         create :: Int -> Int -> IO ()
         create w p = event brain "window-created" ["windowId" .= w, "pid" .= p, "frame" .= screenFrame] >> pass
         view tag = event brain "menu-view-workspace" ["tag" .= (tag :: Text)] >> pass
-    create 41 401
+        background wid pid = ["windowId" .= (wid :: Int), "pid" .= (pid :: Int)
+                             , "frame" .= screenFrame, "appName" .= ("background" :: Text)]
+    -- Both arrivals bypass the visible workspace. The startup pass and
+    -- the live hook must each park the arriving window exactly once.
+    opened <- startWith brain [object (background 40 400)]
+    let initial = [ids | o <- opened, Success (Hide ids) <- [fromJSON (Object o)]]
+    event brain "window-created" (background 41 401)
+    expect "Direct placement on a hidden workspace" [[WindowRef 41 401, WindowRef 40 400]]
+    unless (initial == [[WindowRef 40 400]]) $
+        fail ("No visible tiles at startup. Expected window 40 to be parked once, got " ++ show initial)
+    event brain "window-destroyed" ["windowId" .= (40 :: Int)]
+    pass
     view "r1"
     create 42 402
-    replicateM_ 100 reportOnScreen
+    replicateM_ 100 (reportOnScreen 41)
     expect "A hidden window reporting itself on screen" (replicate maxParkRetries [WindowRef 41 401])
+    -- Full leaves 42 on the same workspace as 43, but parks it. Even
+    -- after the daemon's watch ends, a fresh frame can reveal a bounce.
+    create 43 402
+    reportOnScreen 43
+    expect "The tile selected by Full" []
+    replicateM_ 100 (reportOnScreen 42)
+    expect "A Full sibling reporting itself on screen"
+        (replicate maxParkRetries [WindowRef 41 401, WindowRef 42 402])
     event brain "menu-view-workspace" ["tag" .= ("2" :: Text)]
     hides <- parked
     unless (any (WindowRef 41 401 `elem`) hides) $

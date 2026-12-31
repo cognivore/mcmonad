@@ -25,7 +25,7 @@ import MCMonad.IPC (WindowInfo(..), metadataFromInfo)
 import MCMonad.Kernel (canReplace, placeManaged, replaceWindowIdentity)
 import MCMonad.ManageHook (ManageHook, runManageHook)
 import MCMonad.Persistence (placementOf, placePending)
-import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
+import MCMonad.Runtime.Display (windows)
 import MCMonad.Runtime.StateFile (maybeSaveState)
 
 -- A browser can destroy its last normal window on entering native full
@@ -125,8 +125,8 @@ manageWith arrival wi hook = do
                 origin <- replacementOrigin ws
                 let placed = placeManaged wr origin transform ws
                 present <- io $ evaluate (W.member wr placed)
-                pure (origin, placed, present)
-        (origin, placed, present) <- catchM (runManageHook hook wi >>= place) (place mempty)
+                pure (placed, present)
+        (placed, present) <- catchM (runManageHook hook wi >>= place) (place mempty)
         modify $ \s -> s
             { windowMetadata = M.insert wr (metadataFromInfo wi) (windowMetadata s) }
         -- The first snapshot must include deliberately ignored windows.
@@ -138,9 +138,6 @@ manageWith arrival wi hook = do
             Live -> do
                 modify $ \s -> s { unmanagedOrigin = M.delete (wiPid wi) (unmanagedOrigin s) }
                 windows (const placed)
-                -- A window routed directly to a hidden workspace never
-                -- enters the visible set, so the plan cannot infer its park.
-                forM_ origin $ \_ -> reassertHiddenWindows
   where
     replacementOrigin ws = case arrival of
         Initial -> pure Nothing
@@ -180,8 +177,6 @@ restorePlacement wi = do
                     ++ " (pid " ++ show (wiPid wi)
                     ++ ") " ++ what ++ " to workspace " ++ pwTag pw
                 windows (const placed)
-                ws' <- gets windowset
-                unless (wr `elem` visibleScreenWindows ws') reassertHiddenWindows
                 return True
         _ -> return False
 

@@ -139,6 +139,31 @@ enum FramePlanChecks {
         #expect(!parking.isWatching(watch))
     }
 
+    @Test static func rapidSwitchesRetireOnlyObsoleteFrameChecks() throws {
+        let frame = CGRect(x: 0, y: 30, width: 3440, height: 1410)
+        let target = try assignment(frame)
+        var parking = Parking()
+        let first = parking.watch(target)
+        parking.shown(7, pid: 11)
+        parking.hiding(7, pid: 12)
+        #expect(parking.isWatching(first))
+        parking.hiding(7, pid: 11) // even if the window is already off screen
+        #expect(!parking.isWatching(first))
+        let hidden = parking.watch(snapshot(frame))
+        parking.hiding(7, pid: 11)
+        #expect(parking.isWatching(hidden))
+        parking.placed(target)
+        let second = parking.watch(target)
+        parking.finish(first)
+        #expect(!parking.isWatching(first) && !parking.isWatching(hidden))
+        #expect(parking.isWatching(second))
+        parking.placed(target)
+        #expect(!parking.isWatching(second))
+        let last = parking.watch(target)
+        parking.retired(7, pid: 11)
+        #expect(!parking.isWatching(last))
+    }
+
     @Test static func onlyTheCurrentHideCanMoveAWindowAgain() {
         let frame = CGRect(x: 1100, y: 100, width: 400.25, height: 300.5)
         let first = snapshot(frame)

@@ -224,10 +224,18 @@ final class CommandExecutor {
     /// repair the brain has open, an unsettled one is what it acts on.
     /// The brain decides whether to re-send.
     private func scheduleReverify(_ plan: FramePlan) {
+        let a = plan.assignment
+        let watch = parking.watch(a)
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            let a = plan.assignment
+            defer { parking.finish(watch) }
+            do { try await Task.sleep(nanoseconds: 500_000_000) }
+            catch { return }
             let wantStr = "want=\(fmtRect(a.frame)) graceMs=500"
+            guard parking.isWatching(watch) else {
+                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
+                              result: "superseded", extra: wantStr)
+                return
+            }
             guard let actual = SkyLightQuery.queryWindow(a.windowId) else {
                 FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
                               result: "no-bounds", extra: wantStr)
@@ -403,6 +411,7 @@ final class CommandExecutor {
     private func executeHideWindows(_ targets: [WindowTarget]) {
         logStderr("CMD: hide-windows ids=\(targets.map(\.windowId))\n")
         guard !targets.isEmpty else { return }
+        for target in targets { parking.hiding(target.windowId, pid: target.pid) }
         let windows = targets.compactMap { $0.resolve(using: SkyLightQuery.queryWindow) }
         watchParked(park(windows, screens: displayManager.currentScreens()))
     }

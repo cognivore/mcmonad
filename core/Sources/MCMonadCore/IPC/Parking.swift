@@ -9,15 +9,19 @@ extension WindowTarget {
 }
 
 struct Parking {
-    /// Each successful hide starts a distinct watch. Showing and hiding
-    /// the same window again must not revive an earlier timer.
+    /// A check belongs to one command. Returning to the same window and
+    /// target after a workspace switch must not revive an older timer.
     final class Watch {
         let windowId: UInt32
         let pid: Int32
 
-        fileprivate init(_ moved: WindowSnapshot) {
-            windowId = moved.windowId
-            pid = moved.pid
+        fileprivate enum Intent { case park, place }
+        fileprivate let intent: Intent
+
+        fileprivate init(_ windowId: UInt32, _ pid: Int32, _ intent: Intent) {
+            self.windowId = windowId
+            self.pid = pid
+            self.intent = intent
         }
     }
 
@@ -29,22 +33,39 @@ struct Parking {
     private var active: [UInt32: Watch] = [:]
     private var strays: [UInt32: Int32] = [:]
 
-    mutating func watch(_ moved: WindowSnapshot) -> Watch {
-        let watch = Watch(moved)
-        active[moved.windowId] = watch
+    private mutating func start(_ watch: Watch) -> Watch {
+        active[watch.windowId] = watch
         return watch
     }
 
-    mutating func placed(_ frame: FrameAssignment) {
-        shown(frame.windowId, pid: frame.pid)
+    mutating func watch(_ moved: WindowSnapshot) -> Watch {
+        start(Watch(moved.windowId, moved.pid, .park))
     }
 
-    mutating func shown(_ windowId: UInt32, pid: pid_t) {
+    mutating func watch(_ frame: FrameAssignment) -> Watch {
+        start(Watch(frame.windowId, frame.pid, .place))
+    }
+
+    private mutating func cancel(_ windowId: UInt32, _ pid: Int32) {
         if active[windowId]?.pid == pid { active[windowId] = nil }
     }
 
+    mutating func placed(_ frame: FrameAssignment) {
+        cancel(frame.windowId, frame.pid)
+    }
+
+    // The raise immediately after set-frames preserves its readback.
+    // Reasserting a hide also preserves the existing parking timer.
+    mutating func shown(_ windowId: UInt32, pid: pid_t) {
+        if active[windowId]?.intent == .park { cancel(windowId, pid) }
+    }
+
+    mutating func hiding(_ windowId: UInt32, pid: pid_t) {
+        if active[windowId]?.intent == .place { cancel(windowId, pid) }
+    }
+
     mutating func retired(_ windowId: UInt32, pid: pid_t) {
-        shown(windowId, pid: pid)
+        cancel(windowId, pid)
         if strays[windowId] == pid { strays[windowId] = nil }
     }
 
@@ -59,7 +80,7 @@ struct Parking {
     /// A window pulled back by macOS needs a free edge on every later
     /// hide. A different owner of the same window number starts fresh.
     mutating func returned(_ watch: Watch, observed: WindowSnapshot, screens: [ScreenInfo]) -> Bool {
-        guard isWatching(watch),
+        guard watch.intent == .park, isWatching(watch),
               observed.windowId == watch.windowId, observed.pid == watch.pid,
               !isAlreadyParked(observed.frame, screens: screens)
         else { return false }

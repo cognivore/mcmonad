@@ -69,9 +69,8 @@ enum FrameLog {
         // Grace-period follow-up to a DEFIED 'verified' line. Apps whose
         // AX geometry writes apply asynchronously (Gecko with its a11y
         // engine engaged) make the synchronous readback race the apply;
-        // this re-read ~500ms later records whether the move landed after
-        // all (result=obeyed-late) or was genuinely refused
-        // (result=still-defied).
+        // a newer placement or hide supersedes the check. Otherwise the
+        // read after ~500 ms records whether the target matches then.
         case reverified
     }
 

@@ -105,10 +105,11 @@ reject brain args expected = do
 replay :: Brain -> IO ()
 replay brain = do
     void (startEmpty brain)
-    let create w = do
-            event brain "window-created"
-                ["windowId" .= (w::Int), "pid" .= (101::Int), "frame" .= screenFrame,
-                 "title" .= ("private-canary"::T.Text)]
+    let offer w = event brain "window-created"
+            ["windowId" .= (w::Int), "pid" .= (101::Int), "frame" .= screenFrame,
+             "title" .= ("private-canary"::T.Text)]
+        create w = do
+            offer w
             void (through brain ((== Just "set-overlay-state") . cmd))
         accepted pids args notice expected = do
             (reply, actions, origin, dest) <- call brain pids ("v1":args) 0
@@ -139,6 +140,17 @@ replay brain = do
     event brain "window-destroyed" ["windowId" .= (11::Int)]
     void (through brain ((== Just "set-overlay-state") . cmd))
     reject brain ["v1","shift","11","101","o8","1"] C.StaleWindow
+    -- Even an exact re-offer must not revive an absent window for a
+    -- command received between destruction and the new observation.
+    accepted [] ["view","1"] (Nothing,Just "1") (elem "reveal")
+    event brain "window-destroyed" ["windowId" .= (12::Int)]
+    let between = "12345678-1234-1234-1234-123456789018"
+    submit brain between [] ["v1","shift","12","101","o8","1"] 0
+    offer 12
+    (reply, _, _, _) <- receive brain between
+    unless (reply == C.Failed C.StaleWindow) $
+        fail ("A shift during the gap in window 12's lifetime should be stale. Got " ++ show reply)
+    accepted [] ["shift","12","101","o8","o8"] quiet (elem "hide-windows")
     putStrLn "Workspace replay passed with two windows, stale selectors, placement notices and a closed window."
 
 -- Leave the original acknowledgement unread, as when the Swift wait expires.

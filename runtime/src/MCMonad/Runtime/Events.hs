@@ -63,26 +63,27 @@ tryCollapseBurst reader event = do
                     userCodeDef events (handleManagedReplacement old new >> pure rest)
                 _ -> pure events
 
--- | Collapse only one unambiguous same-process pair. Preserve the
--- arrival order of everything else.
+-- | Only the first two stateful events can become one replacement.
+-- A click, a control request or another lifecycle event must see the
+-- desktop at its own position in the stream. Keep unknown cases ordered.
 pairBurst :: Desktop l -> Int32 -> [Event] -> Maybe (WindowRef, WindowInfo, [Event])
 pairBurst ws pid events =
-    case (creates, destroys) of
-        ([WindowCreated winfo], [WindowDestroyed wid]) -> do
-            oldRef <- findByWindowId wid (W.allWindows ws)
-            guard (canReplace ws oldRef (WindowRef (wiWindowId winfo) (wiPid winfo)))
-            return (oldRef, winfo, filter (not . isPaired) events)
+    case filter stateful events of
+        WindowCreated info : WindowDestroyed wid : rest -> pair wid info rest
+        WindowDestroyed wid : WindowCreated info : rest -> pair wid info rest
         _ -> Nothing
   where
-    isCreateForPid e = case e of
-        WindowCreated wi -> wiPid wi == pid
-        _                -> False
-    isDestroyForPid e = case e of
-        WindowDestroyed{} -> eventPid ws e == Just pid
-        _                 -> False
-    isPaired e = isCreateForPid e || isDestroyForPid e
-    creates  = filter isCreateForPid events
-    destroys = filter isDestroyForPid events
+    stateful Ready = False
+    stateful QueryWindowsResponse{} = False
+    stateful QueryScreensResponse{} = False
+    stateful IgnoredEvent{} = False
+    stateful _ = True
+    sameOwner = (== Just pid) . eventPid ws
+    pair wid info rest = do
+        guard (wiPid info == pid && not (any sameOwner rest))
+        old <- findByWindowId wid (W.allWindows ws)
+        guard (canReplace ws old (WindowRef (wiWindowId info) pid))
+        pure (old, info, filter (not . sameOwner) events)
 
 handleEvent :: (Event -> Maybe (M ())) -> Bool -> MConfig Layout
             -> Map.Map Int (M ()) -> Event -> M ()

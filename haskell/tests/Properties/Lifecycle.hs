@@ -4,6 +4,7 @@ import Data.Int (Int32)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
+import qualified MCMonad.Control as Control
 import MCMonad.Core (WindowRef(..))
 import MCMonad.IPC (Event(..), WindowInfo(..))
 import MCMonad.Main (pairBurst)
@@ -205,11 +206,13 @@ prop_pairBurst_pairs_either_order ss =
         let pid = wrPid old
             newId = wrWindowId old + 100000
             created = WindowCreated (mkWindowInfo newId pid)
+            reopened = WindowCreated (mkWindowInfo (wrWindowId old) pid)
             destroyed = WindowDestroyed (wrWindowId old)
             summary = fmap (\(o, wi, rest) -> (o, wiWindowId wi, null rest))
         in conjoin
             [ summary (pairBurst ss pid [created, destroyed]) === Just (old, newId, True)
             , summary (pairBurst ss pid [destroyed, created]) === Just (old, newId, True)
+            , summary (pairBurst ss pid [destroyed, reopened]) === Just (old, wrWindowId old, True)
             ]
 
 -- A pairing needs exactly one create and one destroy for the pid
@@ -226,6 +229,7 @@ prop_pairBurst_needs_both_halves ss =
             [ isNothing (pairBurst ss pid [created])
             , isNothing (pairBurst ss pid [destroyed])
             , isNothing (pairBurst ss pid [created, other, destroyed])
+            , isNothing (pairBurst ss pid [created, destroyed, UserMouseDown, other])
             ]
 
 -- A duplicate create for a live sibling cannot inherit the closing
@@ -241,9 +245,10 @@ prop_pairBurst_keeps_live_sibling =
        && isNothing (pairBurst ss 42 [destroyed, created])
        && replaceWindowIdentity old sibling ss == ss
 
--- Events not belonging to the pairing are handed back, untouched
-prop_pairBurst_keeps_unrelated_events :: TestStackSet -> Property
-prop_pairBurst_keeps_unrelated_events ss =
+-- Only inert messages may come between the halves. A later action does
+-- not veto the swap, and the remaining events keep their original order.
+prop_pairBurst_preserves_order :: TestStackSet -> Property
+prop_pairBurst_preserves_order ss =
     not (null (W.allWindows ss)) ==>
     forAll (elements (W.allWindows ss)) $ \old ->
         let pid = wrPid old
@@ -251,9 +256,24 @@ prop_pairBurst_keeps_unrelated_events ss =
             created = WindowCreated (mkWindowInfo newId pid)
             destroyed = WindowDestroyed (wrWindowId old)
             unrelated = WindowCreated (mkWindowInfo (newId + 1) (pid + 1))
-        in case pairBurst ss pid [created, unrelated, destroyed] of
-            Just (_, _, [WindowCreated wi]) -> wiPid wi == pid + 1
-            _ -> False
+            noise = [Ready, QueryScreensResponse [], QueryWindowsResponse [], IgnoredEvent mempty]
+            ordered = [UserMouseDown, HotkeyPressed 1, MenuViewWorkspace "2", unrelated,
+                       WorkspaceRequest mempty 0 [] (Control.parseRequest ["v1","status"]),
+                       FrontAppChanged pid, FocusedWindowQueryResponse 1 newId pid,
+                       FocusedWindowChanged newId pid, FocusedWindowQueryEmpty 1, ScreensChanged [],
+                       WindowDragCompleted newId pid leftFrame, WindowFrameChanged newId leftFrame,
+                       WindowTitleChanged newId pid Nothing, WindowFrameDefied newId pid leftFrame rightFrame]
+            retained burst = case pairBurst ss pid burst of
+                Just (_, _, [Ready, QueryScreensResponse [], QueryWindowsResponse [],
+                             IgnoredEvent _, UserMouseDown, WindowCreated wi]) -> wiPid wi == pid + 1
+                _ -> False
+            check first second = conjoin $
+                counterexample "The replacement lost or reordered later events"
+                    (retained (first : noise ++ [second, UserMouseDown, unrelated])) :
+                [counterexample ("Replacement crossed " ++ show boundary) $
+                     isNothing (pairBurst ss pid [first, Ready, boundary, second])
+                | boundary <- ordered]
+        in conjoin [check created destroyed, check destroyed created]
 
 properties :: [(String, Property)]
 properties =
@@ -289,5 +309,5 @@ properties =
     , ("burst: pairing needs both halves", forAll genStackSet prop_pairBurst_needs_both_halves)
     , ("burst: a repeated create cannot duplicate a sibling",
        property prop_pairBurst_keeps_live_sibling)
-    , ("burst: unrelated events are kept", forAll genStackSet prop_pairBurst_keeps_unrelated_events)
+    , ("burst: preserve event order across user actions", forAll genStackSet prop_pairBurst_preserves_order)
     ]

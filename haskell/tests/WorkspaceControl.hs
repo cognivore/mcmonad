@@ -2,7 +2,7 @@
 
 module Main where
 
-import Control.Monad (replicateM_, unless, void)
+import Control.Monad (replicateM_, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither, parseMaybe)
 import Data.List (mapAccumL)
@@ -69,22 +69,32 @@ histories = forAllShrink (listOf (elements commands)) (shrinkList (const [])) $ 
 cmd :: Object -> Maybe T.Text
 cmd = parseMaybe (.: "cmd")
 
--- The daemon sends the observed ancestry, never a workspace tag or name.
-call :: Brain -> [Int] -> [String] -> Int -> IO (C.Reply, [Object], Maybe String, Maybe String)
+type Receipt = (C.Reply, [Object], Maybe String, Maybe String)
+
+call :: Brain -> [Int] -> [String] -> Int -> IO Receipt
 call brain pids args age = do
-    let ident = "12345678-1234-1234-1234-123456789012" :: T.Text
+    let ident = "12345678-1234-1234-1234-123456789012"
+    submit brain ident pids args age
+    receive brain ident
+
+-- The daemon sends the observed ancestry, never a workspace tag or name.
+submit :: Brain -> T.Text -> [Int] -> [String] -> Int -> IO ()
+submit brain ident pids args age = do
     now <- getPOSIXTime
     event brain "workspace-request"
         ["id" .= ident, "senderPids" .= pids, "args" .= args,
          "issued" .= (realToFrac now - fromIntegral age :: Double)]
+
+receive :: Brain -> T.Text -> IO Receipt
+receive brain ident = do
     effects <- through brain ((== Just "workspace-reply") . cmd)
-    let response = last effects
-    unless (parseMaybe (.: "id") response == Just ident) $
-        fail "The request and reply IDs differ."
-    case parseMaybe (.: "reply") response >>= decodeStrict' . T.encodeUtf8 of
+    let envelope o = (,,,) <$> o .: "id" <*> o .: "reply" <*> o .:? "from" <*> o .:? "workspace"
+    (actual, line, origin, dest) <- either fail pure (parseEither envelope (last effects))
+    unless (actual == ident) $ fail "The request and reply IDs differ."
+    when ("private-canary" `T.isInfixOf` line) $ fail "Workspace control exposed a private window title."
+    case decodeStrict' (T.encodeUtf8 line) of
         Nothing -> fail "The CLI could not decode the workspace reply."
-        Just result -> pure (result, init effects,
-                             parseMaybe (.: "from") response, parseMaybe (.: "workspace") response)
+        Just result -> pure (result, init effects, origin, dest)
 
 reject :: Brain -> [String] -> C.Failure -> IO ()
 reject brain args expected = do
@@ -105,8 +115,7 @@ replay brain = do
             let effects = mapMaybe cmd actions
             case (reply, C.parseRequest ("v1":args)) of
                 (C.Confirmed state, Right request)
-                    | C.confirms request state, (origin, dest) == notice, expected effects,
-                      not ("private-canary" `T.isInfixOf` T.pack (show reply)) -> pure ()
+                    | C.confirms request state, (origin, dest) == notice, expected effects -> pure ()
                 _ -> fail ("Unexpected control result or notice for " ++ show args
                            ++ ", effects " ++ show effects ++ ", route " ++ show (origin, dest))
         quiet = (Nothing,Nothing)
@@ -122,11 +131,7 @@ replay brain = do
     reject brain ["v1","shift","11","-1","1","o8"] C.InvalidRequest
     reject brain ["v1","shift","11","102","1","o8"] C.StaleWindow
     reject brain ["v1","shift","11","101","o8","1"] C.StaleWindow
-    -- Move the non-focused window. Origin is the first managed ancestor,
-    -- captured before the movement, and the active workspace stays put.
-    accepted [900,101] ["shift","11","101","1","o8"] (Just "1",Just "o8")
-        (\effects -> "hide-windows" `elem` effects && "reveal" `notElem` effects)
-    reject brain ["v1","shift","11","101","1","o8"] C.StaleWindow
+    reconcileShift brain
     accepted [] ["shift","12","101","1","1"] quiet null
     accepted [900] ["view","o8"] (Nothing,Just "o8") (elem "reveal")
     accepted [101] ["view","o8"] quiet null
@@ -135,6 +140,37 @@ replay brain = do
     void (through brain ((== Just "set-overlay-state") . cmd))
     reject brain ["v1","shift","11","101","o8","1"] C.StaleWindow
     putStrLn "Workspace replay passed with two windows, stale selectors, placement notices and a closed window."
+
+-- Leave the original acknowledgement unread, as when the Swift wait expires.
+-- Even a second caller using the original selection must not move it twice.
+reconcileShift :: Brain -> IO ()
+reconcileShift brain = do
+    let shift = ["v1","shift","11","101","1","o8"]
+        status = ["v1","status"]
+        first = "12345678-1234-1234-1234-123456789001"
+        readback = "12345678-1234-1234-1234-123456789002"
+        retry = "12345678-1234-1234-1234-123456789003"
+    submit brain first [900,101] shift 0
+    submit brain readback [] status 0
+    submit brain retry [900,101] shift 0
+    (moved, actions, from, to) <- receive brain first
+    seen <- receive brain readback
+    duplicate <- receive brain retry
+    final <- call brain [] status 0
+    let hidden = [parseMaybe (.: "windows") o | o <- actions, cmd o == Just "hide-windows"]
+        quiet = (moved, [], Nothing, Nothing)
+    unless (hidden == [Just [WindowRef 11 101]] && Just "reveal" `notElem` map cmd actions
+            && (from, to) == (Just "1", Just "o8")) $
+        fail "The first shift must park only window 11, announce its one move and leave the active workspace in view."
+    case moved of
+        C.Confirmed state -> do
+            let matches args = either (const False) (`C.confirms` state) (C.parseRequest args)
+            unless (all matches [shift, ["v1","view","1"], ["v1","shift","12","101","1","1"]]
+                    && seen == quiet && final == quiet) $
+                fail "Both status reads must show the same move, sibling and workspace without extra effects."
+        _ -> fail "The original shift failed before its acknowledgement could be delayed."
+    unless (duplicate == (C.Failed C.StaleWindow, [], Nothing, Nothing)) $
+        fail "Retrying the stale selection must have no effects or placement notice."
 
 -- A shift receipt only describes the StackSet. Replay the daemon's frame
 -- reports too, then check the next command still finds the window there.

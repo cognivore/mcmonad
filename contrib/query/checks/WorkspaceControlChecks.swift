@@ -47,7 +47,7 @@ enum WorkspaceControlChecks {
         #expect(failure(denied) == "UnverifiedPeer")
     }
 
-    @Test static func onlyTheFirstMatchingReplyCanAnnouncePlacement() throws {
+    @Test static func aTimedOutShiftCannotAnswerStatusOrItsRetry() throws {
         let pair = try sockets()
         defer { try? pair.caller.close() }
         let control = WorkspaceControl()
@@ -61,6 +61,31 @@ enum WorkspaceControlChecks {
         }
         #expect(failure(late) == "Unconfirmed")
         let old = try #require(expired)
+        var seen: Set<UUID> = [old]
+        // As in the Haskell replay, the first shift committed. Deliver its
+        // withheld reply while status is pending, then again during retry.
+        let status = Data(#"["v1","status"]"#.utf8)
+        let stale = #"{"version":1,"ok":false,"error":"StaleWindow","message":"Refresh status."}"#
+        for (line, expected) in [(status, reply), (request, stale)] {
+            let data = control.query(line, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) {
+                guard case .workspaceRequest(let id, _, _, _) = $0 else {
+                    Issue.record("Expected a workspace request to reconcile the timed-out shift.")
+                    return
+                }
+                let fresh = seen.insert(id).inserted
+                #expect(fresh)
+                #expect(control.deliver(old, reply: reply, from: "1", workspace: "o8") == nil)
+                #expect(control.deliver(id, reply: expected, from: nil, workspace: nil) == nil)
+            }
+            #expect(data == Data(expected.utf8))
+        }
+        #expect(control.deliver(old, reply: reply, from: "1", workspace: "o8") == nil)
+    }
+
+    @Test static func onlyTheFirstMatchingReplyCanAnnouncePlacement() throws {
+        let pair = try sockets()
+        defer { try? pair.caller.close() }
+        let control = WorkspaceControl()
         let line = request + Data(repeating: 32, count: 4096 - request.count)
         let result = control.query(line, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) { event in
             guard case .workspaceRequest(let id, _, let pids, let args) = event else {
@@ -69,8 +94,6 @@ enum WorkspaceControlChecks {
             }
             #expect(args == ["v1", "shift", "11", "101", "1", "o8"])
             #expect(pids.first == getpid())
-            #expect(id != old)
-            #expect(control.deliver(old, reply: reply, from: "x", workspace: "fake") == nil)
             #expect(control.deliver(id, reply: reply + "\n{}", from: "x", workspace: "fake") == nil)
             let notice = control.deliver(id, reply: reply, from: "w\n->", workspace: "o8")
             #expect(notice?.sender.contains("/") == false)

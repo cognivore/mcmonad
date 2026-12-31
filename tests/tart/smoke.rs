@@ -197,13 +197,18 @@ fn app_pid(guest: &Guest, path: &str) -> Run<NonZeroU32> {
 }
 
 // A socket pathname and a new PID can both precede registration.
-// The brain logs its screens only after registering the hotkeys
-// and receiving a reply to its subsequent query-windows request.
+// Restore logs the workspace mode after registering hotkeys and receiving
+// the query-windows reply. Later screen changes omit the mode.
 fn handshakes(guest: &Guest) -> Run<u32> {
     guest
         .exec(
             "Counting completed startup handshakes",
-            &["grep", "-c", "mcmonad: screens ", "/Users/admin/Library/Logs/mcmonad.log"],
+            &[
+                "grep",
+                "-Ec",
+                r"mcmonad: screens .* \((affine|classic)\)$",
+                "/Users/admin/Library/Logs/mcmonad.log",
+            ],
         )?
         .parse()
         .map_err(|_| Failure::Setup("Missing the brain's startup count."))

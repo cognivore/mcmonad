@@ -204,32 +204,58 @@ impl Service {
     }
 }
 
-// The waiter can exit independently of the app. A captured generation is
-// still the right shutdown target even after an upgrade or waiter exit.
-fn stop_core(
-    waiter: &mut Child,
-    identity: Option<darwin::Core>,
-    executable: &Path,
-    deadline: Instant,
-) -> io::Result<()> {
-    if let Some(task) = identity {
-        return task.stop();
-    }
-    // TERM may arrive while LaunchServices is still starting the app.
-    // Without a captured identity, never search past the waiter's lifetime.
-    while waiter.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Could not identify the starting sibling app within five seconds",
-            ));
+// The waiter is a child, but the sibling process belongs to LaunchServices.
+// Pin its executable's location until we have a generation-specific token.
+// A slow launch must not stall supervision of the brain.
+enum Core {
+    Idle,
+    Starting(File),
+    Running(darwin::Core),
+}
+
+impl Core {
+    fn observe(&mut self, waiter: Option<&mut Child>, running: &installation::Release) -> io::Result<()> {
+        let Self::Starting(_guard) = self else {
+            return Ok(());
+        };
+        let waiting = match waiter {
+            Some(child) => child.try_wait()?.is_none(),
+            None => false,
+        };
+        if !waiting {
+            // Never discover a new shutdown target after the waiter exits.
+            *self = Self::Idle;
+        } else if let Some(task) = running.running_core()? {
+            *self = Self::Running(task);
+            log!("Tracking the running core");
         }
-        if let Some(task) = darwin::core_at(executable)? {
-            return task.stop();
-        }
-        sleep(Duration::from_millis(100));
+        Ok(())
     }
-    Ok(())
+
+    fn stop(
+        mut self,
+        mut waiter: Option<&mut Child>,
+        running: &installation::Release,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        // TERM may arrive while LaunchServices is still starting the app.
+        loop {
+            match self {
+                Self::Idle => return Ok(()),
+                Self::Running(task) => return task.stop(),
+                Self::Starting(_) if Instant::now() >= deadline => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Could not identify the starting sibling app within five seconds",
+                    ))
+                }
+                Self::Starting(_) => self.observe(waiter.as_deref_mut(), running)?,
+            }
+            if matches!(self, Self::Starting(_)) {
+                sleep(Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 fn reap(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
@@ -267,9 +293,9 @@ impl std::fmt::Display for ShutdownFailures {
 // one side must never skip cleanup of the other or lose its cause.
 fn shutdown(
     mut brain: Option<&mut Child>,
-    waiter: Option<&mut Child>,
-    identity: Option<darwin::Core>,
-    executable: &Path,
+    mut waiter: Option<&mut Child>,
+    identity: Core,
+    running: &installation::Release,
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut errors = Vec::new();
@@ -281,8 +307,8 @@ fn shutdown(
     if let Some(child) = &mut brain {
         attempt("ask the brain to save and quit", darwin::signal_child(child, darwin::TERM));
     }
+    attempt("stop the sibling app", identity.stop(waiter.as_deref_mut(), running, deadline));
     if let Some(waiter) = waiter {
-        attempt("stop the sibling app", stop_core(waiter, identity, executable, deadline));
         attempt("confirm the sibling app exited", reap(waiter, deadline).map(drop));
     }
     if let Some(child) = brain {
@@ -321,8 +347,7 @@ impl App {
         let mut next_rotation = Instant::now();
         let mut core = Service::new("mcmonad-core");
         let mut brain = Service::new("mcmonad");
-        let mut identity = None;
-        let executable_path = running.bundle.join(CORE_EXE);
+        let mut identity = Core::Idle;
         let mut paused = false;
         log!("Starting mcmonad-core and mcmonad (haskell)");
         while !darwin::stopping() {
@@ -339,7 +364,7 @@ impl App {
                     }
                     paused = true;
                 }
-                Ok((_guard, current)) => {
+                Ok((guard, current)) => {
                     if current != running {
                         log!("Installed applications changed. Handing the new pair to launchd");
                         break;
@@ -349,17 +374,19 @@ impl App {
                         paused = false;
                     }
                     core.ensure(Instant::now(), || {
-                        identity = None;
+                        let pin = guard.try_clone()?;
                         // Create the log privately before open redirects the app.
                         append(&core_log)?;
-                        Command::new(&self.open)
+                        let waiter = Command::new(&self.open)
                             .args(["-W", "--stdout"])
                             .arg(&core_log)
                             .arg("--stderr")
                             .arg(&core_log)
                             .arg(&running.bundle)
                             .stderr(append(&logs.join(LAUNCHER_LOG))?)
-                            .spawn()
+                            .spawn()?;
+                        identity = Core::Starting(pin);
+                        Ok(waiter)
                     });
                     brain.ensure(Instant::now(), || {
                         let _configured = self.configuration(minimal)?;
@@ -373,23 +400,15 @@ impl App {
                     break;
                 }
                 sleep(Duration::from_millis(100));
-                // Home Manager replaces the executable before signalling the
-                // launcher. Capture the running generation while its inode
-                // still has this path. An audit token also guards pid reuse.
-                if tick == 0 && core.child.is_some() && identity.is_none() {
-                    match darwin::core_at(&executable_path) {
-                        Ok(Some(task)) => {
-                            identity = Some(task);
-                            log!("Tracking the running core");
-                        }
-                        Ok(None) => (),
-                        Err(e) => log!("Could not identify the core yet. Retrying. {e}"),
+                if tick == 0 {
+                    if let Err(e) = identity.observe(core.child.as_mut(), &running) {
+                        log!("Could not identify the core yet. Retrying. {e}");
                     }
                 }
             }
         }
         log!("Shutting down");
-        shutdown(brain.child.as_mut(), core.child.as_mut(), identity, &executable_path)
+        shutdown(brain.child.as_mut(), core.child.as_mut(), identity, &running)
     }
 }
 

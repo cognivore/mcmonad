@@ -3,7 +3,7 @@
 //! the completed replacements in the opposite order.
 use super::{Failure, Result, Step, APPS};
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io;
 use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
@@ -61,6 +61,22 @@ pub enum Outcome {
     Replaced,
 }
 
+// Wait at most six seconds while a supervisor identifies its starting
+// core. A concurrent writer still rejects a second activation immediately.
+pub(super) fn lock_for_activation(lock: &File, mut pause: impl FnMut()) -> io::Result<()> {
+    for _ in 0..60 {
+        match lock.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                lock.try_lock_shared()?;
+                lock.unlock()?;
+                pause();
+            }
+            result => return result.map_err(Into::into),
+        }
+    }
+    lock.try_lock().map_err(Into::into)
+}
+
 pub fn install(
     target: &Path,
     reusable: impl FnOnce() -> Result<bool>,
@@ -69,8 +85,8 @@ pub fn install(
 ) -> Result<Outcome> {
     fs::create_dir_all(target).step("create the Applications directory")?;
     let lock = File::open(target).step("open the Applications directory")?;
-    lock.try_lock()
-        .map_err(|e| Failure::Io("lock Applications for a single activation", e.into()))?;
+    lock_for_activation(&lock, || std::thread::sleep(std::time::Duration::from_millis(100)))
+        .step("lock Applications for a single activation. Retry when McMonad finishes starting or updating")?;
     // A live process can lose its Accessibility grant if its mapped image
     // is unlinked, even when the replacement is byte-for-byte identical.
     if reusable()? {

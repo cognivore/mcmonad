@@ -205,7 +205,7 @@ fn install_check(app: &App) {
 }
 
 #[test]
-fn finder_updates_only_a_replaced_standalone_pair() {
+fn finder_migrates_legacy_jobs_without_restarting_the_watched_pair() {
     let fixture = Fixture::new("finder");
     let app = fixture.programs();
     install_check(&app);
@@ -228,7 +228,7 @@ fn finder_updates_only_a_replaced_standalone_pair() {
     assert_eq!(read(&actions), "");
     fs::remove_file(app.home.join("hm")).unwrap();
     let mut mixed = Daemon(Daemon::command(&app).env("EXPECT_MIXED", "1").spawn().unwrap());
-    mixed.wait();
+    mixed.wait(None);
     assert!(!app.home.join("Library/Logs").join(CORE_LOG).exists());
     assert!(!app.home.join("Library/Logs").join(BRAIN_LOG).exists());
     write(&right, &"a".repeat(64));
@@ -246,13 +246,17 @@ fn finder_updates_only_a_replaced_standalone_pair() {
     fs::remove_file(app.home.join("ctl-stalled")).unwrap();
     write(&actions, "");
     app.run(None).unwrap();
-    assert!(read(&file).contains(&"a".repeat(64)));
+    let watched = read(&file);
     let update = read(&actions);
     assert!(update.starts_with("bootout\t--wait\t"));
     assert!(update.contains("\nbootstrap\t"));
     assert_eq!(update.lines().count(), 2);
     app.run(None).unwrap();
     assert_eq!(read(&actions), update);
+    // KeepAlive has relaunched the supervisor from the new pair. Opening
+    // it again must not boot out the replacement. Exercise both the current
+    // plist and a previous watcher with an obsolete image fingerprint.
+    let comment = watched.lines().find(|line| line.trim_start().starts_with("<!--")).unwrap();
     for image in [app.launcher(), app.home.join("MCMonadCore.app").join(CORE_EXE)] {
         let replacement = app.home.join("new-image");
         fs::copy(&image, &replacement).unwrap();
@@ -260,8 +264,17 @@ fn finder_updates_only_a_replaced_standalone_pair() {
         write(&actions, "");
         app.run(None).unwrap();
         app.run(None).unwrap();
-        assert_eq!(read(&actions), update);
+        assert_eq!(read(&actions), "", "Finder restarted the supervised pair");
+        let old = format!("    <!-- Installed McMonad images: {} 1:2 3:4 -->", "b".repeat(64));
+        write(&file, &watched.replace(comment, &old));
     }
+    app.run(Some("--install".as_ref())).unwrap();
+    assert_eq!(read(&actions), update, "an explicit reinstall must refresh the agent");
+    write(&actions, "");
+    write(&file, &watched.replace(&format!("{comment}\n"), ""));
+    app.run(None).unwrap();
+    app.run(None).unwrap();
+    assert_eq!(read(&actions), update, "a job predating automatic handoff must migrate once");
     app.run(Some("--uninstall".as_ref())).unwrap();
 }
 
@@ -279,14 +292,19 @@ impl Daemon {
         cmd
     }
 
-    fn wait(&mut self) {
+    fn wait(&mut self, trace: Option<&Path>) {
         until("supervisor exit", || self.0.try_wait().unwrap().is_some());
-        assert!(self.0.wait().unwrap().success());
+        let status = self.0.wait().unwrap();
+        assert!(
+            status.success(),
+            "Expected a clean supervisor exit, observed {status}. {}",
+            trace.map(read).unwrap_or_default()
+        );
     }
 
     fn stop(mut self, signal: i32) {
         darwin::signal_child(&mut self.0, signal).unwrap();
-        self.wait();
+        self.wait(None);
     }
 }
 
@@ -318,6 +336,75 @@ fn failures_are_limited_independently_until_the_next_healthy_run() {
         slot.ensure(now - Duration::from_millis(1), || panic!("restart before deadline"));
     }
     assert!(slot.child.is_none());
+}
+
+#[test]
+fn activation_waits_for_the_first_core_identity() {
+    let fixture = Fixture::new("capture");
+    let app = fixture.programs();
+    let home = &app.home;
+    let core = home.join("MCMonadCore.app").join(CORE_EXE);
+    fs::copy(home.join("fixture"), app.contents.join("MacOS/mcmonad")).unwrap();
+    write(&home.join("delay-start"), "");
+    let trace = home.join("trace");
+    let mut daemon = Daemon(Daemon::command(&app).stderr(append(&trace).unwrap()).spawn().unwrap());
+    until("pending LaunchServices request", || home.join("opening").is_file());
+    until("independent brain launch", || {
+        read(&home.join("Library/Logs").join(BRAIN_LOG)).contains("mcmonad|")
+    });
+    let writer = File::open(home).unwrap();
+    let result = writer.try_lock();
+    fs::remove_file(home.join("delay-start")).unwrap();
+    assert!(matches!(result, Err(TryLockError::WouldBlock)), "installer could unlink a starting core");
+    until("core identity", || read(&trace).contains("Tracking the running core"));
+    after_drop(|| writer.try_lock().map_err(Into::into));
+    fs::copy(home.join("fixture"), home.join("new")).unwrap();
+    fs::rename(home.join("new"), core).unwrap();
+    drop(writer);
+    daemon.wait(Some(&trace));
+    assert_eq!(read(&home.join("core-stopped")), "15", "{}", read(&trace));
+}
+
+#[test]
+fn startup_cannot_adopt_a_replacement_or_keep_an_exited_waiters_lock() {
+    let fixture = Fixture::new("stale");
+    let app = fixture.programs();
+    let (guard, running) = app.installed().unwrap();
+    let mut target = Core::Starting(guard);
+    let mut waiter = Command::new(&app.launchctl).args(["print", "absent"]).spawn().unwrap();
+    waiter.wait().unwrap();
+    target.observe(Some(&mut waiter), &running).unwrap();
+    assert!(matches!(target, Core::Idle));
+    let writer = File::open(&app.home).unwrap();
+    after_drop(|| writer.try_lock().map_err(Into::into));
+    drop(writer);
+
+    // Simulate a manual copy outside the writer lock. The new executable is
+    // running at the original path, but has never belonged to this launch.
+    let (guard, running) = after_drop(|| app.installed());
+    let path = running.bundle.join(CORE_EXE);
+    fs::copy(app.home.join("fixture"), app.home.join("new")).unwrap();
+    fs::rename(app.home.join("new"), &path).unwrap();
+    let mut sibling = Daemon(
+        Command::new(&path)
+            .env_clear()
+            .env("HOME", &app.home)
+            .env("TEST_MM_HOME", &app.home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    until("replacement at the old path", || darwin::core_at(&path).unwrap().is_some());
+    let until = Instant::now() + Duration::from_secs(5);
+    let error = Core::Starting(guard).stop(Some(&mut sibling.0), &running, until).unwrap_err();
+    assert!(error.to_string().contains("Refusing to signal the replacement"));
+    let guard = app.installation().unwrap();
+    let expired = Core::Starting(guard).stop(Some(&mut sibling.0), &running, Instant::now());
+    assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let writer = File::open(&app.home).unwrap();
+    after_drop(|| writer.try_lock().map_err(Into::into));
+    assert!(sibling.0.try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -386,7 +473,7 @@ fn processes() {
             && read(&core_log).contains("mcmonad-core|")
     });
     let mut duplicate = Daemon(Daemon::command(&app).spawn().unwrap());
-    duplicate.wait();
+    duplicate.wait(None);
 
     until("first core generation", || read(&trace).contains("Tracking the running core"));
     write(&stamp, "19\n");
@@ -414,7 +501,7 @@ fn processes() {
     // even when launchd never sends TERM. Keep the unrelated core alive.
     fs::copy(&fake, home.join("replacement")).unwrap();
     fs::rename(home.join("replacement"), &core).unwrap();
-    full.wait();
+    full.wait(Some(&trace));
     assert!(read(&trace).contains("Installed applications changed"));
     assert_eq!(read(&home.join("core-stopped")), "15");
     assert!(decoy.0.try_wait().unwrap().is_none());
@@ -422,6 +509,7 @@ fn processes() {
 
     write(&app.contents.join("Resources/minimal"), "");
     fs::remove_file(&compiler).unwrap();
+    let running = app.installed().unwrap().1;
     let alt = home.join("Overridden Core.app");
     fs::rename(home.join("MCMonadCore.app"), &alt).unwrap();
     // A developer can point the launcher at an independently built core.
@@ -460,7 +548,7 @@ fn processes() {
     // inside the existing five-second shutdown deadline.
     sleep(Duration::from_millis(2200));
     fs::remove_file(home.join("delay-start")).unwrap();
-    late.wait();
+    late.wait(Some(&late_trace));
     assert_eq!(read(&home.join("core-stopped")), "15", "{}", read(&late_trace));
     assert!(decoy.0.try_wait().unwrap().is_none());
 
@@ -471,7 +559,7 @@ fn processes() {
     assert!(darwin::core_at(&copy).is_err(), "ambiguous core identity must be rejected");
     let mut waiter = Command::new(&app.launchctl).args(["print", "absent"]).spawn().unwrap();
     waiter.wait().unwrap();
-    stop_core(&mut waiter, Some(task), &copy, Instant::now()).unwrap();
+    Core::Running(task).stop(Some(&mut waiter), &running, Instant::now()).unwrap();
     until("captured task stopped", || decoy.0.try_wait().unwrap().is_some());
     assert!(replacement.0.try_wait().unwrap().is_none());
 }

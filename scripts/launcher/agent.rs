@@ -1,9 +1,6 @@
 //! Install or remove the per-user launchd job. Finder opens never
 //! duplicate a copy already managed by Home Manager.
-use super::{
-    append, darwin, date, installation::Release, private_file, reap, App, ShutdownFailures, AGENT,
-    LAUNCHER_LOG,
-};
+use super::{append, darwin, date, private_file, reap, App, ShutdownFailures, AGENT, LAUNCHER_LOG};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,14 +16,17 @@ fn xml(path: &Path) -> io::Result<String> {
     Ok(text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
 }
 
-fn plist(launcher: &Path, log: &Path, release: &Release) -> io::Result<String> {
+// launchd keeps this job across upgrades. Only the daemon compares images.
+const WATCHER: &str = "<!-- McMonad watches for upgrades -->";
+
+fn plist(launcher: &Path, log: &Path) -> io::Result<String> {
     let launcher = xml(launcher)?;
     let log = xml(log)?;
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <!-- Installed McMonad images: {release} -->
+    {WATCHER}
     <key>Label</key><string>{AGENT}</string>
     <key>ProgramArguments</key>
     <array><string>{launcher}</string><string>--daemon</string></array>
@@ -51,8 +51,38 @@ fn matches(file: &Path, text: &str) -> io::Result<bool> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(text.len() as u64 + 1).read_to_end(&mut bytes)?;
-    Ok(bytes == text.as_bytes())
+    // The first live-upgrade watcher recorded a build ID and two device:inode
+    // pairs in its comment. KeepAlive can start a new pair without rewriting it.
+    // Ignore only that old receipt. Jobs predating the watcher still migrate.
+    let limit = text.len() + 200;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(false);
+    }
+    if bytes == text.as_bytes() {
+        return Ok(true);
+    }
+    let Some((head, tail)) = text.split_once(WATCHER) else {
+        return Ok(false);
+    };
+    let receipt = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.strip_prefix(head))
+        .and_then(|s| s.strip_suffix(tail))
+        .and_then(|s| s.strip_prefix("<!-- Installed McMonad images: "))
+        .and_then(|s| s.strip_suffix(" -->"));
+    let Some((build, images)) = receipt.and_then(|s| s.split_once(' ')) else {
+        return Ok(false);
+    };
+    let Some((left, right)) = images.split_once(' ') else {
+        return Ok(false);
+    };
+    let image = |s: &str| {
+        s.split_once(':').is_some_and(|(dev, ino)| dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok())
+    };
+    Ok((build == "unversioned" || super::build_id::BuildId::parse(build.as_bytes()).is_ok())
+        && image(left)
+        && image(right))
 }
 
 fn check(action: &str, status: ExitStatus) -> io::Result<()> {
@@ -139,10 +169,10 @@ impl App {
                 ))
             }
         };
-        let (_installed, release) = self.installed()?;
+        let (_installed, _) = self.installed()?;
         let _owner = edit()?;
         fs::create_dir_all(&agents)?;
-        let text = plist(&self.launcher(), &logs.join(LAUNCHER_LOG), &release)?;
+        let text = plist(&self.launcher(), &logs.join(LAUNCHER_LOG))?;
         let active = loaded(AGENT)?;
         // A previous bootstrap might have failed after publishing its plist.
         if finder && active && matches(&file, &text)? {

@@ -1,6 +1,6 @@
 //! A build stamp binds the two apps to one release. File identities also
 //! distinguish a fresh copy of the same release from the running images.
-use super::{build_id::BuildId, path_var, App, File, Path, PathBuf, CORE_EXE};
+use super::{build_id::BuildId, darwin, path_var, App, File, Path, PathBuf, CORE_EXE};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
@@ -26,17 +26,18 @@ pub(super) struct Release {
     pub(super) bundle: PathBuf,
 }
 
-impl std::fmt::Display for Release {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.build {
-            Some(build) => write!(f, "{build}")?,
-            None => f.write_str("unversioned")?,
+impl Release {
+    pub(super) fn running_core(&self) -> io::Result<Option<darwin::Core>> {
+        let path = self.bundle.join(CORE_EXE);
+        let task = darwin::core_at(&path)?;
+        // A manual replacement may ignore the publication lock. Never adopt
+        // a new task just because its executable now occupies the old path.
+        if image(&path)? != self.core {
+            return Err(io::Error::other(
+                "The sibling executable changed during startup. Refusing to signal the replacement",
+            ));
         }
-        write!(
-            f,
-            " {}:{} {}:{}",
-            self.launcher.device, self.launcher.inode, self.core.device, self.core.inode
-        )
+        Ok(task)
     }
 }
 

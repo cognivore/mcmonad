@@ -193,6 +193,24 @@ fn preserve_recovery_material_on_a_paired_failure() {
 }
 
 #[test]
+fn startup_delays_a_writer_without_queuing_another_activation() {
+    isolated(|dir| {
+        let supervisor = fs::File::open(dir).unwrap();
+        let installer = fs::File::open(dir).unwrap();
+        supervisor.try_lock_shared().unwrap();
+        let mut waits = 0;
+        let result = pair::lock_for_activation(&installer, || waits += 1);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(waits, 60);
+        pair::lock_for_activation(&installer, || supervisor.unlock().unwrap()).unwrap();
+        let conflict = pair::lock_for_activation(&supervisor, || {
+            panic!("an active writer must reject a second install")
+        });
+        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    })
+}
+
+#[test]
 fn reject_overlapping_activations() {
     isolated(|dir| {
         install(

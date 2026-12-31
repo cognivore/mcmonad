@@ -13,7 +13,7 @@ fn supervisor(details: &str) -> Run<NonZeroU32> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Processes {
     supervisor: NonZeroU32,
     core: NonZeroU32,
@@ -54,6 +54,18 @@ impl Processes {
         }
         Ok(())
     }
+
+    fn survived_reopen(self, current: Self, before: u32, after: u32) -> Run<()> {
+        if current != self {
+            return Err(Failure::Setup("Reopening McMonad replaced the upgraded supervisor, core or brain."));
+        }
+        if after.checked_sub(before) != Some(1) {
+            return Err(Failure::Setup(
+                "The upgrade and Finder reopen must complete exactly one new handshake.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
@@ -86,7 +98,29 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
         Ok(_) => eprintln!("New supervisor started"),
         Err(e) => eprintln!("{e}"),
     })?;
-    Processes::installed(guest)?.replaced(old)?;
+    let upgraded = Processes::installed(guest)?;
+    upgraded.replaced(old)?;
+    if watches {
+        // Only reopen after the automatic handoff has succeeded. Force a
+        // fresh Finder entry point and wait for it to finish any bootout.
+        // open itself can succeed even if the launcher reports a failure.
+        let log = "/tmp/mcmonad-reopen.log";
+        guest.exec(
+            "Reopening the upgraded app through Finder",
+            &["open", "-n", "-W", "--stderr", log, "/Applications/MCMonad.app"],
+        )?;
+        upgraded.survived_reopen(Processes::installed(guest)?, started, handshakes(guest)?)?;
+        match guest.exec("Checking the Finder launch result", &["grep", "-Fq", "[mcmonad-launcher]", log]) {
+            Ok(_) => {
+                return Err(Failure::Setup(
+                    "The Finder launcher reported a problem or reinstalled the login job.",
+                ))
+            }
+            Err(Failure::Tool(_, status)) if status.code() == Some(1) => (),
+            Err(e) => return Err(e),
+        }
+        eprintln!("PASS Finder kept the upgraded supervisor, core and brain with one new handshake");
+    }
     if guest.ui(r#"exists process "TextEdit""#)? != "false" {
         return Err(Failure::Setup("TextEdit must be closed before checking a fresh application launch."));
     }
@@ -109,7 +143,16 @@ fn a_new_supervisor_alone_cannot_prove_an_upgrade() {
     let old = Processes { supervisor: pid(101), core: pid(102), brain: pid(103) };
     let new = Processes { supervisor: pid(201), core: pid(202), brain: pid(203) };
     assert!(new.replaced(old).is_ok());
-    assert!(Processes { supervisor: old.supervisor, ..new }.replaced(old).is_err());
-    assert!(Processes { core: old.core, ..new }.replaced(old).is_err());
-    assert!(Processes { brain: old.brain, ..new }.replaced(old).is_err());
+    assert!(new.survived_reopen(new, 4, 5).is_ok());
+    for count in [3, 4, 6] {
+        assert!(new.survived_reopen(new, 4, count).is_err());
+    }
+    for changed in [
+        Processes { supervisor: old.supervisor, ..new },
+        Processes { core: old.core, ..new },
+        Processes { brain: old.brain, ..new },
+    ] {
+        assert!(changed.replaced(old).is_err());
+        assert!(new.survived_reopen(changed, 4, 5).is_err());
+    }
 }

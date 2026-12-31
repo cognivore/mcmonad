@@ -1,0 +1,70 @@
+import ApplicationServices
+import Foundation
+@testable import MCWindowServer
+import Testing
+
+enum AXWindowChecks {
+    @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {
+        var point = CGPoint(x: -12.5, y: 9), size = CGSize(width: 8, height: 0)
+        var error = AXError.cannotComplete
+        let p = try #require(AXValueCreate(.cgPoint, &point))
+        let s = try #require(AXValueCreate(.cgSize, &size))
+        let failure = try #require(AXValueCreate(.axError, &error))
+        #expect(AXWindowService.decodeFrame(position: p, size: s) == CGRect(origin: point, size: size))
+        for invalid: Any? in [nil, NSNull(), failure] {
+            #expect(AXWindowService.decodeFrame(position: invalid, size: s) == nil)
+            #expect(AXWindowService.decodeFrame(position: p, size: invalid) == nil)
+        }
+        #expect(AXWindowService.decodeFrame(position: s, size: p) == nil)
+    }
+
+    @MainActor @Test static func diagnoseTheOriginalFailureWithoutRaising() {
+        let malformed: [AnyObject] = [AXUIElementCreateApplication(getpid()), NSNull()]
+        let cases: [(AXError, CFTypeRef?, AXWindowService.LookupFailure, String)] = [
+            (.cannotComplete, nil, .unavailable(.cannotComplete), "ax-cannot-complete"),
+            (.apiDisabled, nil, .unavailable(.apiDisabled), "ax-api-disabled"),
+            (.success, nil, .malformedList, "ax-invalid-window-list"),
+            (.success, malformed as CFArray, .malformedList, "ax-invalid-window-list"),
+            (.success, [] as CFArray, .noMatch(count: 0), "no-matching-wid-in-ax-windows"),
+        ]
+        for (status, payload, expected, tag) in cases {
+            var reads = 0
+            let lookup = AXWindowService.lookup(windowId: 7, pid: 11, copyWindows: { pid, list in
+                #expect(pid == 11)
+                reads += 1
+                list = payload
+                return status
+            }, identifier: { _, _ in Issue.record("No readable windows"); return .failure })
+            guard case .failure(let cause) = lookup else { Issue.record("Unexpected match"); continue }
+            #expect(cause == expected)
+            #expect(AXAccess.classifyAXFailure(cause) == tag)
+            let result = WindowFocus.raise(lookup) { _ in Issue.record("Raised without a match"); return .failure }
+            #expect(result == (expected == .noMatch(count: 0) ? "wid-not-found-among-0" : "ax-windows-failed"))
+            #expect(reads == 1)
+        }
+    }
+
+    @Test static func eachRaiseNeedsAFreshMatchDespiteUnreadableSiblings() {
+        // An inert AX reference for this test process. No AX reads or actions reach macOS.
+        let element = AXUIElementCreateApplication(getpid())
+        var reads = 0, raises = 0
+        func attempt(listedID: UInt32, action: AXError) -> String {
+            var ids = 0
+            let lookup = AXWindowService.lookup(windowId: .max, pid: getpid(), copyWindows: { _, list in
+                reads += 1
+                list = [element, element] as CFArray
+                return .success
+            }, identifier: { _, id in
+                ids += 1
+                id = ids == 1 ? .max : listedID
+                return ids == 1 ? .invalidUIElement : .success
+            })
+            #expect(ids == 2)
+            return WindowFocus.raise(lookup) { _ in raises += 1; return action }
+        }
+        #expect(attempt(listedID: .max, action: .success) == "ok")
+        #expect(attempt(listedID: .max, action: .cannotComplete) == "ax-raise-error(\(AXError.cannotComplete.rawValue))")
+        #expect(attempt(listedID: 42, action: .success) == "ax-window-id-error(\(AXError.invalidUIElement.rawValue))-among-2")
+        #expect(reads == 3 && raises == 2)
+    }
+}

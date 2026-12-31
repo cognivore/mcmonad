@@ -50,14 +50,10 @@ enum AXAccess {
 
         for snap in snapshots {
             if snap.pid == ownPid { continue }
-            if AXWindowService.findAXWindow(
-                windowId: snap.windowId,
-                pid: snap.pid
-            ) != nil {
-                bridged += 1
-                continue
+            switch AXWindowService.lookup(windowId: snap.windowId, pid: snap.pid) {
+            case .success: bridged += 1
+            case .failure(let error): failureCounts[classifyAXFailure(error), default: 0] += 1
             }
-            failureCounts[classifyAXFailure(pid: snap.pid), default: 0] += 1
         }
 
         logger.info(
@@ -70,44 +66,34 @@ enum AXAccess {
                 .sorted()
                 .joined(separator: ", ")
             alert(
-                title: "AX <-> SkyLight bridge is broken",
+                title: "mcmonad could not match any windows in Accessibility",
                 body: """
-                mcmonad enumerated \(snapshots.count) visible windows via \
-                SkyLight but could not map any of them back to an \
-                AXUIElement. Without this mapping (private SPI \
-                _AXUIElementGetWindow), mcmonad cannot resize, focus, or \
-                close any window — every operation will silently no-op.
+                SkyLight listed \(snapshots.count) visible windows. Accessibility \
+                did not confirm a match for any of the windows checked. \
+                mcmonad cannot move, focus or close a window until it can \
+                match that window to its application.
+
+                Run the check again with an application window open and \
+                responsive. If it still fails, check the Accessibility grant \
+                for mcmonad-core in System Settings. If it is enabled, \
+                report the failure breakdown below.
 
                 Failure breakdown: \(summary)
-
-                Most likely cause: Accessibility permission for mcmonad-core \
-                was revoked or its code signature changed since being \
-                granted. Re-grant it in System Settings > Privacy & \
-                Security > Accessibility. If the problem persists after a \
-                re-grant, this macOS version may have removed \
-                _AXUIElementGetWindow and mcmonad needs to be updated.
                 """
             )
         }
     }
 
-    /// Inspect why findAXWindow failed for a given pid so the user gets
-    /// an actionable failure breakdown rather than a count of nils.
-    private static func classifyAXFailure(pid: pid_t) -> String {
-        let appElement = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            appElement,
-            kAXWindowsAttribute as CFString,
-            &windowsRef
-        )
-        switch result {
-        case .success: return "no-matching-wid-in-ax-windows"
-        case .cannotComplete: return "ax-cannot-complete"
-        case .apiDisabled: return "ax-api-disabled"
-        case .notImplemented: return "ax-not-implemented"
-        case .invalidUIElement: return "ax-invalid-ui-element"
-        default: return "ax-error-\(result.rawValue)"
+    static func classifyAXFailure(_ failure: AXWindowService.LookupFailure) -> String {
+        switch failure {
+        case .noMatch: return "no-matching-wid-in-ax-windows"
+        case .malformedList: return "ax-invalid-window-list"
+        case .unreadableID(let error, _): return "ax-window-id-error(\(error.rawValue))"
+        case .unavailable(.cannotComplete): return "ax-cannot-complete"
+        case .unavailable(.apiDisabled): return "ax-api-disabled"
+        case .unavailable(.notImplemented): return "ax-not-implemented"
+        case .unavailable(.invalidUIElement): return "ax-invalid-ui-element"
+        case .unavailable(let error): return "ax-error-\(error.rawValue)"
         }
     }
 

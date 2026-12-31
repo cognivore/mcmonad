@@ -40,7 +40,7 @@ package enum WindowFocus {
     /// panel's Esc-restores-focus path.
     package static func frontmostFocusedWindow() -> (windowId: UInt32, pid: pid_t)? {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              let window = window(of: pid, attribute: kAXFocusedWindowAttribute) else { return nil }
+              let window = focusedWindow(of: AXUIElementCreateApplication(pid)) else { return nil }
         return (window.id, pid)
     }
 
@@ -51,17 +51,21 @@ package enum WindowFocus {
     /// True only once the caller's target is the main window. Request a
     /// change only while the application still reports this target focused.
     package static func makeMain(_ target: (windowId: UInt32, pid: pid_t)) -> Bool {
-        if window(of: target.pid, attribute: kAXMainWindowAttribute)?.id == target.windowId { return true }
-        if let focused = window(of: target.pid, attribute: kAXFocusedWindowAttribute), focused.id == target.windowId {
+        let app = AXUIElementCreateApplication(target.pid)
+        if window(of: app, attribute: kAXMainWindowAttribute)?.id == target.windowId { return true }
+        if let focused = focusedWindow(of: app), focused.id == target.windowId {
             AXUIElementSetAttributeValue(focused.element, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
         return false
     }
 
-    private static func window(of pid: pid_t, attribute: String) -> (element: AXUIElement, id: CGWindowID)? {
+    static func focusedWindow(of app: AXUIElement) -> (element: AXUIElement, id: CGWindowID)? {
+        window(of: app, attribute: kAXFocusedWindowAttribute)
+    }
+
+    private static func window(of app: AXUIElement, attribute: String) -> (element: AXUIElement, id: CGWindowID)? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
-                                            attribute as CFString, &value) == .success,
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         let element = unsafeDowncast(value as AnyObject, to: AXUIElement.self)
         var id: CGWindowID = 0
@@ -125,29 +129,25 @@ package enum WindowFocus {
 
     // MARK: - AXRaise
 
-    /// Returns a short result tag for FocusLog: "ok", "ax-windows-failed",
-    /// "wid-not-found-among-N", etc. Caller logs.
+    /// Both focus and workspace restoration log the outcome at their call site.
     static func raiseWindow(pid: pid_t, windowId: UInt32) -> String {
-        let appElement = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            appElement,
-            kAXWindowsAttribute as CFString,
-            &windowsRef
-        ) == .success,
-        let windows = windowsRef as? [AXUIElement] else {
-            return "ax-windows-failed"
+        raise(AXWindowService.lookup(windowId: windowId, pid: pid)) {
+            AXUIElementPerformAction($0, kAXRaiseAction as CFString)
         }
+    }
 
-        for window in windows {
-            var wid: CGWindowID = 0
-            if _AXUIElementGetWindow(window, &wid) == .success,
-               wid == CGWindowID(windowId) {
-                AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                return "ok"
-            }
+    static func raise(
+        _ lookup: Result<AXUIElement, AXWindowService.LookupFailure>,
+        perform: (AXUIElement) -> AXError
+    ) -> String {
+        switch lookup {
+        case .failure(.noMatch(let count)): return "wid-not-found-among-\(count)"
+        case .failure(.unreadableID(let error, let count)): return "ax-window-id-error(\(error.rawValue))-among-\(count)"
+        case .failure(.unavailable), .failure(.malformedList): return "ax-windows-failed"
+        case .success(let window):
+            let status = perform(window)
+            return status == .success ? "ok" : "ax-raise-error(\(status.rawValue))"
         }
-        return "wid-not-found-among-\(windows.count)"
     }
 
     // MARK: - Synthetic key-window events

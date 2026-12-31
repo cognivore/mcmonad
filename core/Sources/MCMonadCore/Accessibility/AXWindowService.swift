@@ -107,26 +107,8 @@ package enum AXWindowService {
         let hasFullscreenButton = inFullscreen
             || (hasResolved(4) && buttonState(attr(4)) != .unusable)
 
-        // Read frame
-        let frame: CGRect
-        if let posRaw = attr(5), let sizeRaw = attr(6),
-           CFGetTypeID(posRaw as CFTypeRef) == AXValueGetTypeID(),
-           CFGetTypeID(sizeRaw as CFTypeRef) == AXValueGetTypeID()
-        {
-            let posValue = unsafeDowncast(posRaw as AnyObject, to: AXValue.self)
-            let sizeValue = unsafeDowncast(sizeRaw as AnyObject, to: AXValue.self)
-            var pos = CGPoint.zero
-            var size = CGSize.zero
-            if AXValueGetValue(posValue, .cgPoint, &pos),
-               AXValueGetValue(sizeValue, .cgSize, &size)
-            {
-                frame = CGRect(origin: pos, size: size)
-            } else {
-                frame = .zero
-            }
-        } else {
-            frame = .zero
-        }
+        // Metadata can describe a new window before it has a readable frame.
+        let frame = decodeFrame(position: attr(5), size: attr(6)) ?? .zero
 
         // Determine if dialog
         let isDialog = subrole == "AXDialog"
@@ -189,14 +171,7 @@ package enum AXWindowService {
     /// take hold inside the fullscreen Space. A window that does not
     /// answer is not taken to be.
     static func isFullscreen(_ axWindow: AXUIElement) -> Bool {
-        var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-                  axWindow, kAXFullScreen, &valueRef
-              ) == .success,
-              let valueRef,
-              CFGetTypeID(valueRef) == CFBooleanGetTypeID()
-        else { return false }
-        return CFBooleanGetValue((valueRef as! CFBoolean))
+        flag(kAXFullScreen, on: axWindow)
     }
 
     // MARK: - Set frame
@@ -354,36 +329,6 @@ package enum AXWindowService {
         return true
     }
 
-    // MARK: - Minimize / Show
-
-    /// Set the minimized state of a window via AX.
-    @discardableResult
-    static func setMinimized(windowId: UInt32, minimized: Bool) -> Bool {
-        // We need the PID to find the window. Look it up via SkyLight.
-        guard let snapshot = SkyLightQuery.queryWindow(windowId) else {
-            logger.debug("Cannot find window \(windowId) for minimize toggle")
-            return false
-        }
-
-        guard let axWindow = Self.findAXWindow(windowId: windowId, pid: snapshot.pid) else {
-            logger.debug("AX window not found for minimize: wid=\(windowId)")
-            return false
-        }
-
-        let result = AXUIElementSetAttributeValue(
-            axWindow,
-            kAXMinimizedAttribute as CFString,
-            minimized as CFBoolean
-        )
-
-        if result != .success {
-            logger.debug("AX minimize write failed for wid=\(windowId): \(result.rawValue)")
-            return false
-        }
-
-        return true
-    }
-
     // MARK: - Read frame only
 
     /// Read frame from AX for a given window.
@@ -410,33 +355,31 @@ package enum AXWindowService {
               values.count == 2
         else { return nil }
 
-        let posRaw = values[0] as CFTypeRef
-        let sizeRaw = values[1] as CFTypeRef
+        return decodeFrame(position: values[0], size: values[1])
+    }
 
-        guard CFGetTypeID(posRaw) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRaw) == AXValueGetTypeID()
+    static func decodeFrame(position: Any?, size: Any?) -> CGRect? {
+        guard let position, let size,
+              CFGetTypeID(position as CFTypeRef) == AXValueGetTypeID(),
+              CFGetTypeID(size as CFTypeRef) == AXValueGetTypeID()
         else { return nil }
-
-        let posValue = unsafeDowncast(posRaw, to: AXValue.self)
-        let sizeValue = unsafeDowncast(sizeRaw, to: AXValue.self)
-
+        let posValue = unsafeDowncast(position as AnyObject, to: AXValue.self)
+        let sizeValue = unsafeDowncast(size as AnyObject, to: AXValue.self)
         var pos = CGPoint.zero
-        var size = CGSize.zero
-
+        var dimensions = CGSize.zero
         guard AXValueGetValue(posValue, .cgPoint, &pos),
-              AXValueGetValue(sizeValue, .cgSize, &size)
+              AXValueGetValue(sizeValue, .cgSize, &dimensions)
         else { return nil }
 
-        return CGRect(origin: pos, size: size)
+        return CGRect(origin: pos, size: dimensions)
     }
 
     // MARK: - Internal: AXEnhancedUserInterface
 
-    /// Whether the app currently has AXEnhancedUserInterface enabled.
-    /// Absent or non-boolean ⇒ treated as off (matches yabai).
-    private static func enhancedUserInterfaceEnabled(_ app: AXUIElement) -> Bool {
+    /// Both fullscreen and enhanced UI treat absent or non-boolean flags as off.
+    private static func flag(_ name: CFString, on element: AXUIElement) -> Bool {
         var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXEnhancedUserInterface, &valueRef) == .success,
+        guard AXUIElementCopyAttributeValue(element, name, &valueRef) == .success,
               let valueRef,
               CFGetTypeID(valueRef) == CFBooleanGetTypeID()
         else { return false }
@@ -488,7 +431,7 @@ package enum AXWindowService {
         var suppressed: [AXUIElement] = []
         for pid in pids {
             let app = AXUIElementCreateApplication(pid)
-            if enhancedUserInterfaceEnabled(app) {
+            if flag(kAXEnhancedUserInterface, on: app) {
                 AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface, kCFBooleanFalse)
                 suppressed.append(app)
             }
@@ -507,34 +450,47 @@ package enum AXWindowService {
 
     // MARK: - Internal: find AX element for window
 
-    static func findAXWindow(
-        windowId: UInt32,
-        pid: pid_t
-    ) -> AXUIElement? {
-        let appElement = AXUIElementCreateApplication(pid)
+    enum LookupFailure: Error, Equatable {
+        case unavailable(AXError)
+        case malformedList
+        case noMatch(count: Int)
+        case unreadableID(AXError, count: Int)
+    }
 
-        var windowsRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            appElement,
-            kAXWindowsAttribute as CFString,
-            &windowsRef
-        )
+    static func findAXWindow(windowId: UInt32, pid: pid_t) -> AXUIElement? {
+        try? lookup(windowId: windowId, pid: pid).get()
+    }
 
-        guard result == .success,
-              let windows = windowsRef as? [AXUIElement]
-        else {
-            return nil
-        }
+    /// Read the owner's current list once. An unreadable sibling does not rule
+    /// out a later match, but an incomplete search cannot establish absence.
+    static func lookup(
+        windowId: UInt32, pid: pid_t,
+        copyWindows: (pid_t, inout CFTypeRef?) -> AXError = { pid, list in
+            AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &list)
+        },
+        identifier: (AXUIElement, inout CGWindowID) -> AXError = _AXUIElementGetWindow
+    ) -> Result<AXUIElement, LookupFailure> {
+        var list: CFTypeRef?
+        let status = copyWindows(pid, &list)
+        guard status == .success else { return .failure(.unavailable(status)) }
+        // Swift's array cast can accept NSNull as an AXUIElement. Validate
+        // the complete list before passing any entry to the private bridge.
+        guard let windows = list as? [AnyObject],
+              windows.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
+        else { return .failure(.malformedList) }
 
-        for window in windows {
-            var winId: CGWindowID = 0
-            if _AXUIElementGetWindow(window, &winId) == .success,
-               winId == windowId
-            {
-                return window
+        var firstError: AXError?
+        for entry in windows {
+            let window = unsafeDowncast(entry, to: AXUIElement.self)
+            var id: CGWindowID = 0
+            let result = identifier(window, &id)
+            if result == .success {
+                if id == windowId { return .success(window) }
+            } else if firstError == nil {
+                firstError = result
             }
         }
-
-        return nil
+        if let firstError { return .failure(.unreadableID(firstError, count: windows.count)) }
+        return .failure(.noMatch(count: windows.count))
     }
 }

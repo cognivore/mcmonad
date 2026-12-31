@@ -61,28 +61,9 @@ final class AXFocusTracker {
         // window was opened before we registered the observer — get a
         // focusedWindowChanged event immediately. Without this, focus inside
         // such apps would stay wrong until the user clicks again.
-        if let wid = Self.currentFocusedWindowId(appElement: appElement) {
+        if let wid = WindowFocus.focusedWindow(of: appElement)?.id {
             onFocusedWindowChanged?(wid, pid)
         }
-    }
-
-    /// Read the currently-focused window of an app and return its CGWindowID,
-    /// or nil if AX can't resolve it (permission missing, no focused window,
-    /// or the focused element doesn't have a window id).
-    private static func currentFocusedWindowId(appElement: AXUIElement) -> UInt32? {
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-                appElement,
-                kAXFocusedWindowAttribute as CFString,
-                &focusedRef
-              ) == .success,
-              let focused = focusedRef,
-              CFGetTypeID(focused) == AXUIElementGetTypeID()
-        else { return nil }
-        let element = unsafeDowncast(focused as AnyObject, to: AXUIElement.self)
-        var wid: CGWindowID = 0
-        guard _AXUIElementGetWindow(element, &wid) == .success else { return nil }
-        return UInt32(wid)
     }
 
     func untrackApp(pid: pid_t) {

@@ -31,8 +31,7 @@ main = do
     bounded "peer ownership or cleanup stalled" peers
     bounded "silent startup ignored cancellation" cancellation
     bounded "interleaved startup stalled" interleaved
-    forM_ stages $ \(stage, response) ->
-        bounded ("startup limits stalled for " ++ show stage) (handshakeLimits stage response)
+    forM_ stages (uncurry handshakeLimits)
     putStrLn "Core peer checks and startup event, byte and time limits passed."
     putStrLn "Socket fragmentation, deadlines, burst ordering, EOF and size limits passed."
 
@@ -167,11 +166,12 @@ handshakeLimits stage response = do
         exceeds prefix bound n size = pairWith Lines.new $ \peer reader ->
             writing (sendAll peer prefix) $
                 startupFailure (Startup.Exhausted stage bound n size) (takeReply reader)
-    fits many count
-    exceeds (many <> small) Startup.Events (count + 1) (3 * (count + 1))
-    fits (large <> large) 2
-    exceeds (large <> BS.drop 2 large <> small) Startup.Bytes 3 (bytes + 1)
-    pairWith Lines.new $ \peer reader -> do
+        check scenario = bounded (show stage ++ " stalled at " ++ scenario)
+    check "exact event limit" $ fits many count
+    check "event overflow" $ exceeds (many <> small) Startup.Events (count + 1) (3 * (count + 1))
+    check "exact byte limit" $ fits (large <> large) 2
+    check "byte overflow" $ exceeds (large <> BS.drop 2 large <> small) Startup.Bytes 3 (bytes + 1)
+    check "partial line deadline" $ pairWith Lines.new $ \peer reader -> do
         sendAll peer (small <> "{\"event\":\"PRIVATE")
         now <- getMonotonicTimeNSec
         let due = now + 100_000_000

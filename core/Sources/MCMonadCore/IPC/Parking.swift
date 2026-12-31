@@ -77,21 +77,23 @@ struct Parking {
         if isWatching(watch) { active[watch.windowId] = nil }
     }
 
-    /// A window pulled back by macOS needs a free edge on every later
-    /// hide. A different owner of the same window number starts fresh.
-    mutating func returned(_ watch: Watch, observed: WindowSnapshot, screens: [ScreenInfo]) -> Bool {
-        guard watch.intent == .park, isWatching(watch),
-              observed.windowId == watch.windowId, observed.pid == watch.pid,
-              !isAlreadyParked(observed.frame, screens: screens)
-        else { return false }
-        strays[watch.windowId] = watch.pid
-        return true
+    private func currentHide(_ window: WindowSnapshot) -> Watch? {
+        guard let watch = active[window.windowId], watch.intent == .park, watch.pid == window.pid
+        else { return nil }
+        return watch
     }
 
-    func plan(_ window: WindowSnapshot, screens: [ScreenInfo]) -> Plan {
+    func returned(_ watch: Watch, observed: WindowSnapshot, screens: [ScreenInfo]) -> Bool {
+        currentHide(observed) === watch && !isAlreadyParked(observed.frame, screens: screens)
+    }
+
+    mutating func plan(_ window: WindowSnapshot, screens: [ScreenInfo]) -> Plan {
         guard !screens.isEmpty else { return .noScreen }
         guard !isAlreadyParked(window.frame, screens: screens) else { return .alreadyParked }
         guard let screen = destinationScreen(for: window.frame, among: screens) else { return .noScreen }
+        // Either a timer or another hide may be the first to observe that
+        // this window came back. Use a free edge from that observation on.
+        if currentHide(window) != nil { strays[window.windowId] = window.pid }
         let stray = strays[window.windowId] == window.pid
         let size = window.frame.size
         let fallback = stray ? fallbackParkOrigin(for: screen.frame, among: screens, windowSize: size) : nil

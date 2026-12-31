@@ -53,7 +53,7 @@ enum FramePlanChecks {
             ScreenInfo(screenId: id, frame: frame, uuid: "u\(id)", name: "s\(id)", role: .primary)
         }
         let window = snapshot(CGRect(x: 150, y: 50, width: 400, height: 300))
-        let parking = Parking()
+        var parking = Parking()
         guard case let .move(target, _, _) = parking.plan(window, screens: screens) else {
             Issue.record("A visible window needs a parking target.")
             return
@@ -164,6 +164,31 @@ enum FramePlanChecks {
         #expect(!parking.isWatching(last))
     }
 
+    @Test static func aRepeatedHideCanSeeAnEscapeBeforeTheTimerFires() {
+        let visible = snapshot(CGRect(x: 1100, y: 100, width: 400, height: 300))
+        var parking = Parking()
+        let initial = parking.plan(visible, screens: row)
+        guard case let .move(corner, _, false) = initial else {
+            Issue.record("A first hide needs the ordinary parking corner.")
+            return
+        }
+        let old = parking.watch(visible)
+        #expect(parking.plan(snapshot(corner), screens: row) == .alreadyParked)
+        parking.finish(old)
+        #expect(parking.plan(visible, screens: row) == initial)
+        let current = parking.watch(visible)
+        parking.hiding(visible.windowId, pid: visible.pid)
+        let escaped = parking.plan(visible, screens: row)
+        guard case let .move(fallback, _, true) = escaped else {
+            Issue.record("The same window came back during its watch. A repeated hide must use the free edge.")
+            return
+        }
+        #expect(fallback != corner)
+        #expect(isAlreadyParked(fallback.offsetBy(dx: 0, dy: -500), screens: row))
+        parking.finish(current)
+        #expect(parking.plan(visible, screens: row) == escaped)
+    }
+
     @Test static func onlyTheCurrentHideCanMoveAWindowAgain() {
         let frame = CGRect(x: 1100, y: 100, width: 400.25, height: 300.5)
         let first = snapshot(frame)
@@ -187,11 +212,12 @@ enum FramePlanChecks {
         let corner = CGRect(origin: CGPoint(x: 1999, y: 799), size: frame.size)
         let ordinary = Parking.Plan.move(target: corner, screen: row[1].frame, stray: false)
         #expect(parking.plan(first, screens: []) == .noScreen)
-        #expect(parking.plan(first, screens: row) == ordinary)
         #expect(parking.plan(snapshot(corner), screens: row) == .alreadyParked)
         #expect(!returned(current, snapshot(corner)))
         #expect(returned(current, first))
+        let retried = parking.plan(first, screens: row)
         parking.finish(current)
+        #expect(parking.plan(first, screens: row) == retried)
         #expect(!parking.isWatching(current))
         #expect(parking.plan(replacement, screens: row) == ordinary)
         guard case .move(let safe, _, true) = parking.plan(first, screens: row) else {

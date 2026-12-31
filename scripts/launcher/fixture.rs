@@ -52,7 +52,11 @@ fn main() {
         assert_eq!(&args[..2], &["-W", "--stdout"]);
         assert_eq!(&args[3], "--stderr");
         assert_eq!(args[2], args[4]);
-        let app = Path::new(&args[5]);
+        assert_eq!(args[5], "--env");
+        let (owner, launched) = args[6].strip_prefix("MCMONAD_SUPERVISOR=").unwrap().split_once(':').unwrap();
+        assert!(owner.parse::<i32>().unwrap() > 1);
+        assert!(launched.parse::<u64>().unwrap() > 0);
+        let app = Path::new(&args[7]);
         let log = home.join("Library/Logs/mcmonad-core.log");
         assert_eq!(Path::new(&args[2]), log);
         assert!(app.starts_with(&home));

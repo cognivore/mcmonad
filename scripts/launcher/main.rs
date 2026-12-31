@@ -382,6 +382,8 @@ impl App {
                             .arg(&core_log)
                             .arg("--stderr")
                             .arg(&core_log)
+                            .arg("--env")
+                            .arg(darwin::supervision())
                             .arg(&running.bundle)
                             .stderr(append(&logs.join(LAUNCHER_LOG))?)
                             .spawn()?;

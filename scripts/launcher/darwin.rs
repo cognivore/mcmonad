@@ -16,6 +16,7 @@ type AuditToken = [u32; 8];
 
 unsafe extern "C" {
     fn getuid() -> u32;
+    fn mach_absolute_time() -> u64;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
     fn proc_listpidspath(
@@ -37,6 +38,15 @@ unsafe extern "C" {
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { getuid() }
+}
+
+// If a Finder copy unlinks the core before its first observation, the
+// new process can still notice the end of the supervisor that opened it.
+pub fn supervision() -> String {
+    // SAFETY: the monotonic clock has no preconditions. The kernel reports
+    // process birth in the same units. This process already owns the pid.
+    let stamp = unsafe { mach_absolute_time() };
+    format!("MCMONAD_SUPERVISOR={}:{stamp}", std::process::id())
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

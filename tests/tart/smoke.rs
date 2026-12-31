@@ -176,12 +176,16 @@ fn stale_login(guest: &Guest) -> Run<()> {
     Ok(())
 }
 
-fn login_job(guest: &Guest) -> Run<String> {
+fn login_target(guest: &Guest) -> Run<String> {
     let uid = guest
         .exec("Checking the login user", &["id", "-u", "admin"])?
         .parse::<NonZeroU32>()
         .map_err(|_| Failure::Setup("Expected a non-root guest login."))?;
-    let job = format!("gui/{uid}/com.mcmonad.agent");
+    Ok(format!("gui/{uid}/com.mcmonad.agent"))
+}
+
+fn login_job(guest: &Guest) -> Run<String> {
+    let job = login_target(guest)?;
     let details = guest.exec("Checking the login agent", &["launchctl", "print", &job])?;
     if !details.lines().any(|line| line.trim() == "state = running") {
         return Err(Failure::Setup("Finder left the window manager outside the login agent."));

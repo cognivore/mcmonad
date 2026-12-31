@@ -2,7 +2,7 @@
 //! Accessibility pane again. A process can keep its argv after a rename.
 
 use crate::guest::{wait, Failure, Guest, Run, Upgrade};
-use crate::{app_pid, handshakes, login_job, BRAIN, CORE};
+use crate::{app_pid, handshakes, login_job, login_target, BRAIN, CORE};
 use std::num::NonZeroU32;
 
 fn supervisor(details: &str) -> Run<NonZeroU32> {
@@ -68,6 +68,32 @@ impl Processes {
     }
 }
 
+// Simulate losing the supervisor before it can signal its sibling. The
+// launchd job is selected by label and only inside the disposable guest.
+fn lose_supervisor(guest: &Guest, old: Processes) -> Run<()> {
+    let started = handshakes(guest)?;
+    let job = login_target(guest)?;
+    guest.exec("Stopping just the guest supervisor", &["launchctl", "kill", "SIGKILL", &job])?;
+    wait("the core to notice its supervisor exiting", 15, || {
+        guest.exec(
+            "Checking the core retired itself",
+            &[
+                "grep",
+                "-Fq",
+                "The launcher exited. Restoring parked windows",
+                "/Users/admin/Library/Logs/mcmonad-core.log",
+            ],
+        )?;
+        Ok(None)
+    })?;
+    wait("the new launchd job and its children to reconnect", 30, || {
+        Ok((handshakes(guest)? <= started).then(|| "no replacement handshake".into()))
+    })?;
+    Processes::installed(guest)?.replaced(old)?;
+    eprintln!("PASS a lost supervisor retired its own core and launchd restored the pair");
+    Ok(())
+}
+
 pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
     guest.stage_upgrade(upgrade)?;
     let old = Processes::installed(guest)?;
@@ -120,6 +146,7 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
             Err(e) => return Err(e),
         }
         eprintln!("PASS Finder kept the upgraded supervisor, core and brain with one new handshake");
+        lose_supervisor(guest, upgraded)?;
     }
     if guest.ui(r#"exists process "TextEdit""#)? != "false" {
         return Err(Failure::Setup("TextEdit must be closed before checking a fresh application launch."));

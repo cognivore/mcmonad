@@ -226,11 +226,11 @@
     "menu": {
       "flake": false,
       "locked": {
-        "lastModified": 1798603061,
-        "narHash": "sha256-zzXvVOln17FNTDc7CdYu2Yinzuy73UQyPiroAN3fTrQ=",
+        "lastModified": 1798685883,
+        "narHash": "sha256-BBDNzH3POY63UnalD2JCZtEuPSJb4jv2VNQ8Qct5xQo=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-menu",
-        "rev": "11305658b9eff51d0aa94b540ccff3ac52e7b7e7",
+        "rev": "220b96b0af41aee5755afb344c94ff07486f2b08",
         "type": "github"
       },
       "original": {

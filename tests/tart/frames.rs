@@ -33,6 +33,19 @@ impl App {
         }
     }
 
+    // Hold the observer still until AX confirms the document has come
+    // back. Otherwise a quick repair can hide the initial escape.
+    pub fn pull_onto_screen(self, guest: &Guest) -> Run<()> {
+        guest.while_paused(crate::CORE, || {
+            guest.ui(&format!("set position of {} to {{80, 40}}", self.window()))?;
+            wait("the document to move back onto the screen", 2, || {
+                let frame = self.frame(guest)?;
+                eprintln!("Induced escape observed {frame:?}");
+                Ok(frame.fits(Slot::Parked).then(|| format!("still parked at {frame:?}")))
+            })
+        })
+    }
+
     pub fn frame(self, guest: &Guest) -> Run<Frame> {
         let window = self.window();
         let raw = guest.ui(&format!("get {{position of {window}, size of {window}}}"))?;

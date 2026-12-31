@@ -218,6 +218,24 @@ fn handshakes(guest: &Guest) -> Run<u32> {
         .map_err(|_| Failure::Setup("Missing the brain's startup count."))
 }
 
+fn restart(guest: &Guest, which: &str, path: &str) -> Run<()> {
+    eprintln!("Restarting {which}");
+    let started = handshakes(guest)?;
+    let old = app_pid(guest, path)?;
+    guest.exec("Stopping one bundled process", &["pkill", "-TERM", "-x", "-f", path])?;
+    wait("the launcher to replace the stopped process", 20, || {
+        Ok((app_pid(guest, path)? == old).then(|| "the old PID".into()))
+    })?;
+    wait("the restarted brain and daemon to reconnect", 20, || {
+        let count = handshakes(guest)?;
+        Ok((count <= started).then(|| format!("no handshake after start {started}")))
+    })?;
+    // The handshake precedes initialLayout. Leave the desktop untouched
+    // through the 600 ms focus settling interval before sampling AX.
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    Ok(())
+}
+
 fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
@@ -299,20 +317,7 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
         // Restoring the first tile by default would mask a lost selection.
         guest.press(FocusNext)?;
         expect(guest, "TextEdit owns focus before restart", Some(TextEdit), &pair)?;
-        eprintln!("Restarting {which}");
-        let started = handshakes(guest)?;
-        let old = app_pid(guest, path)?;
-        guest.exec("Stopping one bundled process", &["pkill", "-TERM", "-x", "-f", path])?;
-        wait("the launcher to replace the stopped process", 20, || {
-            Ok((app_pid(guest, path)? == old).then(|| "the old PID".into()))
-        })?;
-        wait("the restarted brain and daemon to reconnect", 20, || {
-            let count = handshakes(guest)?;
-            Ok((count <= started).then(|| format!("no handshake after start {started}")))
-        })?;
-        // The handshake precedes initialLayout. Leave the desktop untouched
-        // through the 600 ms focus settling interval before sampling AX.
-        std::thread::sleep(std::time::Duration::from_millis(750));
+        restart(guest, which, path)?;
         expect(guest, "restart preserves TextEdit focus before switching views", Some(TextEdit), &pair)?;
         guest.press(FocusNext)?;
         expect(guest, "one focus step returns to Terminal after restart", Some(Terminal), &pair)?;

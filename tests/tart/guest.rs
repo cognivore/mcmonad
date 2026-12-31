@@ -143,6 +143,34 @@ impl Guest {
         run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
     }
 
+    pub fn while_paused(&self, process: &str, check: impl FnOnce() -> Run<()>) -> Run<()> {
+        let signal = |op, how| self.exec(op, &["pkill", how, "-x", "-f", process]).map(drop);
+        signal("Pausing the guest process", "-STOP")?;
+        finish(check(), signal("Resuming the guest process", "-CONT"))
+    }
+
+    // Give nc one second to disconnect before allowing a decision. The
+    // brain rejects requests older than two seconds. A slow guest must
+    // still prove that the move happened by observing the actual windows.
+    pub fn disconnect(&self, args: &[&str]) -> Run<()> {
+        const SOCKET: &str = "/Users/admin/.config/mcmonad/query.sock";
+        let encode = ["jq", "-cn", "--args", "$ARGS.positional", "--", "v1"];
+        let mut request = run("Encoding the interrupted request", "4", &[&encode[..], args].concat(), None)?;
+        request.push('\n');
+        self.while_paused(crate::BRAIN, || {
+            let reply = run(
+                "Disconnecting before the brain can answer",
+                "6",
+                &["tart", "exec", "-i", &self.0, "/usr/bin/nc", "-U", "-w", "1", SOCKET],
+                Some(request.as_bytes()),
+            )?;
+            if !reply.is_empty() {
+                return Err(Failure::Setup("The interrupted request unexpectedly received an answer."));
+            }
+            Ok(())
+        })
+    }
+
     // Transfer only the application. All terminal state belongs to the guest.
     pub fn install_ghostty(&self) -> Run<()> {
         run(

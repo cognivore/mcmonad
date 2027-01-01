@@ -7,7 +7,7 @@ import os
 // MARK: - Private AX bridge
 
 @_silgen_name("_AXUIElementGetWindow")
-func _AXUIElementGetWindow(
+private func _AXUIElementGetWindow(
     _ element: AXUIElement,
     _ windowId: inout CGWindowID
 ) -> AXError
@@ -17,14 +17,87 @@ func _AXUIElementGetWindow(
 /// through an animated path and land late or in the wrong place. Window
 /// managers (yabai, Amethyst, AeroSpace) disable it around frame writes and
 /// restore it afterwards — so do we.
-/// `nonisolated(unsafe)`: an immutable CFString constant, like the framework's
-/// own kAX* attributes (matches FrameLog's global-state pattern).
-nonisolated(unsafe) private let kAXEnhancedUserInterface = "AXEnhancedUserInterface" as CFString
+private let kAXEnhancedUserInterface = "AXEnhancedUserInterface"
+private let kAXFullScreen = "AXFullScreen"
 
-/// Whether a window is in native fullscreen. Undocumented, but the attribute
-/// every application with fullscreen windows answers. `nonisolated(unsafe)`:
-/// an immutable CFString constant, as above.
-nonisolated(unsafe) private let kAXFullScreen = "AXFullScreen" as CFString
+// AX returns CF objects. A failed operation may still have filled the out
+// parameter. Keep its status but never use that value.
+struct AXAttribute {
+    /// Status of the copy operation. A successful batch can still
+    /// return a boxed AX error in place of a particular attribute.
+    let status: AXError
+    fileprivate let value: CFTypeRef?
+
+    init(_ raw: CFTypeRef?, status: AXError = .success) {
+        self.status = status
+        value = status == .success && !(raw is NSError) ? raw : nil
+    }
+
+    var string: String? { value as? String }
+
+    var element: AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    /// Fullscreen and enhanced UI treat an absent or non-boolean flag as off.
+    var isTrue: Bool {
+        guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return CFBooleanGetValue(unsafeDowncast(value, to: CFBoolean.self))
+    }
+
+    /// Calculator has a disabled zoom button. A boxed AX error is not
+    /// a button either. A *real* button whose owner times out is unknown:
+    /// taking silence for "disabled" would float an ordinary slow window.
+    func usableButton(read: (AXUIElement) -> AXAttribute = { $0.read(kAXEnabledAttribute) }) -> Bool {
+        guard let element else { return false }
+        let answer = read(element)
+        return answer.status == .cannotComplete || answer.isTrue
+    }
+}
+
+extension AXUIElement {
+    func read(_ name: String) -> AXAttribute {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(self, name as CFString, &value)
+        return AXAttribute(value, status: status)
+    }
+
+    func windowID() -> CGWindowID? {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(self, &id) == .success ? id : nil
+    }
+}
+
+/// Pair each answer with the name used in this same request. The frame-only
+/// path uses the same decoder without asking for the rest of the metadata.
+struct AXBatch {
+    private let answers: [String: AXAttribute]
+
+    init?(names: [String], values: [AnyObject]) {
+        guard names.count == values.count else { return nil }
+        var attributes = [String: AXAttribute](minimumCapacity: names.count)
+        for (name, value) in zip(names, values) {
+            attributes[name] = AXAttribute(value)
+        }
+        answers = attributes
+    }
+
+    static func read(_ names: [String], from window: AXUIElement) -> AXBatch? {
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(window, names as CFArray, [], &raw) == .success,
+              let values = raw as? [AnyObject] else { return nil }
+        return AXBatch(names: names, values: values)
+    }
+
+    subscript(name: String) -> AXAttribute {
+        answers[name] ?? AXAttribute(nil, status: .noValue)
+    }
+
+    var frame: CGRect? {
+        AXWindowService.decodeFrame(position: self[kAXPositionAttribute].value, size: self[kAXSizeAttribute].value)
+    }
+}
 
 /// A single, pre-encoded write. Each selector travels with the matching
 /// AXValue and the rectangle a frame trace should describe.
@@ -69,129 +142,50 @@ package enum AXWindowService {
 
     // MARK: - Window info
 
+    private static let geometry = [kAXPositionAttribute, kAXSizeAttribute]
+    private static let metadata = geometry + [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXCloseButtonAttribute,
+        kAXFullScreenButtonAttribute, kAXZoomButtonAttribute, kAXFullScreen,
+    ]
+
     /// Read metadata for a window identified by windowId + pid.
-    /// Returns nil if the window or app is not accessible.
     static func info(windowId: UInt32, pid: pid_t) -> WindowInfo? {
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
+        guard let window = findAXWindow(windowId: windowId, pid: pid) else {
             logger.debug("AX window not found: wid=\(windowId) pid=\(pid)")
             return nil
         }
-
-        let appElement = AXUIElementCreateApplication(pid)
-
-        // Batch-fetch window attributes
-        let attributeNames: [CFString] = [
-            kAXRoleAttribute as CFString,
-            kAXSubroleAttribute as CFString,
-            kAXTitleAttribute as CFString,
-            kAXCloseButtonAttribute as CFString,
-            kAXFullScreenButtonAttribute as CFString,
-            kAXPositionAttribute as CFString,
-            kAXSizeAttribute as CFString,
-            kAXZoomButtonAttribute as CFString,
-            kAXFullScreen,
-        ]
-
-        var valuesRef: CFArray?
-        let batchResult = AXUIElementCopyMultipleAttributeValues(
-            axWindow,
-            attributeNames as CFArray,
-            AXCopyMultipleAttributeOptions(rawValue: 0),
-            &valuesRef
-        )
-
-        guard batchResult == .success,
-              let values = valuesRef as? [Any?],
-              values.count >= 9
-        else {
+        guard let batch = AXBatch.read(metadata, from: window) else {
             logger.debug("Failed to batch-fetch AX attributes for wid=\(windowId)")
             return nil
         }
+        let name = AXUIElementCreateApplication(pid).read(kAXTitleAttribute).string
+        let app = NSRunningApplication(processIdentifier: pid)
+        return describe(batch, windowId: windowId, pid: pid,
+                        appName: name ?? app?.localizedName, bundleId: app?.bundleIdentifier)
+    }
 
-        func attr(_ index: Int) -> Any? {
-            guard values.indices.contains(index) else { return nil }
-            let v = values[index]
-            if v is NSError { return nil }
-            return v
-        }
+    static func describe(
+        _ batch: AXBatch, windowId: UInt32, pid: pid_t, appName: String?, bundleId: String?,
+        readEnabled: (AXUIElement) -> AXAttribute = { $0.read(kAXEnabledAttribute) }
+    ) -> WindowInfo {
+        let role = batch[kAXRoleAttribute].string
+        let subrole = batch[kAXSubroleAttribute].string
+        // Preserve the manage hook's presence test. Actually pressing the
+        // button requires a freshly resolved AXUIElement in closeWindow.
+        let hasClose = batch[kAXCloseButtonAttribute].value != nil
+        let dialog = subrole == "AXDialog"
+            || (role == kAXWindowRole && subrole != kAXStandardWindowSubrole && !hasClose)
 
-        func hasResolved(_ index: Int) -> Bool {
-            attr(index) != nil
-        }
-
-        let role = attr(0) as? String
-        let subrole = attr(1) as? String
-        let title = attr(2) as? String
-
-        // A window in native fullscreen can be made full screen and
-        // resized, whatever its buttons say while it is: its zoom button is
-        // not usable there.
-        let inFullscreen = attr(8) as? Bool ?? false
-
-        let hasCloseButton = hasResolved(3)
-        // Some windows that don't really support fullscreen (System
-        // Settings, Calculator) report the attribute as "resolved" by this
-        // batch call — the underlying AX error comes back boxed as a value
-        // rather than caught by the NSError filter above — so presence
-        // alone isn't a reliable signal; the element itself has to check
-        // out and be enabled too.
-        let hasFullscreenButton = inFullscreen
-            || (hasResolved(4) && buttonState(attr(4)) != .unusable)
-
-        // Metadata can describe a new window before it has a readable frame.
-        let frame = decodeFrame(position: attr(5), size: attr(6)) ?? .zero
-
-        // Determine if dialog
-        let isDialog = subrole == "AXDialog"
-            || (role == kAXWindowRole as String
-                && subrole != kAXStandardWindowSubrole as String
-                && !hasCloseButton)
-
-        // Determine if fixed-size (no real zoom button). Same unreliable-
-        // presence issue as kAXFullScreenButtonAttribute above, but for a
-        // different app: Calculator's zoom button resolves in the batch
-        // call while disabled, so presence alone isn't enough -- the
-        // element has to be enabled too. (System Settings' zoom button, by
-        // contrast, genuinely is enabled -- it really is resizable now, so
-        // it won't be caught here; that's a real window, not a false
-        // presence.) The subrole check this used to also require never
-        // actually discriminated anything: every window here (fixed or
-        // not) reports "AXStandardWindow".
-        let hasZoomButton = hasResolved(7) && buttonState(attr(7)) != .unusable
-        let isFixedSize = !hasZoomButton && !inFullscreen
-
-        // App name and bundle ID
-        var appName: String?
-        var bundleId: String?
-
-        var appTitleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(
-            appElement,
-            kAXTitleAttribute as CFString,
-            &appTitleRef
-        ) == .success {
-            appName = appTitleRef as? String
-        }
-
-        if let runningApp = NSRunningApplication(processIdentifier: pid) {
-            bundleId = runningApp.bundleIdentifier
-            if appName == nil {
-                appName = runningApp.localizedName
-            }
-        }
-
+        // Native fullscreen itself establishes both capabilities, even
+        // while the zoom button is disabled. Geometry may arrive later.
+        let full = batch[kAXFullScreen].value as? Bool ?? false
+        let canEnter = full || batch[kAXFullScreenButtonAttribute].usableButton(read: readEnabled)
+        let resizable = full || batch[kAXZoomButtonAttribute].usableButton(read: readEnabled)
         return WindowInfo(
-            windowId: windowId,
-            pid: pid,
-            title: title,
-            appName: appName,
-            bundleId: bundleId,
-            subrole: subrole,
-            isDialog: isDialog,
-            isFixedSize: isFixedSize,
-            hasCloseButton: hasCloseButton,
-            hasFullscreenButton: hasFullscreenButton,
-            frame: frame
+            windowId: windowId, pid: pid, title: batch[kAXTitleAttribute].string,
+            appName: appName, bundleId: bundleId, subrole: subrole,
+            isDialog: dialog, isFixedSize: !resizable,
+            hasCloseButton: hasClose, hasFullscreenButton: canEnter, frame: batch.frame ?? .zero
         )
     }
 
@@ -202,7 +196,7 @@ package enum AXWindowService {
     /// take hold inside the fullscreen Space. A window that does not
     /// answer is not taken to be.
     static func isFullscreen(_ axWindow: AXUIElement) -> Bool {
-        flag(kAXFullScreen, on: axWindow)
+        axWindow.read(kAXFullScreen).isTrue
     }
 
     // MARK: - Set frame
@@ -291,32 +285,16 @@ package enum AXWindowService {
             return false
         }
 
-        var closeButtonRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            axWindow,
-            kAXCloseButtonAttribute as CFString,
-            &closeButtonRef
-        )
-
-        guard result == .success, let closeButtonRef else {
-            logger.debug("No close button for wid=\(windowId)")
+        let button = axWindow.read(kAXCloseButtonAttribute)
+        guard let element = button.element else {
+            if button.value == nil {
+                logger.debug("No close button for wid=\(windowId) status=\(button.status.rawValue)")
+            } else {
+                logger.debug("Close button is not an AXUIElement for wid=\(windowId)")
+            }
             return false
         }
-
-        guard CFGetTypeID(closeButtonRef) == AXUIElementGetTypeID() else {
-            logger.debug("Close button is not an AXUIElement for wid=\(windowId)")
-            return false
-        }
-
-        let buttonElement = unsafeDowncast(
-            closeButtonRef as AnyObject,
-            to: AXUIElement.self
-        )
-        let pressResult = AXUIElementPerformAction(
-            buttonElement,
-            kAXPressAction as CFString
-        )
-
+        let pressResult = AXUIElementPerformAction(element, kAXPressAction as CFString)
         if pressResult != .success {
             logger.debug(
                 "AXPress on close button failed for wid=\(windowId): \(pressResult.rawValue)"
@@ -331,29 +309,8 @@ package enum AXWindowService {
 
     /// Read frame from AX for a given window.
     package static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
-            return nil
-        }
-
-        let attributes = [
-            kAXPositionAttribute as CFString,
-            kAXSizeAttribute as CFString,
-        ] as CFArray
-
-        var valuesPtr: CFArray?
-        let result = AXUIElementCopyMultipleAttributeValues(
-            axWindow,
-            attributes,
-            AXCopyMultipleAttributeOptions(rawValue: 0),
-            &valuesPtr
-        )
-
-        guard result == .success,
-              let values = valuesPtr as? [Any],
-              values.count == 2
-        else { return nil }
-
-        return decodeFrame(position: values[0], size: values[1])
+        guard let window = findAXWindow(windowId: windowId, pid: pid) else { return nil }
+        return AXBatch.read(geometry, from: window)?.frame
     }
 
     static func decodeFrame(position: Any?, size: Any?) -> CGRect? {
@@ -374,47 +331,6 @@ package enum AXWindowService {
 
     // MARK: - Internal: AXEnhancedUserInterface
 
-    /// Both fullscreen and enhanced UI treat absent or non-boolean flags as off.
-    private static func flag(_ name: CFString, on element: AXUIElement) -> Bool {
-        var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name, &valueRef) == .success,
-              let valueRef,
-              CFGetTypeID(valueRef) == CFBooleanGetTypeID()
-        else { return false }
-        return CFBooleanGetValue((valueRef as! CFBoolean))
-    }
-
-    /// What is known about a title-bar button the batch read resolved.
-    private enum ButtonState {
-        /// A real button that reports itself enabled.
-        case enabled
-        /// Not a button at all (the batch read boxes an AX error as a
-        /// value for some windows), or a button that reports itself
-        /// disabled. Either way the window lacks the capability.
-        case unusable
-        /// A real button whose enabled state could not be read: the
-        /// application did not answer in time. Nothing is known.
-        case unanswered
-    }
-
-    /// Classify a resolved title-bar button attribute. Only positive
-    /// evidence makes a button `unusable`. An application that is slow to
-    /// answer says nothing about its window, and reading that silence as
-    /// "no fullscreen button" would float a window that should tile (the
-    /// default manage hook floats windows without one).
-    private static func buttonState(_ element: Any?) -> ButtonState {
-        guard let element,
-              CFGetTypeID(element as CFTypeRef) == AXUIElementGetTypeID()
-        else { return .unusable }
-        let axElement = unsafeDowncast(element as AnyObject, to: AXUIElement.self)
-        var valueRef: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(axElement, kAXEnabledAttribute as CFString, &valueRef)
-        guard status == .success, let valueRef, CFGetTypeID(valueRef) == CFBooleanGetTypeID() else {
-            return status == .cannotComplete ? .unanswered : .unusable
-        }
-        return CFBooleanGetValue((valueRef as! CFBoolean)) ? .enabled : .unusable
-    }
-
     /// Clear AXEnhancedUserInterface on every app in `pids` where it is
     /// currently set, returning the app elements that were cleared so the
     /// caller can hand them to 'restoreEnhancedUserInterface' when its
@@ -429,8 +345,8 @@ package enum AXWindowService {
         var suppressed: [AXUIElement] = []
         for pid in pids {
             let app = AXUIElementCreateApplication(pid)
-            if flag(kAXEnhancedUserInterface, on: app) {
-                AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface, kCFBooleanFalse)
+            if app.read(kAXEnhancedUserInterface).isTrue {
+                AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface as CFString, kCFBooleanFalse)
                 suppressed.append(app)
             }
         }
@@ -442,7 +358,7 @@ package enum AXWindowService {
     /// on the flag being left the way its owner set it.
     static func restoreEnhancedUserInterface(_ apps: [AXUIElement]) {
         for app in apps {
-            AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface as CFString, kCFBooleanTrue)
         }
     }
 

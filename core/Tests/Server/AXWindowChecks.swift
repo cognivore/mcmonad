@@ -63,6 +63,57 @@ enum AXWindowChecks {
         }
     }
 
+    @Test static func attributesRejectWrongTypesAndFailedReads() throws {
+        let element = AXUIElementCreateApplication(getpid())
+        let title = "example" as CFString
+        #expect(AXAttribute(title).string == "example")
+        #expect(AXAttribute(title).element == nil)
+        #expect(AXAttribute(title, status: .cannotComplete).string == nil)
+        #expect(AXAttribute(element, status: .invalidUIElement).element == nil)
+        #expect(AXAttribute(kCFBooleanTrue).isTrue)
+        #expect(!AXAttribute(kCFBooleanFalse).isTrue)
+        #expect(!AXAttribute(NSNumber(value: 1)).isTrue)
+        #expect(!AXAttribute(kCFBooleanTrue, status: .apiDisabled).isTrue)
+        var error = AXError.noValue
+        let box = try #require(AXValueCreate(.axError, &error))
+        for value in [box as AnyObject, title as AnyObject, NSNull()] {
+            let usable = AXAttribute(value).usableButton { _ in
+                Issue.record("Only a button element can be queried for its enabled state")
+                return AXAttribute(kCFBooleanTrue)
+            }
+            #expect(!usable)
+        }
+    }
+
+    @Test static func batchMatchesNamesAndKeepsSlowWindowsResizable() throws {
+        let window = AXUIElementCreateApplication(getpid())
+        let names = [kAXZoomButtonAttribute, kAXTitleAttribute, kAXFullScreenButtonAttribute, kAXRoleAttribute]
+        let values: [AnyObject] = [window, "" as NSString, window, kAXWindowRole as NSString]
+        #expect(AXBatch(names: names, values: Array(values.dropLast())) == nil)
+        #expect(AXBatch(names: names, values: values + [window]) == nil)
+        let batch = try #require(AXBatch(names: names, values: values))
+        #expect(batch.frame == nil)
+        #expect(batch[kAXTitleAttribute].string == "")
+        #expect(batch[kAXSubroleAttribute].status == .noValue)
+        let answers = [
+            (AXAttribute(kCFBooleanTrue), true), (AXAttribute(kCFBooleanFalse), false),
+            (AXAttribute(nil, status: .cannotComplete), true), (AXAttribute(nil, status: .noValue), false),
+        ]
+        for (answer, capable) in answers {
+            let info = AXWindowService.describe(batch, windowId: 7, pid: 3, appName: nil, bundleId: nil) { _ in answer }
+            #expect(info.isDialog && !info.hasCloseButton)
+            #expect(info.hasFullscreenButton == capable)
+            #expect(info.isFixedSize != capable)
+            #expect(info.title == "" && info.frame == .zero)
+        }
+        let full = try #require(AXBatch(names: names + ["AXFullScreen"], values: values + [true as NSNumber]))
+        let info = AXWindowService.describe(full, windowId: 7, pid: 3, appName: nil, bundleId: nil) { _ in
+            Issue.record("Native fullscreen itself establishes both capabilities")
+            return AXAttribute(kCFBooleanFalse)
+        }
+        #expect(info.hasFullscreenButton && !info.isFixedSize)
+    }
+
     @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {
         var point = CGPoint(x: -12.5, y: 9), size = CGSize(width: 8, height: 0)
         var error = AXError.cannotComplete

@@ -20,7 +20,6 @@ private func SLPSPostEventRecordTo(
     _ bytes: UnsafeMutablePointer<UInt8>
 ) -> OSStatus
 
-// _AXUIElementGetWindow is declared in AXWindowService.swift
 
 /// kCPSUserGenerated mode flag
 private let kCPSUserGenerated: UInt32 = 0x200
@@ -64,12 +63,7 @@ package enum WindowFocus {
     }
 
     private static func window(of app: AXUIElement, attribute: String) -> (element: AXUIElement, id: CGWindowID)? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let element = unsafeDowncast(value as AnyObject, to: AXUIElement.self)
-        var id: CGWindowID = 0
-        guard _AXUIElementGetWindow(element, &id) == .success else { return nil }
+        guard let element = app.read(attribute).element, let id = element.windowID() else { return nil }
         return (element, id)
     }
 

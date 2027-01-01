@@ -12,12 +12,7 @@ private func axFocusCallback(
 ) {
     let pid = pid_t(Int(bitPattern: refcon))
 
-    // Extract CGWindowID from the focused window element
-    var windowId: CGWindowID = 0
-    // _AXUIElementGetWindow is a private API but available on all supported macOS versions
-    guard _AXUIElementGetWindow(element, &windowId) == .success else { return }
-
-    let wid = UInt32(windowId)
+    guard let wid = element.windowID() else { return }
     Task { @MainActor in
         AXFocusTracker.shared?.handleFocusChange(windowId: wid, pid: pid)
     }

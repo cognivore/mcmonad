@@ -80,17 +80,8 @@ enum TitleHash {
     }
 
     private static func compute(windowId: UInt32, pid: pid_t) -> String {
-        guard let ax = AXWindowService.findAXWindow(windowId: windowId, pid: pid) else {
-            return axerr
-        }
-        var ref: CFTypeRef?
-        let res = AXUIElementCopyAttributeValue(
-            ax,
-            kAXTitleAttribute as CFString,
-            &ref
-        )
-        guard res == .success else { return axerr }
-        guard let title = ref as? String else { return axerr }
+        guard let window = AXWindowService.findAXWindow(windowId: windowId, pid: pid),
+              let title = window.read(kAXTitleAttribute).string else { return axerr }
         if title.isEmpty { return empty }
 
         var hasher = SHA256()

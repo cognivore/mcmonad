@@ -1,93 +1,19 @@
+-- | The operations available to a desktop configuration. Keep the
+-- runtime's launch, restart and event plumbing out of user imports.
 module MCMonad.Operations
-    ( -- * Core state transition
-      windows
-      -- * Viewing workspaces by learnedAffinity
-    , viewWorkspace
-    , focusWindowAnywhere
-    , warpToFocus
-    , reassertHiddenWindows
-    , repairFrame
-    , RepairStep(..)
-    , repairStep
-    , maxRepairAttempts
-    , frameIsParked
-    , nativeFrameOn
-    , parkRetry
-    , maxParkRetries
-    , attributeIgnoredWindows
-      -- * Window lifecycle
-    , manage
-    , manageSilent
-    , restorePlacement
-    , forgetPending
-    , unmanage
-    , replaceWindowIdentity
-    , handleManagedReplacement
-    , unmanagedOriginTTL
-    , reclaimOriginTTL
-    , reclaimOriginCap
-    , pruneReclaims
-    , freshReclaim
-    , chooseOriginTag
-    , placeManaged
-    , windowsToPark
-    , raiseOrder
-    , stillNative
-      -- * Overlay snapshot
-    , buildOverlaySnapshot
-    , pushOverlaySnapshot
-      -- * Layout messages
-    , sendMessage
-    , sendMessageWithNoRefresh
-      -- * Window actions
-    , kill
-    , queryFocusedWindow
-    , withFocused
-    , reveal
-    , setFocus
-    , jumpToActiveWindow
-    , showWindowPicker
-    , showSpotlight
-      -- * Launching programs
-    , spawn
-      -- * Restart
-    , restart
-    , recompile
-      -- * Timers
-    , pushTimers
-    , syncTimers
-    , nowEpoch
-      -- * Timer activity journal
-    , journalStarted
-    , journalSnoozed
-    , journalFired
-    , journalCancelled
-    , journalDismissed
-    , journalJumped
-      -- * State persistence
-    , currentSnapshot
-    , saveStateIO
-    , loadExtrasIO
-    , keepStateCopy
-    , maybeSaveState
-    , loadStateIO
-    , pidAlive
-    , getConfigDir
-    , getStateFile
-      -- * Screens
-    , screenWorkspace
-    , rescreen
-    , reassignScreens
-      -- * Utilities
-    , whenJust
-    , findScreenForWindow
-    , screenAt
-    , rectOverlapArea
-    , crossedScreenTag
+    ( module MCMonad.Runtime.Operations
+    , module MCMonad.Launcher
+    , module MCMonad.Overlay
+    , module MCMonad.System
+    , module MCMonad.Timer
     ) where
 
 import MCMonad.Launcher
-import MCMonad.Overlay
-import MCMonad.Runtime.Operations
-import MCMonad.System
+import MCMonad.Overlay (attributeIgnoredWindows, buildOverlaySnapshot, pushOverlaySnapshot)
+import MCMonad.Runtime.Operations hiding (revealing, saveNow, saveBeforeRestart)
+import MCMonad.System (spawn, restart, recompile)
 import MCMonad.Timer
+    ( pushTimers, syncTimers, nowEpoch
+    , journalStarted, journalSnoozed, journalFired, journalCancelled
+    , journalDismissed, journalJumped
+    )

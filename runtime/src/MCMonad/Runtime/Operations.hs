@@ -1,70 +1,15 @@
+-- | Operations available to the runtime and desktop extensions.
+-- Re-export each family from the module that owns its implementation.
+-- The launch loop alone owns initial layout and profile selection.
 module MCMonad.Runtime.Operations
-    ( -- * Core state transition
-      windows
-      -- * Viewing workspaces by learnedAffinity
-    , viewWorkspace
-    , focusWindowAnywhere
-    , warpToFocus
-    , reassertHiddenWindows
-    , repairFrame
-    , RepairStep(..)
-    , repairStep
-    , maxRepairAttempts
-    , frameIsParked
-    , nativeFrameOn
-    , parkRetry
-    , maxParkRetries
-      -- * Window lifecycle
-    , manage
-    , manageSilent
-    , restorePlacement
-    , forgetPending
-    , unmanage
-    , replaceWindowIdentity
-    , handleManagedReplacement
-    , unmanagedOriginTTL
-    , reclaimOriginTTL
-    , reclaimOriginCap
-    , pruneReclaims
-    , freshReclaim
-    , chooseOriginTag
-    , placeManaged
-    , windowsToPark
-    , raiseOrder
-    , stillNative
-      -- * Layout messages
-    , sendMessage
-    , sendMessageWithNoRefresh
-      -- * Window actions
-    , kill
-    , queryFocusedWindow
-    , withFocused
-    , reveal
-    , setFocus
-    , jumpToActiveWindow
-    , revealing
-    , saveNow
-    , saveBeforeRestart
-      -- * State persistence
-    , currentSnapshot
-    , saveStateIO
-    , loadExtrasIO
-    , keepStateCopy
-    , maybeSaveState
-    , loadStateIO
-    , pidAlive
-    , getConfigDir
-    , getStateFile
-      -- * Screens
-    , screenWorkspace
-    , rescreen
-    , reassignScreens
-      -- * Utilities
+    ( module MCMonad.Runtime.Display
+    , module MCMonad.Runtime.Lifecycle
+    , module MCMonad.Runtime.Navigation
+    , module MCMonad.Runtime.StateFile
+    , module MCMonad.Kernel
+    , module MCMonad.Kernel.Affinity
+    , module MCMonad.Kernel.Geometry
     , whenJust
-    , findScreenForWindow
-    , screenAt
-    , rectOverlapArea
-    , crossedScreenTag
     ) where
 
 import Control.Monad (forM_)
@@ -76,9 +21,12 @@ import MCMonad.Kernel.Geometry
     ( RepairStep(..), repairStep, maxRepairAttempts, parkRetry, maxParkRetries
     , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag, nativeFrameOn )
 import MCMonad.Runtime.Display
+    ( windows, reassertHiddenWindows, repairFrame, sendMessage, sendMessageWithNoRefresh )
 import MCMonad.Runtime.Lifecycle
 import MCMonad.Runtime.Navigation
 import MCMonad.Runtime.StateFile
+    ( maybeSaveState, saveNow, saveBeforeRestart, currentSnapshot, saveStateIO
+    , loadStateIO, loadExtrasIO, keepStateCopy, getConfigDir, getStateFile, pidAlive )
 
 -- | Perform an action if the value is 'Just'.
 whenJust :: Monad m => Maybe a -> (a -> m ()) -> m ()

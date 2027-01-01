@@ -63,6 +63,7 @@ executable mcmonad
 test-suite minimal
   type: exitcode-stdio-1.0
   main-is: Minimal.hs
+  other-modules: Commands
   hs-source-dirs: tests
   default-language: GHC2021
   ghc-options: -Wall -threaded

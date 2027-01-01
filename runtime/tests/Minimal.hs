@@ -4,6 +4,7 @@
 -- distinguishes a working, quiet tiler from a desktop with hidden UI.
 module Main where
 
+import Commands (checkCommands)
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, onException)
 import Control.Monad (forM_, unless, void)
@@ -43,6 +44,7 @@ main = getArgs >>= \args -> case args of
         { mcWorkspaces = filter (/= "--protocol-version") tags }
     ["--classic"] -> launch noExtensions (xmonadClassic minimalConfig { mcWorkspaces = ["solo"] })
     [] -> do
+        checkCommands
         self <- getExecutablePath
         checkConfigs self
         forM_ [["--configured", "solo"], ["--classic"]] $ \options ->

@@ -15,7 +15,8 @@ import os
 /// are recycled: when a task ends (final result, silence, or error) we start a
 /// fresh one, until `stop()` is called (the user typed, dismissed, or a spoken
 /// command fired). The tap feeds whichever request is current through a small
-/// locked holder, so swapping requests never drops or misroutes audio.
+/// locked holder. Each engine has a separate holder so a retired tap
+/// cannot feed the next microphone session.
 ///
 /// Permissions degrade gracefully: if speech-recognition or microphone
 /// authorization is unavailable, `requestAuthorization` reports `false`, the
@@ -24,7 +25,7 @@ import os
 package final class VoiceInput {
     package init() {}
 
-    private static let logger = Logger(
+    private nonisolated static let logger = Logger(
         subsystem: "com.mcmonad.core",
         category: "Voice"
     )
@@ -38,7 +39,6 @@ package final class VoiceInput {
         private let lock = NSLock()
         private var request: SFSpeechAudioBufferRecognitionRequest?
         private var appended = 0
-        private let logger = Logger(subsystem: "com.mcmonad.core", category: "Voice")
         func append(_ buffer: AVAudioPCMBuffer) {
             lock.lock()
             let r = request
@@ -57,7 +57,7 @@ package final class VoiceInput {
                     for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(ch[i])) }
                 }
                 let peakStr = String(format: "%.4f", peak)
-                logger.info("tap: appended \(n) buffers (frames=\(buffer.frameLength) peak=\(peakStr, privacy: .public))")
+                VoiceInput.logger.info("tap: appended \(n) buffers (frames=\(buffer.frameLength) peak=\(peakStr, privacy: .public))")
             }
         }
         func set(_ r: SFSpeechAudioBufferRecognitionRequest?) {
@@ -80,8 +80,9 @@ package final class VoiceInput {
     private let recognizer = SFSpeechRecognizer()
         ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
 
-    /// The engine for the *current* listening session, built in `startEngine`
-    /// and torn down in `teardownEngine` — deliberately not a long-lived one.
+    /// The running engine and its `AVAudioEngineConfigurationChange` observer
+    /// for the *current* listening session — built together in `startEngine`
+    /// and dropped together in `teardownEngine`, deliberately not long-lived.
     ///
     /// `AVAudioEngine` fixes its input node's format when the node is first
     /// configured and keeps reporting that format afterwards, so an engine
@@ -94,14 +95,8 @@ package final class VoiceInput {
     /// takes the whole daemon down a few seconds later — see `startEngine`.
     /// Building the engine per session means its node is always configured
     /// against the device that is current now.
-    private var audioEngine: AVAudioEngine?
-
-    /// Registration for `AVAudioEngineConfigurationChange` on the live engine.
-    private var configObserver: NSObjectProtocol?
-
-    private let holder = RequestHolder()
+    private var engine: (audio: AVAudioEngine, observer: NSObjectProtocol, holder: RequestHolder)?
     private var task: SFSpeechRecognitionTask?
-    private var engineRunning = false
 
     /// Identifies the current recognition session. A task's completion handler
     /// also fires when *we* cancel the task, reporting `kLSRErrorDomain 301`
@@ -114,8 +109,7 @@ package final class VoiceInput {
     private var sessionGeneration = 0
 
     /// The user's intent to be listening. Stays true across automatic session
-    /// restarts; only `stop()` clears it. `isListening` mirrors it for the UI.
-    private var active = false
+    /// restarts; only `stop()` clears it.
     package private(set) var isListening = false
 
     /// True when speech or mic permission is still undecided, i.e. requesting
@@ -138,22 +132,20 @@ package final class VoiceInput {
             completion(false)
             return
         }
-        let log = Self.logger
         SFSpeechRecognizer.requestAuthorization { @Sendable speechStatus in
-            log.info("requestAuth: speechStatus=\(speechStatus.rawValue, privacy: .public)")
-            let speechOK = (speechStatus == .authorized)
-            guard speechOK else {
+            Self.logger.info("requestAuth: speechStatus=\(speechStatus.rawValue, privacy: .public)")
+            guard speechStatus == .authorized else {
                 completion(false)
                 return
             }
             let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-            log.info("requestAuth: micStatus=\(micStatus.rawValue, privacy: .public)")
+            Self.logger.info("requestAuth: micStatus=\(micStatus.rawValue, privacy: .public)")
             switch micStatus {
             case .authorized:
                 completion(true)
             case .notDetermined:
                 AVCaptureDevice.requestAccess(for: .audio) { @Sendable micOK in
-                    log.info("requestAuth: micGranted=\(micOK, privacy: .public)")
+                    Self.logger.info("requestAuth: micGranted=\(micOK, privacy: .public)")
                     completion(micOK)
                 }
             default:
@@ -164,9 +156,9 @@ package final class VoiceInput {
 
     // MARK: - Listening
 
-    /// Begin continuous listening. Idempotent while already active.
+    /// Begin continuous listening. Idempotent while already listening.
     package func start() {
-        guard !active else { return }
+        guard !isListening else { return }
         guard let recognizer, recognizer.isAvailable else {
             onError?("Speech recognition is not available right now.")
             return
@@ -191,16 +183,24 @@ package final class VoiceInput {
             "voice start: speechAuth=\(SFSpeechRecognizer.authorizationStatus().rawValue, privacy: .public) micAuth=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue, privacy: .public) onDevice=\(recognizer.supportsOnDeviceRecognition, privacy: .public) locale=\(recognizer.locale.identifier, privacy: .public)"
         )
 
-        guard startEngine() else { return }
+        guard startEngine(), let engine else { return }
 
-        active = true
         isListening = true
         onListeningChanged?(true)
+        guard self.engine?.holder === engine.holder else { return }
         Self.logger.info("voice listening started (continuous)")
         beginSession()
     }
 
-    // MARK: - Audio engine
+    package func stop() {
+        guard isListening else { return }
+        isListening = false
+        teardownEngine()
+        onListeningChanged?(false)
+        Self.logger.info("voice listening stopped")
+    }
+
+    // MARK: - Audio engine & sessions
 
     /// Build the audio engine for a session and start capturing into `holder`.
     /// Returns false — having reported the reason through `onError` — if the
@@ -208,8 +208,8 @@ package final class VoiceInput {
     private func startEngine() -> Bool {
         teardownEngine()
 
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
+        let audio = AVAudioEngine()
+        let input = audio.inputNode
         // The tap format must be the input node's *hardware* format: that is
         // the one AVFAudio validates a tap against (the "input hw" in its
         // mismatch error). `outputFormat(forBus:)` is the node's
@@ -228,7 +228,7 @@ package final class VoiceInput {
             "voice engine: inFmt=\(format.sampleRate, privacy: .public)Hz x\(format.channelCount, privacy: .public)"
         )
 
-        let holder = self.holder
+        let holder = RequestHolder()
         do {
             // installTap raises an Obj-C NSException on a format mismatch.
             // Swift cannot catch that, and letting it unwind through these
@@ -250,15 +250,15 @@ package final class VoiceInput {
             }
         } catch {
             Self.logger.error(
-                "voice: installTap refused the input format: \(error.localizedDescription, privacy: .public)"
+                "voice: installTap refused the input format: \(error.localizedDescription, privacy: .private)"
             )
             onError?("The microphone changed while starting — press ⌘L to listen again.")
             return false
         }
 
-        engine.prepare()
+        audio.prepare()
         do {
-            try engine.start()
+            try audio.start()
         } catch {
             input.removeTap(onBus: 0)
             onError?("Microphone failed to start: \(error.localizedDescription)")
@@ -268,72 +268,72 @@ package final class VoiceInput {
         // AVFAudio stops the engine and drops its taps when the input device
         // changes under it — headphones going in mid-sentence. Without this
         // the mic just goes deaf while the UI still shows it listening.
-        configObserver = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
-            object: engine,
+            object: audio,
             queue: nil
         ) { [weak self] _ in
             // Delivered on an arbitrary thread: hop before touching state.
             DispatchQueue.main.async { @MainActor in
-                self?.restartForRouteChange()
+                guard let self, self.engine?.holder === holder else { return }
+                self.restartForRouteChange()
             }
         }
 
-        audioEngine = engine
-        engineRunning = true
+        engine = (audio, observer, holder)
         return true
     }
 
     /// Stop capturing and drop the engine, its tap and its observer.
     private func teardownEngine() {
-        if let configObserver {
-            NotificationCenter.default.removeObserver(configObserver)
-            self.configObserver = nil
-        }
-        if let audioEngine {
-            if engineRunning {
-                audioEngine.stop()
-                audioEngine.inputNode.removeTap(onBus: 0)
-            }
-            self.audioEngine = nil
-        }
-        engineRunning = false
+        guard let running = engine else { return }
+        cancelSession()
+        engine = nil
+        NotificationCenter.default.removeObserver(running.observer)
+        running.audio.stop()
+        running.audio.inputNode.removeTap(onBus: 0)
     }
 
     /// The input device changed while we were listening. Rebuild the engine
-    /// against the new device, keeping the user's intent (`active`) intact.
+    /// against the new device, keeping listening intact while the rebuild holds.
     private func restartForRouteChange() {
-        guard active else { return }
+        guard isListening else { return }
         Self.logger.info("voice: input route changed — rebuilding the session")
-        holder.set(nil)
-        task?.cancel()
-        task = nil
         guard startEngine() else {
             // startEngine has already reported why through onError.
-            active = false
-            isListening = false
-            onListeningChanged?(false)
+            stop()
             return
         }
         beginSession()
     }
 
-    /// Start one recognition request/task. Restarted automatically whenever a
-    /// task ends, for as long as `active` holds.
-    private func beginSession() {
-        guard active, let recognizer else { return }
-
+    /// Detach the current recognition request/task and invalidate any
+    /// in-flight callbacks belonging to it.
+    private func cancelSession() {
+        // A recognition result already on its way to the main actor belongs
+        // to the session being ended; it must not run a command after stop,
+        // route change, or restart.
         sessionGeneration &+= 1
-        let generation = sessionGeneration
+        engine?.holder.set(nil)
+        task?.cancel()
+        task = nil
+    }
 
+    /// Start one recognition request/task, replacing any previous one.
+    /// Restarted automatically whenever a task ends, for as long as
+    /// `isListening` holds.
+    private func beginSession() {
+        guard isListening, let engine, let recognizer else { return }
+        if task != nil { cancelSession() }
+
+        let generation = sessionGeneration
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         // `start()` already guaranteed on-device support, so keep recognition
         // local unconditionally — spoken commands never leave the machine.
         req.requiresOnDeviceRecognition = true
-        holder.set(req)
+        engine.holder.set(req)
 
-        let recogLogger = Self.logger
         task = recognizer.recognitionTask(with: req) { @Sendable [weak self] result, error in
             // Extract Sendable values on the recognition queue, then hop to the
             // main actor — never transfer the non-Sendable result object. The
@@ -345,14 +345,14 @@ package final class VoiceInput {
             if let text {
                 // Never the words: what was said is as private as what is on
                 // screen, and the unified log is readable by other tools.
-                recogLogger.info("recog \(isFinal ? "final" : "partial", privacy: .public): \(text.count, privacy: .public) chars")
+                Self.logger.info("recog \(isFinal ? "final" : "partial", privacy: .public): \(text.count, privacy: .public) chars")
             }
             if let error {
                 // Surface domain+code: kLSRErrorDomain 102 / kAFAssistantErrorDomain
                 // 1101/203 mean the on-device model is missing or unusable —
                 // the difference between "mic broken" and "model not installed".
                 let ns = error as NSError
-                recogLogger.error("recog error: domain=\(ns.domain, privacy: .public) code=\(ns.code, privacy: .public) \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("recog error: domain=\(ns.domain, privacy: .public) code=\(ns.code, privacy: .public) \(error.localizedDescription, privacy: .private)")
             }
             Task { @MainActor in
                 guard let self, self.sessionGeneration == generation else { return }
@@ -365,42 +365,13 @@ package final class VoiceInput {
                 }
                 // A task ends on final result, silence, or error. Keep the mic
                 // live by starting a fresh session — unless onFinal triggered a
-                // command that stopped us (active == false), or audio is gone.
-                if (isFinal || failed), self.active {
-                    if failed {
-                        // Brief backoff so a persistently-failing recognizer
-                        // can't spin a hot restart loop.
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        guard self.active, self.sessionGeneration == generation else { return }
-                    }
-                    self.restartSession()
-                }
+                // command that stopped us (isListening == false), or audio is gone.
+                guard isFinal || failed else { return }
+                if failed { try? await Task.sleep(nanoseconds: 400_000_000) }
+                // A spoken command, a route change or stop can retire this
+                // session while we deliver the text or wait to reconnect.
+                if self.sessionGeneration == generation { self.beginSession() }
             }
         }
-    }
-
-    /// Recycle the recognition request/task while keeping the engine + tap up.
-    private func restartSession() {
-        holder.set(nil)
-        task?.cancel()
-        task = nil
-        guard active, engineRunning else { return }
-        beginSession()
-    }
-
-    package func stop() {
-        guard active else { return }
-        active = false
-        // A recognition result already on its way to the main actor
-        // belongs to the session being stopped; it must not run a command
-        // after the user took over the keyboard or closed the launcher.
-        sessionGeneration &+= 1
-        holder.set(nil)
-        task?.cancel()
-        task = nil
-        teardownEngine()
-        isListening = false
-        onListeningChanged?(false)
-        Self.logger.info("voice listening stopped")
     }
 }

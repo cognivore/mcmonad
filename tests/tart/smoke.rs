@@ -236,6 +236,27 @@ fn restart(guest: &Guest, which: &str, path: &str) -> Run<()> {
     Ok(())
 }
 
+// AX focus can follow a click even if the passive tap was never attached.
+// Check delivery to the brain as well as pass-through to the application.
+fn click_textedit(guest: &Guest) -> Run<()> {
+    let count = || -> Run<u64> {
+        match guest.exec(
+            "Counting click events in the guest brain",
+            &["grep", "-Fc", "EVENT: UserMouseDown", "/Users/admin/Library/Logs/mcmonad.log"],
+        ) {
+            Ok(raw) => raw.parse().map_err(|_| Failure::Setup("Expected a numeric click count.")),
+            Err(Failure::Tool(_, status)) if status.code() == Some(1) => Ok(0),
+            Err(error) => Err(error),
+        }
+    };
+    let before = count()?;
+    guest.click(320, 540)?;
+    wait("one mouse-down reaching the brain", 6, || {
+        let after = count()?;
+        Ok((after.checked_sub(before) != Some(1)).then(|| format!("Click counts {before} then {after}")))
+    })
+}
+
 // Drive the real binding and the AppKit field. Keep the probes in the
 // disposable guest and never retain the contents of a window on failure.
 fn launcher(guest: &Guest) -> Run<()> {
@@ -283,7 +304,10 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
     // Restrict the opt-in to this launch. Running the supervisor directly
     // keeps it on brain restarts without changing the guest's launchd domain.
     let launch: &[&str] = if mode == Mode::Compatibility {
-        &["open", "--env", "MCMONAD_WORKSPACE_CONTROL=1", "/Applications/MCMonad.app", "--args", "--daemon"]
+        &[
+            "open", "--env", "MCMONAD_WORKSPACE_CONTROL=1", "--env", "MCMONAD_DEBUG=1",
+            "/Applications/MCMonad.app", "--args", "--daemon",
+        ]
     } else {
         &["open", "/Applications/MCMonad.app"]
     };
@@ -338,6 +362,12 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
     }
     guest.press(FocusNext)?;
     expect(guest, "focus moves without swapping the tiles", Some(Terminal), &first)?;
+    if mode == Mode::Compatibility {
+        click_textedit(guest)?;
+        expect(guest, "one click reaches the brain and focuses TextEdit", Some(TextEdit), &first)?;
+        guest.press(FocusNext)?;
+        expect(guest, "keyboard navigation resumes from the clicked tile", Some(Terminal), &first)?;
+    }
     guest.press(ShiftToTwo)?;
     expect(guest, "shifting Terminal parks it", Some(TextEdit), &[(Terminal, Parked), (TextEdit, Full)])?;
     guest.press(ViewTwo)?;

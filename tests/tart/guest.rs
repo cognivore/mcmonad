@@ -237,6 +237,16 @@ impl Guest {
         )
     }
 
+    pub fn click(&self, x: u16, y: u16) -> Run<()> {
+        run(
+            "Posting a physical click to the disposable guest",
+            "12",
+            &["understudy", "vm", "click", &self.0, &x.to_string(), &y.to_string()],
+            None,
+        )
+        .map(drop)
+    }
+
     pub fn type_into_sheet(&self, bytes: &[u8]) -> Run<()> {
         run(
             "Entering the synthetic guest credential",

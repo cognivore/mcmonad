@@ -1,6 +1,7 @@
-import MCLog
-import Foundation
 import CoreGraphics
+import Foundation
+import MCLog
+import os
 
 /// Structured frame-event logging. Counterpart to FocusLog but for the
 /// window-positioning path: every set-frames command, every individual
@@ -74,14 +75,7 @@ enum FrameLog {
         case reverified
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var _seq: UInt64 = 0
-
-    private static func nextSeq() -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        _seq &+= 1
-        return _seq
-    }
+    private static let sequence = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     static func emit(
         source: Source,
@@ -92,22 +86,18 @@ enum FrameLog {
         result: String? = nil,
         extra: String? = nil
     ) {
-        let seq = nextSeq()
-        var line = "FRAME seq=\(seq) src=\(source.rawValue)"
-        line += " wid=" + (windowId.map { String($0) } ?? "-")
-        line += " pid=" + (pid.map { String($0) } ?? "-")
-        if let r = rect {
-            line += " rect=(\(fmt(r.origin.x)),\(fmt(r.origin.y)),\(fmt(r.width)),\(fmt(r.height)))"
-        } else {
-            line += " rect=-"
-        }
-        if let tHash = tHash { line += " tHash=\(tHash)" }
-        if let result = result { line += " result=\(result)" }
-        if let extra = extra { line += " " + extra }
-        fputs(logTS() + line + "\n", stderr)
+        logStderr(traceLine(
+            "FRAME", sequence: sequence, source: source.rawValue,
+            windowId: windowId, pid: pid, detail: "rect=\(rect.map(formatRect) ?? "-")",
+            tHash: tHash, result: result, extra: extra
+        ) + "\n")
     }
 
-    private static func fmt(_ d: CGFloat) -> String {
+    static func formatRect(_ r: CGRect) -> String {
+        "(\(coordinate(r.origin.x)),\(coordinate(r.origin.y)),\(coordinate(r.width)),\(coordinate(r.height)))"
+    }
+
+    static func coordinate(_ d: CGFloat) -> String {
         // Trim trailing zeros so "1146.0" → "1146", but keep "705.5" intact.
         // Greppability matters more than precision in this log.
         let s = String(format: "%.1f", Double(d))

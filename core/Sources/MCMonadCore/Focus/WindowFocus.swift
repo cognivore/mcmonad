@@ -27,7 +27,7 @@ private let kCPSUserGenerated: UInt32 = 0x200
 // MARK: - WindowFocus
 
 package enum WindowFocus {
-    package static func focus(windowId: UInt32, pid: pid_t) {
+    @MainActor package static func focus(windowId: UInt32, pid: pid_t) {
         focusWindow(pid: pid, windowId: windowId)
     }
 
@@ -67,7 +67,7 @@ package enum WindowFocus {
         return (element, id)
     }
 
-    package static func focusWindow(pid: pid_t, windowId: UInt32) {
+    @MainActor package static func focusWindow(pid: pid_t, windowId: UInt32) {
         let tHash = TitleHash.hash(windowId: windowId, pid: pid)
 
         // Bringing its application to the front would not show a window on

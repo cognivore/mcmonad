@@ -1,6 +1,6 @@
-import MCLog
-import Foundation
 import ApplicationServices
+import MCLog
+import os
 
 /// Structured focus-event logging. Every focus-relevant operation in the
 /// Swift layer (incoming command from Haskell, outgoing event to Haskell,
@@ -35,14 +35,7 @@ enum FocusLog {
         case emitFocusedWindowChanged  // socketServer.send(.focusedWindowChanged(...))
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var _seq: UInt64 = 0
-
-    private static func nextSeq() -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        _seq &+= 1
-        return _seq
-    }
+    private static let sequence = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     /// Emit one structured focus log line. All fields except `source` are
     /// optional; pass nil for any that don't apply at this call site.
@@ -54,15 +47,29 @@ enum FocusLog {
         result: String? = nil,
         extra: String? = nil
     ) {
-        let seq = nextSeq()
-        let trusted = AXIsProcessTrusted()
-        var line = "FOCUS seq=\(seq) src=\(source.rawValue)"
-        line += " wid=" + (windowId.map { String($0) } ?? "-")
-        line += " pid=" + (pid.map { String($0) } ?? "-")
-        line += " axTrusted=\(trusted ? "YES" : "NO")"
-        if let tHash = tHash { line += " tHash=\(tHash)" }
-        if let result = result { line += " result=\(result)" }
-        if let extra = extra { line += " " + extra }
-        fputs(logTS() + line + "\n", stderr)
+        logStderr(traceLine(
+            "FOCUS", sequence: sequence, source: source.rawValue,
+            windowId: windowId, pid: pid, detail: "axTrusted=\(AXIsProcessTrusted() ? "YES" : "NO")",
+            tHash: tHash, result: result, extra: extra
+        ) + "\n")
     }
+}
+
+/// Format one `FOCUS` or `FRAME` line and advance that stream's sequence counter.
+func traceLine(
+    _ stream: String, sequence: OSAllocatedUnfairLock<UInt64>, source: String,
+    windowId: UInt32?, pid: Int32?, detail: @autoclosure () -> String,
+    tHash: String?, result: String?, extra: String?
+) -> String {
+    let seq = sequence.withLock { value in
+        value &+= 1
+        return value
+    }
+    var line = "\(stream) seq=\(seq) src=\(source)"
+    line += " wid=" + (windowId.map { String($0) } ?? "-")
+    line += " pid=" + (pid.map { String($0) } ?? "-") + " \(detail())"
+    if let tHash { line += " tHash=\(tHash)" }
+    if let result { line += " result=\(result)" }
+    if let extra { line += " \(extra)" }
+    return line
 }

@@ -99,7 +99,7 @@ final class CommandExecutor {
                           windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
                           tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
                           result: current == nil ? "no-bounds" : nil,
-                          extra: current == nil ? nil : "want=\(fmtRect(a.frame))")
+                          extra: current == nil ? nil : "want=\(FrameLog.formatRect(a.frame))")
             return (FramePlan(a, current: current, screens: screens), ax)
         }
 
@@ -156,9 +156,9 @@ final class CommandExecutor {
                     windowId: a.windowId, pid: a.pid, rect: actual,
                     tHash: tHash,
                     result: obeyed ? "obeyed" : "DEFIED",
-                    extra: "want=\(fmtRect(a.frame)) "
-                         + "delta=(\(fmtCoord(dx)),\(fmtCoord(dy)),"
-                         + "\(fmtCoord(dw)),\(fmtCoord(dh)))"
+                    extra: "want=\(FrameLog.formatRect(a.frame)) "
+                         + "delta=(\(FrameLog.coordinate(dx)),\(FrameLog.coordinate(dy)),"
+                         + "\(FrameLog.coordinate(dw)),\(FrameLog.coordinate(dh)))"
                 )
                 if !obeyed {
                     // Not reported yet. This readback is synchronous, and
@@ -180,16 +180,6 @@ final class CommandExecutor {
         }
     }
 
-    private func fmtCoord(_ d: CGFloat) -> String {
-        let s = String(format: "%.1f", Double(d))
-        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
-    }
-
-    private func fmtRect(_ r: CGRect) -> String {
-        "(\(fmtCoord(r.origin.x)),\(fmtCoord(r.origin.y)),"
-            + "\(fmtCoord(r.width)),\(fmtCoord(r.height)))"
-    }
-
     /// A DEFIED verdict from the synchronous phase-5 readback is a false
     /// positive for apps that apply AX geometry writes asynchronously
     /// (Gecko once its a11y engine has engaged — even with
@@ -206,7 +196,7 @@ final class CommandExecutor {
             defer { parking.finish(watch) }
             do { try await Task.sleep(nanoseconds: 500_000_000) }
             catch { return }
-            let wantStr = "want=\(fmtRect(a.frame)) graceMs=500"
+            let wantStr = "want=\(FrameLog.formatRect(a.frame)) graceMs=500"
             guard parking.isWatching(watch) else {
                 FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
                               result: "superseded", extra: wantStr)
@@ -409,8 +399,8 @@ final class CommandExecutor {
                               windowId: wid, pid: snap.pid, rect: target,
                               tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
                               result: wrote.rawValue,
-                              extra: (stray ? "stray " : "") + "corner from=(\(fmtCoord(snap.frame.origin.x)),"
-                                   + "\(fmtCoord(snap.frame.origin.y))) screen=\(fmtRect(screen))")
+                              extra: (stray ? "stray " : "") + "corner from=(\(FrameLog.coordinate(snap.frame.origin.x)),"
+                                   + "\(FrameLog.coordinate(snap.frame.origin.y))) screen=\(FrameLog.formatRect(screen))")
                 if wrote == .ok { moved.append(snap) }
             }
         }

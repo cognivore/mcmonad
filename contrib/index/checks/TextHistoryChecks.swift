@@ -65,8 +65,8 @@ enum TextHistoryChecks {
             for l in lines {
                 let r = rect(l)
                 guard let inside = r.clipped(to: sample) else { continue }
-                let local = PixelRect(x: inside.x - sample.x, y: inside.y - sample.y, w: inside.w, h: inside.h)
-                out.append(FoundLine(rect: local, text: inside == r ? l.text : "#cut#", confidence: 1))
+                let local = inside.shifted(dx: -sample.x, dy: -sample.y)
+                out.append(FoundLine(rect: local, text: inside == r ? l.text : "#cut#"))
             }
             return .success(out)
         }
@@ -80,9 +80,9 @@ enum TextHistoryChecks {
 
     /// Observe the canvas and read with `budget`; the page and what it cost.
     @discardableResult
-    static func look(_ page: inout WindowPage, _ canvas: Canvas, budget: Int = 50_000_000, at: Date = t0) -> GlanceWork {
-        page.observe(canvas.tiles(), at: at)
-        return page.read(budget: budget, at: at, engine: canvas.engine)
+    static func look(_ page: inout WindowPage, _ canvas: Canvas, budget: Int = 50_000_000) -> GlanceWork {
+        page.observe(canvas.tiles())
+        return page.read(budget: budget, engine: canvas.engine)
     }
 
     // MARK: - Geometry
@@ -93,11 +93,44 @@ enum TextHistoryChecks {
         precondition(a.grown(4, within: PixelRect(x: 0, y: 0, w: 12, h: 100)) == PixelRect(x: 0, y: 0, w: 12, h: 14))
         precondition(a.centres(PixelRect(x: 2, y: 2, w: 4, h: 4)) && !a.centres(PixelRect(x: 8, y: 8, w: 6, h: 6)))
         precondition(a.clipped(to: PixelRect(x: 20, y: 20, w: 2, h: 2)) == nil)
+        precondition(a.shifted(dx: 3, dy: -2) == PixelRect(x: 3, y: -2, w: 10, h: 10))
         precondition(WindowPage.rows([
-            PageLine(rect: PixelRect(x: 50, y: 10, w: 20, h: 20), text: "world", confidence: 1, readAt: t0),
-            PageLine(rect: PixelRect(x: 0, y: 12, w: 20, h: 20), text: "hello", confidence: 1, readAt: t0),
-            PageLine(rect: PixelRect(x: 0, y: 60, w: 20, h: 20), text: "next", confidence: 1, readAt: t0),
+            PageLine(rect: PixelRect(x: 50, y: 10, w: 20, h: 20), text: "world"),
+            PageLine(rect: PixelRect(x: 0, y: 12, w: 20, h: 20), text: "hello"),
+            PageLine(rect: PixelRect(x: 0, y: 60, w: 20, h: 20), text: "next"),
         ]) == ["hello world", "next"])
+        // Odd heights keep WindowPage's integer midpoint truncation (y + h / 2).
+        precondition(WindowPage.rows([
+            PageLine(rect: PixelRect(x: 0, y: 0, w: 20, h: 3), text: "a"),
+            PageLine(rect: PixelRect(x: 20, y: 1, w: 20, h: 2), text: "b"),
+        ]) == ["a", "b"])
+        precondition(WindowPage.rows([
+            PageLine(rect: PixelRect(x: 20, y: 1, w: 20, h: 1), text: "c"),
+            PageLine(rect: PixelRect(x: 0, y: 0, w: 20, h: 2), text: "d"),
+        ]) == ["d c"])
+
+    }
+
+    @Test static func clippedLinesStayOutOfEvidence() {
+        let sample = PixelRect(x: 20, y: 100, w: 100, h: 100)
+        let part = PixelRect(x: 40, y: 110, w: 60, h: 80)
+        func read(_ x: Int, _ y: Int, width: Int = 30, height: Int = 20, bottom: Int = 400)
+            -> (intact: [PageLine], end: Int, grown: PixelRect?) {
+            let local = PixelRect(x: x, y: y, w: width, h: height)
+            return WindowPage.classify([FoundLine(rect: local, text: "word")], part: part, sample: sample,
+                                       field: PixelRect(x: 0, y: 0, w: 200, h: bottom))
+        }
+        #expect(read(1, 40).intact.isEmpty)
+        #expect(read(1, 40).grown == PixelRect(x: 0, y: 110, w: 200, h: 80))
+        #expect(read(70, 40).grown == PixelRect(x: 0, y: 110, w: 200, h: 80))
+        #expect(read(3, 40).intact == [PageLine(rect: PixelRect(x: 23, y: 140, w: 30, h: 20), text: "word")])
+        #expect(read(30, 1).grown == PixelRect(x: 40, y: 53, w: 60, h: 137))
+        #expect(read(30, 79).grown == PixelRect(x: 40, y: 110, w: 60, h: 137))
+        #expect(read(30, 79).end == 179)
+        #expect(read(30, 79, bottom: 220).grown == PixelRect(x: 40, y: 110, w: 60, h: 110))
+        #expect(read(1, 0, width: 10, height: 8).grown == nil)
+        #expect(read(130, 0).intact.isEmpty)
+        #expect(read(30, 79, bottom: 200).intact.count == 1)
     }
 
     @Test static func checkTilesAndScroll() {
@@ -166,11 +199,11 @@ enum TextHistoryChecks {
     @Test static func smallerThanARowLeavesTheWholeSamplePending() {
         let c = Canvas(width: 128, rows: 4, lines: [Drawn(row: 1, text: "unchanged")])
         var page = WindowPage()
-        page.observe(c.tiles(), at: t0)
+        page.observe(c.tiles())
         let before = page.unread
         for limit in [-1, 0, c.width - 1] {
             var invoked = false
-            let work = page.read(budget: limit, at: t0) { _ in
+            let work = page.read(budget: limit) { _ in
                 invoked = true
                 return .success([])
             }
@@ -198,8 +231,8 @@ enum TextHistoryChecks {
         precondition(page.rows == c.truth)
         // A failing engine leaves its part unread and says why.
         var p2 = WindowPage()
-        p2.observe(c.tiles(), at: t0)
-        let failed = p2.read(budget: 10_000_000, at: t0) { _ in .failure(ReadFault(reason: "busy")) }
+        p2.observe(c.tiles())
+        let failed = p2.read(budget: 10_000_000) { _ in .failure(ReadFault(reason: "busy")) }
         precondition(failed.fault == ReadFault(reason: "busy") && !p2.isFullyRead && p2.lines.isEmpty)
     }
 
@@ -210,7 +243,7 @@ enum TextHistoryChecks {
         look(&page, c)
         var wider = Canvas(width: 900, rows: 10)
         wider.lines = [Drawn(row: 2, text: "after the resize")]
-        precondition(page.observe(wider.tiles(), at: t0) == nil && page.lines.isEmpty && page.unread == [wider.tiles().bounds])
+        precondition(page.observe(wider.tiles()) == nil && page.lines.isEmpty && page.unread == [wider.tiles().bounds])
     }
 
     /// A change lower than the line it is in (no line known there) cuts the
@@ -229,22 +262,22 @@ enum TextHistoryChecks {
         var shown = false
         let engine: (PixelRect) -> Result<[FoundLine], ReadFault> = { sample in
             guard shown, let inside = line.clipped(to: sample) else { return .success([]) }
-            let local = PixelRect(x: inside.x - sample.x, y: inside.y - sample.y, w: inside.w, h: inside.h)
-            return .success([FoundLine(rect: local, text: inside == line ? "the whole line" : "#cut#", confidence: 1)])
+            let local = inside.shifted(dx: -sample.x, dy: -sample.y)
+            return .success([FoundLine(rect: local, text: inside == line ? "the whole line" : "#cut#")])
         }
         var page = WindowPage()
-        page.observe(tiles(nil), at: t0)
-        _ = page.read(budget: 1_000_000, at: t0, engine: engine)
+        page.observe(tiles(nil))
+        _ = page.read(budget: 1_000_000, engine: engine)
         precondition(page.isFullyRead && page.lines.isEmpty)
         shown = true
-        page.observe(tiles(122...123), at: t0)   // only the line's lowest rows changed
-        let first = page.read(budget: 60_000, at: t0, engine: engine)
+        page.observe(tiles(122...123))   // only the line's lowest rows changed
+        let first = page.read(budget: 60_000, engine: engine)
         precondition(first.reads == 1 && !page.isFullyRead, "\(first)")
         precondition(page.unread.contains { $0.y <= line.y && $0.bottom >= line.bottom }, "the grown part is unread: \(page.unread)")
         var looks = 1
         while !page.isFullyRead {
-            page.observe(tiles(122...123), at: t0)
-            _ = page.read(budget: 60_000, at: t0, engine: engine)
+            page.observe(tiles(122...123))
+            _ = page.read(budget: 60_000, engine: engine)
             looks += 1
             precondition(looks < 6, "the line was never read whole: \(page.unread)")
         }
@@ -271,7 +304,7 @@ enum TextHistoryChecks {
             c.lines = (header.map { [$0] } ?? [])
             var page = WindowPage()
             var steps: [String] = []
-            for step in 0..<12 {
+            for _ in 0..<12 {
                 let first = header == nil ? 0 : 1
                 switch rng.next(5) {
                 case 0:   // type on a line, or start one
@@ -302,7 +335,7 @@ enum TextHistoryChecks {
                 }
                 let budget = rng.next(3) == 0 ? c.width * (200 + rng.next(300)) : 50_000_000
                 let wasRead = page.isFullyRead
-                let work = look(&page, c, budget: budget, at: t0.addingTimeInterval(Double(step)))
+                let work = look(&page, c, budget: budget)
                 precondition(page.rows.allSatisfy { !$0.contains("#cut#") }, "seed \(seed) kept a cut line after \(steps)")
                 if steps.last == "still", wasRead {
                     precondition(work.reads == 0, "seed \(seed): an unchanged, fully read window was read again")

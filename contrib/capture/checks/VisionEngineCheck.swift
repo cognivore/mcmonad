@@ -86,13 +86,13 @@ enum VisionEngineCheck {
             let image = draw(lines, width: width, height: height, lineHeight: lineHeight, style: style)
             let tiles = VisionReader.tiles(of: image)!
             let c0 = cpu()
-            page.observe(tiles, at: Date())
-            let work = page.read(budget: 50_000_000, at: Date()) { VisionReader.recognise(image, in: $0) }
+            page.observe(tiles)
+            let work = page.read(budget: 50_000_000) { VisionReader.recognise(image, in: $0) }
             let going = cpu() - c0
             var fresh = WindowPage()
             let c1 = cpu()
-            fresh.observe(tiles, at: Date())
-            let all = fresh.read(budget: 50_000_000, at: Date()) { VisionReader.recognise(image, in: $0) }
+            fresh.observe(tiles)
+            let all = fresh.read(budget: 50_000_000) { VisionReader.recognise(image, in: $0) }
             let nothing = cpu() - c1
             let truth = lines.filter { !$0.isEmpty }
             let rGoing = recall(page.rows, truth), rNothing = recall(fresh.rows, truth)

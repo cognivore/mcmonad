@@ -58,8 +58,7 @@ package enum VisionReader {
             let b = o.boundingBox
             let x0 = Int((b.minX * w).rounded(.down)), x1 = Int((b.maxX * w).rounded(.up))
             let y0 = Int(((1 - b.maxY) * h).rounded(.down)), y1 = Int(((1 - b.minY) * h).rounded(.up))
-            return FoundLine(rect: PixelRect(x: x0, y: y0, w: max(1, x1 - x0), h: max(1, y1 - y0)),
-                             text: best.string, confidence: best.confidence)
+            return FoundLine(rect: PixelRect(x: x0, y: y0, w: max(1, x1 - x0), h: max(1, y1 - y0)), text: best.string)
         })
     }
 
@@ -86,8 +85,8 @@ extension WindowPage {
     /// looks have their own, smaller budget. Pixels never escape this call.
     package mutating func read(_ image: CGImage, budget: Int, fullBudget: Int) -> GlanceWork? {
         guard let tiles = VisionReader.tiles(of: image) else { return nil }
-        let fresh = observe(tiles, at: Date()) == nil
-        return read(budget: fresh ? max(budget, fullBudget) : budget, at: Date()) { sample in
+        let fresh = observe(tiles) == nil
+        return read(budget: fresh ? max(budget, fullBudget) : budget) { sample in
             VisionReader.recognise(image, in: sample)
         }
     }

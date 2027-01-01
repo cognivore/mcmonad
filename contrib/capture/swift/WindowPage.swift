@@ -1,22 +1,17 @@
-import Foundation
+import MCSearch
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
-/// A line the engine found, with its box in the read part's own pixels
-/// (top-left origin) and a score from 0 to 1.
+/// A read starts in crop coordinates. Only classification against its
+/// sample can turn a local box into a page line.
 struct FoundLine: Equatable, Sendable {
     let rect: PixelRect
     let text: String
-    let confidence: Float
 }
 
-/// A line of text believed to be on a window, with when the pixels it was
-/// read from were captured.
 struct PageLine: Equatable, Sendable {
-    var rect: PixelRect
+    let rect: PixelRect
     let text: String
-    let confidence: Float
-    let readAt: Date
 }
 
 /// Why the engine gave nothing for a part. The part stays unread.
@@ -65,8 +60,6 @@ package struct WindowPage: Sendable {
     private(set) var tiles: PixelTiles?
     private(set) var lines: [PageLine] = []
     private(set) var unread: [PixelRect] = []
-    /// When the capture in which its pixels last changed was taken.
-    private(set) var changedAt: Date?
 
     var bounds: PixelRect? { tiles?.bounds }
     var isFullyRead: Bool { tiles != nil && unread.isEmpty }
@@ -79,41 +72,34 @@ package struct WindowPage: Sendable {
     /// another size (a resized window is another picture: all of it is
     /// unread and its old lines go).
     @discardableResult
-    mutating func observe(_ new: PixelTiles, at date: Date) -> PixelChange? {
+    mutating func observe(_ new: PixelTiles) -> PixelChange? {
         guard let old = tiles, let change = PixelChange.between(old, new) else {
             tiles = new
             lines = []
             unread = [new.bounds]
-            changedAt = date
             return nil
         }
         tiles = new
         if change.isNone { return change }
-        changedAt = date
         let shift = change.shift
         var moved: [PageLine] = [], stayed: [PageLine] = [], stale: [PageLine] = []
-        for var line in lines {
+        for line in lines {
             // A line can be in both places: text repeated a scroll apart (a
             // log printing the same word in every row) stayed where it was
             // and scrolled up as well.
+            let shifted = line.rect.shifted(dy: -shift)
             let still = PixelChange.stayed(line.rect, old, new)
-            let scrolled = PixelChange.scrolledIn(line.rect.shifted(dy: -shift), old, new, shift: shift)
+            let scrolled = PixelChange.scrolledIn(shifted, old, new, shift: shift)
             if still { stayed.append(line) }
-            if scrolled {
-                var copy = line
-                copy.rect = line.rect.shifted(dy: -shift)
-                moved.append(copy)
-            }
+            if scrolled { moved.append(PageLine(rect: shifted, text: line.text)) }
             if still || scrolled { continue }
             if shift == 0
-                || (new.bounds.holds(line.rect.shifted(dy: -shift))
-                    && !PixelChange.stayed(line.rect.shifted(dy: -shift), old, new)) {
+                || (new.bounds.holds(shifted) && !PixelChange.stayed(shifted, old, new)) {
                 // Changed under it: kept where its pixels most likely are
                 // now and read again there, so it is replaced as a whole.
                 // (After a scroll, a place whose pixels did not change holds
                 // what it held, a fixed header say: the line is not there.)
-                line.rect = line.rect.shifted(dy: -shift)
-                stale.append(line)
+                stale.append(PageLine(rect: shifted, text: line.text))
             }
             // Otherwise it scrolled out of the window: whatever took its
             // place scrolled in intact (and moved with its own lines) or
@@ -154,7 +140,7 @@ package struct WindowPage: Sendable {
     /// their words differ. When a read cuts a line the change reaches into,
     /// the part grows on that side (to the window's width along a row, by
     /// the line's height up or down) and is read again, twice at most.
-    mutating func read(budget: Int, at date: Date,
+    mutating func read(budget: Int,
                        engine: (PixelRect) -> Result<[FoundLine], ReadFault>) -> GlanceWork {
         var work = GlanceWork()
         guard let field = bounds else { return work }
@@ -181,14 +167,10 @@ package struct WindowPage: Sendable {
                 work.reads += 1
                 work.readPixels += sample.area
                 left -= sample.area
-                let read = found.compactMap { f -> PageLine? in
-                    guard let inside = f.rect.clipped(to: PixelRect(x: 0, y: 0, w: sample.w, h: sample.h)) else { return nil }
-                    return PageLine(rect: PixelRect(x: sample.x + inside.x, y: sample.y + inside.y, w: inside.w, h: inside.h),
-                                    text: f.text, confidence: f.confidence, readAt: date)
-                }
+                let read = Self.classify(found, part: part, sample: sample, field: field)
                 let banded = sample.bottom < whole.bottom
                 var later: PixelRect?
-                if !banded, regrown < 2, let bigger = Self.regrow(part, cut: read, sample: sample, field: field) {
+                if !banded, regrown < 2, let bigger = read.grown {
                     if bigger.grown(Self.pad, within: field).area <= left {
                         part = bigger
                         regrown += 1
@@ -198,17 +180,13 @@ package struct WindowPage: Sendable {
                     // this read found, and read the grown part next time.
                     later = bigger
                 }
-                let whole_ = read.filter { !Self.cut($0.rect, sample: sample, field: field) }
-                // In a band, what its lower edge cut is read with the rest:
-                // the part that is done ends above the highest such line.
-                let lowest = read.filter { Self.cut($0.rect, sample: sample, field: field) && $0.rect.bottom + Self.edge > sample.bottom }
-                    .map(\.rect.y).filter { $0 > part.y }.min()
+                // A band ends just above the first line cut by its lower edge.
                 let done: PixelRect = banded
-                    ? PixelRect(x: part.x, y: part.y, w: part.w, h: max(0, min(lowest ?? sample.bottom, part.bottom) - part.y))
+                    ? PixelRect(x: part.x, y: part.y, w: part.w, h: max(0, read.end - part.y))
                     : part
                 if done.h == 0 { break partsLoop }   // nothing whole fitted: the part waits for a bigger budget
                 let replaced = lines.filter { done.centres($0.rect) }
-                let fresh = whole_.filter { done.centres($0.rect) }
+                let fresh = read.intact.filter { done.centres($0.rect) }
                 lines.removeAll { done.centres($0.rect) }
                 lines.append(contentsOf: fresh)
                 lines.sort { ($0.rect.y, $0.rect.x) < ($1.rect.y, $1.rect.x) }
@@ -225,24 +203,34 @@ package struct WindowPage: Sendable {
         return work
     }
 
-    /// `part`, grown on every side where `read` holds a line cut by the
-    /// sample's edge that reaches into the part; nil when none does.
-    static func regrow(_ part: PixelRect, cut read: [PageLine], sample: PixelRect, field: PixelRect) -> PixelRect? {
+    /// One pass over sample-local boxes supplies whole text, the earliest
+    /// cut at the bottom of a band, and the next crop for a full read.
+    static func classify(_ found: [FoundLine], part: PixelRect, sample: PixelRect, field: PixelRect)
+        -> (intact: [PageLine], end: Int, grown: PixelRect?) {
+        let local = PixelRect(x: 0, y: 0, w: sample.w, h: sample.h)
+        var intact: [PageLine] = []
+        var end = min(sample.bottom, part.bottom)
         var grown = part
-        for line in read.map(\.rect) where cut(line, sample: sample, field: field) && line.meets(part) {
-            if (line.x < sample.x + edge && sample.x > field.x) || (line.right + edge > sample.right && sample.right < field.right) {
-                grown = grown.with(PixelRect(x: field.x, y: line.y, w: field.w, h: line.h))
+        for observation in found {
+            guard let box = observation.rect.clipped(to: local) else { continue }
+            let line = box.shifted(dx: sample.x, dy: sample.y)
+            let side = (line.x < sample.x + edge && sample.x > field.x)
+                || (line.right + edge > sample.right && sample.right < field.right)
+            let top = line.y < sample.y + edge && sample.y > field.y
+            let bottom = line.bottom + edge > sample.bottom && sample.bottom < field.bottom
+            if !side && !top && !bottom {
+                intact.append(PageLine(rect: line, text: observation.text))
+                continue
             }
+            if bottom && line.y > part.y { end = min(end, line.y) }
+            guard line.meets(part) else { continue }
+            if side { grown = grown.with(line.across(field)) }
             let reach = max(2 * line.h, band / 4)
-            if line.y < sample.y + edge && sample.y > field.y {
-                grown = grown.with(PixelRect(x: line.x, y: max(field.y, line.y - reach), w: line.w, h: 1))
-            }
-            if line.bottom + edge > sample.bottom && sample.bottom < field.bottom {
-                grown = grown.with(PixelRect(x: line.x, y: min(field.bottom, line.bottom + reach) - 1, w: line.w, h: 1))
-            }
+            if top { grown = grown.with(line.shifted(dy: -reach)) }
+            if bottom { grown = grown.with(line.shifted(dy: reach)) }
         }
-        grown = grown.clipped(to: field) ?? part
-        return grown == part ? nil : grown
+        let clipped = grown.clipped(to: field)
+        return (intact, end, clipped == part ? nil : clipped)
     }
 
     /// The window's text: its lines as rows, top to bottom.
@@ -256,16 +244,8 @@ package struct WindowPage: Sendable {
     /// Lines to rows: lines whose middles are within half a line height of
     /// each other are one row, left to right; rows run top to bottom.
     static func rows(_ lines: [PageLine]) -> [String] {
-        var rows: [[PageLine]] = []
-        for line in lines.sorted(by: { $0.rect.y + $0.rect.h / 2 < $1.rect.y + $1.rect.h / 2 }) {
-            if let first = rows.last?.first,
-               abs((first.rect.y + first.rect.h / 2) - (line.rect.y + line.rect.h / 2)) * 2 < min(first.rect.h, line.rect.h) {
-                rows[rows.count - 1].append(line)
-            } else {
-                rows.append([line])
-            }
-        }
-        return rows.map { $0.sorted { $0.rect.x < $1.rect.x }.map(\.text).joined(separator: " ") }
+        TextSearch.readingOrder(lines, midY: { $0.rect.y + $0.rect.h / 2 },
+                                height: \.rect.h, minX: \.rect.x, text: \.text)
     }
 
     /// Whether `line` is one the changed `part` touches or goes on from: it
@@ -314,14 +294,5 @@ package struct WindowPage: Sendable {
             scopes = apart(scopes)
             if scopes == before { return scopes }
         }
-    }
-
-    /// Whether a line read from `sample` may have been cut by its edge: it
-    /// comes within `edge` pixels of an edge that is not the window's own.
-    static func cut(_ line: PixelRect, sample: PixelRect, field: PixelRect) -> Bool {
-        (line.x < sample.x + edge && sample.x > field.x)
-            || (line.y < sample.y + edge && sample.y > field.y)
-            || (line.right + edge > sample.right && sample.right < field.right)
-            || (line.bottom + edge > sample.bottom && sample.bottom < field.bottom)
     }
 }

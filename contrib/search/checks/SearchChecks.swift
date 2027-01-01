@@ -56,5 +56,29 @@ enum SearchChecks {
         ]
         precondition(TextSearch.readingOrder(obs) == ["Top", "hello world"], "\(TextSearch.readingOrder(obs))")
         precondition(TextSearch.readingOrder([]) == [])
+        // Odd heights distinguish integer truncation (y + h / 2) from real
+        // midpoints (y + h / 2.0), matching WindowPage.rows vs VisionReader.
+        let boxes: [(x: Int, y: Int, h: Int, text: String)] = [
+            (x: 0, y: 0, h: 3, text: "a"),
+            (x: 20, y: 1, h: 2, text: "b"),
+        ]
+        precondition(TextSearch.readingOrder(boxes, midY: { $0.y + $0.h / 2 }, height: { $0.h }, minX: { $0.x }, text: { $0.text }) == ["a", "b"])
+        precondition(TextSearch.readingOrder(boxes, midY: { Double($0.y) + Double($0.h) / 2 }, height: { Double($0.h) }, minX: { $0.x }, text: { $0.text }) == ["a b"])
+        let tieBoxes: [(x: Int, y: Int, h: Int, text: String)] = [
+            (x: 20, y: 1, h: 1, text: "c"),
+            (x: 0, y: 0, h: 2, text: "d"),
+        ]
+        precondition(TextSearch.readingOrder(tieBoxes, midY: { $0.y + $0.h / 2 }, height: { $0.h }, minX: { $0.x }, text: { $0.text }) == ["d c"])
+        precondition(TextSearch.readingOrder(tieBoxes, midY: { Double($0.y) + Double($0.h) / 2 }, height: { Double($0.h) }, minX: { $0.x }, text: { $0.text }) == ["d", "c"])
+        let normA: [(CGRect, String)] = [
+            (CGRect(x: 0.0, y: 0.625, width: 0.125, height: 0.375), "a"),
+            (CGRect(x: 0.25, y: 0.625, width: 0.125, height: 0.25), "b"),
+        ]
+        precondition(TextSearch.readingOrder(normA) == ["a b"])
+        let normB: [(CGRect, String)] = [
+            (CGRect(x: 0.25, y: 0.75, width: 0.125, height: 0.125), "c"),
+            (CGRect(x: 0.0, y: 0.75, width: 0.125, height: 0.25), "d"),
+        ]
+        precondition(TextSearch.readingOrder(normB) == ["d", "c"])
     }
 }

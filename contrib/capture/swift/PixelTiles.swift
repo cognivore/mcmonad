@@ -52,7 +52,7 @@ struct PixelRect: Equatable, Hashable, Sendable, CustomStringConvertible {
         return PixelRect(x: left, y: top, w: r - left, h: b - top)
     }
 
-    func shifted(dy: Int) -> PixelRect { PixelRect(x: x, y: y + dy, w: w, h: h) }
+    func shifted(dx: Int = 0, dy: Int = 0) -> PixelRect { PixelRect(x: x + dx, y: y + dy, w: w, h: h) }
 
     /// These rows, as wide as `field`.
     func across(_ field: PixelRect) -> PixelRect { PixelRect(x: field.x, y: y, w: field.w, h: h) }

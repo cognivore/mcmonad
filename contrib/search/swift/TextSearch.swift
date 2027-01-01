@@ -96,23 +96,29 @@ package enum TextSearch {
 
     // MARK: - Vision output
 
-    /// Vision observations to lines in reading order: observations whose
-    /// centres fall within half a line height of each other are one line,
-    /// left to right; lines run top to bottom. Boxes are Vision's normalised
-    /// bottom-left-origin rectangles. Ported from understudy's `Sight.ordered`.
-    package static func readingOrder(_ observations: [(CGRect, String)]) -> [String] {
-        var rows: [[(CGRect, String)]] = []
-        for item in observations.sorted(by: { $0.0.midY > $1.0.midY }) {
-            if let last = rows.last?.first,
-               abs(last.0.midY - item.0.midY) < min(last.0.height, item.0.height) / 2 {
+    /// Group items into reading-order rows: items whose vertical centres fall
+    /// within half a line height of a row's first item join that row, left to
+    /// right; rows run in ascending `midY` order. Ported from understudy's
+    /// `Sight.ordered`.
+    package static func readingOrder<Item, Axis: SignedNumeric & Comparable, X: Comparable>(
+        _ items: [Item], midY: (Item) -> Axis, height: (Item) -> Axis,
+        minX: (Item) -> X, text: (Item) -> String
+    ) -> [String] {
+        var rows: [[Item]] = []
+        for item in items.sorted(by: { midY($0) < midY($1) }) {
+            if let first = rows.last?.first,
+               abs(midY(first) - midY(item)) * 2 < min(height(first), height(item)) {
                 rows[rows.count - 1].append(item)
             } else {
                 rows.append([item])
             }
         }
-        return rows.map { row in
-            row.sorted { $0.0.minX < $1.0.minX }.map { $0.1 }.joined(separator: " ")
-        }
+        return rows.map { $0.sorted { minX($0) < minX($1) }.map(text).joined(separator: " ") }
+    }
+
+    /// Vision's normalised bottom-left-origin boxes in reading order.
+    package static func readingOrder(_ observations: [(CGRect, String)]) -> [String] {
+        readingOrder(observations, midY: { -$0.0.midY }, height: { $0.0.height }, minX: { $0.0.minX }, text: { $0.1 })
     }
 
     // MARK: - Excerpts

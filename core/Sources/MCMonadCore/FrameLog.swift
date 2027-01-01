@@ -1,4 +1,5 @@
 import CoreGraphics
+import MCWindowModel
 import Foundation
 import MCLog
 import os
@@ -67,7 +68,7 @@ enum FrameLog {
         // each window obeyed the move.
         case verified
 
-        // Grace-period follow-up to a DEFIED 'verified' line. Apps whose
+        // Follow up a missing handle, missing bounds or defied move. Apps whose
         // AX geometry writes apply asynchronously (Gecko with its a11y
         // engine engaged) make the synchronous readback race the apply;
         // a newer placement or hide supersedes the check. Otherwise the
@@ -95,6 +96,10 @@ enum FrameLog {
 
     static func formatRect(_ r: CGRect) -> String {
         "(\(coordinate(r.origin.x)),\(coordinate(r.origin.y)),\(coordinate(r.width)),\(coordinate(r.height)))"
+    }
+
+    static func formatDelta(_ d: FrameAssignment.Delta) -> String {
+        "(\(coordinate(d.x)),\(coordinate(d.y)),\(coordinate(d.w)),\(coordinate(d.h)))"
     }
 
     static func coordinate(_ d: CGFloat) -> String {

@@ -60,20 +60,30 @@ struct FramePlan {
             perform(plan.assignment, window, 3, .size)
         }
     }
+}
 
-    /// Match the brain's per-component tolerance in repairStep.
-    func matches(_ actual: CGRect) -> Bool {
-        let want = assignment.frame
-        return abs(actual.origin.x - want.origin.x) < 1.5 && abs(actual.origin.y - want.origin.y) < 1.5
-            && abs(actual.width - want.width) < 1.5 && abs(actual.height - want.height) < 1.5
+/// Even if an application had no AX element at placement time, the
+/// assignment still identifies the requested rectangle and its owner.
+extension FrameAssignment {
+    struct Delta {
+        // Signed offsets. CGRect would normalise a negative width or height.
+        let x, y, w, h: CGFloat
+
+        /// Match the brain's per-component tolerance in repairStep.
+        var matches: Bool { abs(x) < 1.5 && abs(y) < 1.5 && abs(w) < 1.5 && abs(h) < 1.5 }
+    }
+
+    func delta(_ actual: CGRect) -> Delta {
+        Delta(x: actual.origin.x - frame.origin.x, y: actual.origin.y - frame.origin.y,
+              w: actual.width - frame.width, h: actual.height - frame.height)
     }
 
     /// Report both late success and refusal. The brain closes an open
     /// repair on success and owns the retry budget for a refusal.
     func reverify(_ observed: WindowSnapshot) -> IPCEvent? {
-        guard observed.windowId == assignment.windowId, observed.pid == assignment.pid else { return nil }
+        guard observed.windowId == windowId, observed.pid == pid else { return nil }
         return .windowFrameDefied(windowId: observed.windowId, pid: observed.pid,
-                                  want: assignment.frame, frame: observed.frame)
+                                  want: frame, frame: observed.frame)
     }
 }
 

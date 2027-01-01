@@ -77,18 +77,18 @@ final class CommandExecutor {
         // place in the brain's layout but is not written to: the layout is
         // what it comes back to.
         let resolved: [(FrameAssignment, AXUIElement)] = frames.compactMap { a in
-            guard let ax = AXWindowService.findAXWindow(windowId: a.windowId, pid: a.pid) else {
-                FrameLog.emit(source: .cmdAxResolveFail,
-                              windowId: a.windowId, pid: a.pid, rect: a.frame)
-                return nil
+            switch AXWindowService.lookup(windowId: a.windowId, pid: a.pid) {
+            case .failure(let cause):
+                FrameLog.emit(source: .cmdAxResolveFail, windowId: a.windowId, pid: a.pid,
+                              rect: a.frame, result: AXAccess.classifyAXFailure(cause))
+                scheduleReverify(a)
+            case .success(let ax):
+                if !AXWindowService.isFullscreen(ax) { return (a, ax) }
+                FrameLog.emit(source: .cmdFullscreenSkip, windowId: a.windowId, pid: a.pid, rect: a.frame)
             }
-            guard !AXWindowService.isFullscreen(ax) else {
-                FrameLog.emit(source: .cmdFullscreenSkip,
-                              windowId: a.windowId, pid: a.pid, rect: a.frame)
-                return nil
-            }
-            return (a, ax)
+            return nil
         }
+        guard !resolved.isEmpty else { return }
 
         // Keep the pre-move reading with its resolved AX element. Every
         // assignment uses the same arrangement, even across a display change.
@@ -144,80 +144,36 @@ final class CommandExecutor {
         // the window actually ended up where we asked.
         for (plan, _) in batch {
             let a = plan.assignment
-            let tHash = TitleHash.hash(windowId: a.windowId, pid: a.pid)
-            if let actual = skylight.getWindowBounds(a.windowId) {
-                let dx = actual.origin.x - a.frame.origin.x
-                let dy = actual.origin.y - a.frame.origin.y
-                let dw = actual.width    - a.frame.width
-                let dh = actual.height   - a.frame.height
-                let obeyed = plan.matches(actual)
-                FrameLog.emit(
-                    source: .verified,
-                    windowId: a.windowId, pid: a.pid, rect: actual,
-                    tHash: tHash,
-                    result: obeyed ? "obeyed" : "DEFIED",
-                    extra: "want=\(FrameLog.formatRect(a.frame)) "
-                         + "delta=(\(FrameLog.coordinate(dx)),\(FrameLog.coordinate(dy)),"
-                         + "\(FrameLog.coordinate(dw)),\(FrameLog.coordinate(dh)))"
-                )
-                if !obeyed {
-                    // Not reported yet. This readback is synchronous, and
-                    // an application that applies AX geometry on its own
-                    // time (Gecko, anything animating) always fails it
-                    // while being about to comply. The brain answers a
-                    // report with a full relayout, so reporting here turns
-                    // every such write into a second and third pass. The
-                    // reading taken after the grace period is the one the
-                    // brain is told about.
-                    scheduleReverify(plan)
-                }
-            } else {
-                FrameLog.emit(source: .verified,
-                              windowId: a.windowId, pid: a.pid, rect: a.frame,
-                              tHash: tHash,
-                              result: "no-bounds")
-            }
+            let actual = skylight.getWindowBounds(a.windowId)
+            let delta = actual.map(a.delta)
+            FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
+                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
+                          extra: delta.map { "want=\(FrameLog.formatRect(a.frame)) delta=\(FrameLog.formatDelta($0))" })
+            if delta?.matches != true { scheduleReverify(a) }
         }
     }
 
-    /// A DEFIED verdict from the synchronous phase-5 readback is a false
-    /// positive for apps that apply AX geometry writes asynchronously
-    /// (Gecko once its a11y engine has engaged — even with
-    /// AXEnhancedUserInterface suppressed around the write, the app
-    /// processes the queued setter on its own time). Re-read once after a
-    /// grace period and report that reading to the brain as a fact,
-    /// whether or not the window settled: a settled reading closes any
-    /// repair the brain has open, an unsettled one is what it acts on.
-    /// The brain decides whether to re-send.
-    private func scheduleReverify(_ plan: FramePlan) {
-        let a = plan.assignment
+    /// Missing AX handles, missing bounds and asynchronous AX writes all
+    /// leave us without a confirmed placement. Give the app one grace
+    /// period. Only a fresh observation can spend the brain's retry budget.
+    private func scheduleReverify(_ a: FrameAssignment) {
         let watch = parking.watch(a)
         Task { @MainActor in
             defer { parking.finish(watch) }
             do { try await Task.sleep(nanoseconds: 500_000_000) }
             catch { return }
-            let wantStr = "want=\(FrameLog.formatRect(a.frame)) graceMs=500"
-            guard parking.isWatching(watch) else {
-                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
-                              result: "superseded", extra: wantStr)
-                return
+            @MainActor func report(_ result: String, _ rect: CGRect? = nil) {
+                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid, rect: rect,
+                              tHash: rect == nil ? nil : TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                              result: result, extra: "want=\(FrameLog.formatRect(a.frame)) graceMs=500")
             }
-            guard let actual = SkyLightQuery.queryWindow(a.windowId) else {
-                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
-                              result: "no-bounds", extra: wantStr)
-                return
-            }
-            guard let event = plan.reverify(actual) else {
-                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid,
-                              result: "different-window", extra: wantStr)
-                return
-            }
-            FrameLog.emit(
-                source: .reverified, windowId: a.windowId, pid: a.pid, rect: actual.frame,
-                tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
-                result: plan.matches(actual.frame) ? "obeyed-late" : "still-defied",
-                extra: wantStr
-            )
+            guard parking.isWatching(watch) else { return report("superseded") }
+            guard let actual = SkyLightQuery.queryWindow(a.windowId) else { return report("no-bounds") }
+            guard let event = a.reverify(actual) else { return report("different-window") }
+            guard !SkyLight.shared.spaceInfos(of: a.windowId).contains(where: \.isFullscreen)
+            else { return report("fullscreen") }
+            report(a.delta(actual.frame).matches ? "obeyed-late" : "still-defied", actual.frame)
             socketServer.send(event)
         }
     }

@@ -111,15 +111,16 @@ enum FramePlanChecks {
     @Test static func delayedReadbackRequiresBothIdentifiers() throws {
         let want = CGRect(x: -225.5, y: 20.75, width: 600.5, height: 480)
         let a = try assignment(want)
-        let plan = FramePlan(a, current: nil, screens: [])
-        #expect(plan.reverify(snapshot(want, pid: 12)) == nil)
-        #expect(plan.reverify(snapshot(want, id: 8)) == nil)
+        let smaller = CGRect(x: -225.5, y: 21.25, width: 579.5, height: 478.5)
+        #expect(FrameLog.formatDelta(a.delta(smaller)) == "(0,0.5,-21,-1.5)")
+        #expect(a.reverify(snapshot(want, pid: 12)) == nil)
+        #expect(a.reverify(snapshot(want, id: 8)) == nil)
         for component in [\CGRect.origin.x, \.origin.y, \.size.width, \.size.height] {
             for delta: CGFloat in [-1.5, -1.25, 0, 1.25, 1.5] {
                 var actual = want
                 actual[keyPath: component] += delta
-                #expect(plan.matches(actual) == (abs(delta) < 1.5))
-                guard case let .windowFrameDefied(wid, pid, target, observed) = plan.reverify(snapshot(actual))
+                #expect(a.delta(actual).matches == (abs(delta) < 1.5))
+                guard case let .windowFrameDefied(wid, pid, target, observed) = a.reverify(snapshot(actual))
                 else {
                     Issue.record("Both a late success and a refusal must reach the repair owner.")
                     continue

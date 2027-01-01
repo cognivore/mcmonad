@@ -97,6 +97,12 @@ common replay
   build-depends: base, mcmonad, aeson, bytestring, network, process, unix,
                  directory, filepath, text
 
+test-suite sway-actions
+  import: replay
+  type: exitcode-stdio-1.0
+  main-is: SwayActions.hs
+  build-depends: xmonad, containers
+
 test-suite workspace-control
   import: replay
   type: exitcode-stdio-1.0

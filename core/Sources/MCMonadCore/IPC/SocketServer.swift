@@ -82,7 +82,7 @@ final class SocketServer {
     func send(_ event: IPCEvent) {
         do {
             let data = try encoder.encode(event)
-            sendLine(data)
+            sendRaw(data)
         } catch {
             let cause = error as NSError
             logger.error("Skipping an IPC event after an encoding error (\(cause.domain), code \(cause.code)); contents withheld for privacy")
@@ -90,12 +90,6 @@ final class SocketServer {
     }
 
     func sendRaw(_ data: Data) {
-        sendLine(data)
-    }
-
-    // MARK: - Private
-
-    private func sendLine(_ data: Data) {
         guard let client, Self.origin == nil || Self.origin === client.identity else { return }
         var payload = data
         payload.append(0x0A) // newline

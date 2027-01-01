@@ -30,7 +30,7 @@ package struct OverlayWindowEntry: Codable, Sendable {
     package let title: String?
     package let bundleId: String?
     package let workspaceTag: String?
-    package let frame: CGRect
+    @FlatRect package var frame: CGRect
     package let isFocused: Bool
     package let isFloating: Bool
 
@@ -51,7 +51,7 @@ package struct OverlayWindowEntry: Codable, Sendable {
         self.title = title
         self.bundleId = bundleId
         self.workspaceTag = workspaceTag
-        self.frame = frame
+        self._frame = FlatRect(frame)
         self.isFocused = isFocused
         self.isFloating = isFloating
     }
@@ -64,61 +64,26 @@ package struct OverlayWindowEntry: Codable, Sendable {
         title = try c.decodeIfPresent(String.self, forKey: .title)
         bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId)
         workspaceTag = try c.decodeIfPresent(String.self, forKey: .workspaceTag)
-        frame = try c.decode(FlatRect.self, forKey: .frame).cgRect
+        _frame = try c.decode(FlatRect.self, forKey: .frame)
         isFocused = try c.decodeIfPresent(Bool.self, forKey: .isFocused) ?? false
         isFloating = try c.decodeIfPresent(Bool.self, forKey: .isFloating) ?? false
-    }
-
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(windowId, forKey: .windowId)
-        try c.encode(pid, forKey: .pid)
-        try c.encodeIfPresent(appName, forKey: .appName)
-        try c.encodeIfPresent(title, forKey: .title)
-        try c.encodeIfPresent(bundleId, forKey: .bundleId)
-        try c.encodeIfPresent(workspaceTag, forKey: .workspaceTag)
-        try c.encode(FlatRect(frame), forKey: .frame)
-        try c.encode(isFocused, forKey: .isFocused)
-        try c.encode(isFloating, forKey: .isFloating)
     }
 }
 
 /// A workspace visible on a specific screen.
 package struct OverlayScreenEntry: Codable, Sendable {
     package let screenId: Int
-    package let frame: CGRect
+    @FlatRect package var frame: CGRect
     package let workspaceTag: String
     package let isActive: Bool
     package let windows: [OverlayWindowEntry]
 
-    private enum CodingKeys: String, CodingKey {
-        case screenId, frame, workspaceTag, isActive, windows
-    }
-
     package init(screenId: Int, frame: CGRect, workspaceTag: String, isActive: Bool, windows: [OverlayWindowEntry]) {
         self.screenId = screenId
-        self.frame = frame
+        self._frame = FlatRect(frame)
         self.workspaceTag = workspaceTag
         self.isActive = isActive
         self.windows = windows
-    }
-
-    package init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        screenId = try c.decode(Int.self, forKey: .screenId)
-        frame = try c.decode(FlatRect.self, forKey: .frame).cgRect
-        workspaceTag = try c.decode(String.self, forKey: .workspaceTag)
-        isActive = try c.decode(Bool.self, forKey: .isActive)
-        windows = try c.decode([OverlayWindowEntry].self, forKey: .windows)
-    }
-
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(screenId, forKey: .screenId)
-        try c.encode(FlatRect(frame), forKey: .frame)
-        try c.encode(workspaceTag, forKey: .workspaceTag)
-        try c.encode(isActive, forKey: .isActive)
-        try c.encode(windows, forKey: .windows)
     }
 }
 

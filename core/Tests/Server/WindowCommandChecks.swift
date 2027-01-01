@@ -190,9 +190,196 @@ enum WindowCommandChecks {
         #expect(fields.removeValue(forKey: "event") as? String == "window-created")
         #expect(fields["title"] is NSNull && fields["bundleId"] is NSNull && fields["subrole"] is NSNull)
         #expect(fields["frame"] as? [String: Int] == ["x": -8, "y": 3, "w": 40, "h": 5])
-        let query = try JSONEncoder().encode(QueryWindowsResponse(windows: [window]))
+        let query = try JSONEncoder().encode(IPCEvent.queryWindowsResponse(windows: [window]))
         let response = try #require(try JSONSerialization.jsonObject(with: query) as? [String: Any])
         #expect(response["response"] as? String == "windows")
         #expect(response["windows"] as? NSArray == [fields] as NSArray)
+    }
+
+    private static func jsonObject(_ value: some Encodable) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(value)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @Test static func queriesUseTheResponseKeyAndNameThePayload() throws {
+        let window = WindowInfo(
+            windowId: 3, pid: 7, title: nil, appName: "Editor", bundleId: nil, subrole: nil,
+            isDialog: false, isFixedSize: true, hasCloseButton: true, hasFullscreenButton: false,
+            frame: CGRect(x: -8, y: 3, width: 40, height: 5)
+        )
+        let screen = ScreenInfo(
+            screenId: 2, frame: CGRect(x: -100, y: 20, width: 1920, height: 1080),
+            uuid: "u-2", name: "Side", role: .auxPrimary
+        )
+
+        let windowsEvent = try jsonObject(IPCEvent.queryWindowsResponse(windows: [window]))
+        #expect(Set(windowsEvent.keys) == ["response", "windows"])
+        #expect(windowsEvent["response"] as? String == "windows")
+
+        let screensEvent = try jsonObject(IPCEvent.queryScreensResponse(screens: [screen]))
+        #expect(Set(screensEvent.keys) == ["response", "screens"])
+        #expect(screensEvent["response"] as? String == "screens")
+        let encodedScreens = try #require(screensEvent["screens"] as? [[String: Any]])
+        #expect(encodedScreens.first?["role"] as? String == "aux-primary")
+        #expect(encodedScreens.first?["frame"] as? [String: Int] == ["x": -100, "y": 20, "w": 1920, "h": 1080])
+    }
+
+    @Test static func flatRectSynthesisPreservesWireKeysAndNullPolicies() throws {
+        let rect = CGRect(x: -12, y: 4, width: 320, height: 240)
+        let flat = ["x": -12, "y": 4, "w": 320, "h": 240]
+
+        let window = WindowInfo(
+            windowId: 5, pid: 9, title: nil, appName: nil, bundleId: nil, subrole: nil,
+            isDialog: false, isFixedSize: false, hasCloseButton: true, hasFullscreenButton: true,
+            frame: rect
+        )
+        let windowFields = try jsonObject(window)
+        #expect(Set(windowFields.keys) == [
+            "windowId", "pid", "title", "appName", "bundleId", "subrole",
+            "isDialog", "isFixedSize", "hasCloseButton", "hasFullscreenButton", "frame",
+        ])
+        for key in ["title", "appName", "bundleId", "subrole"] {
+            #expect(windowFields[key] is NSNull)
+        }
+        #expect(windowFields["frame"] as? [String: Int] == flat)
+        let decodedWindow = try JSONDecoder().decode(WindowInfo.self, from: try JSONEncoder().encode(window))
+        #expect(decodedWindow.windowId == 5 && decodedWindow.title == nil && decodedWindow.frame == rect)
+        let minimalWindow = #"{"windowId":5,"pid":9,"isDialog":false,"isFixedSize":false,"hasCloseButton":true,"hasFullscreenButton":true,"frame":{"x":-12,"y":4,"w":320,"h":240}}"#
+        let fromAbsent = try JSONDecoder().decode(WindowInfo.self, from: Data(minimalWindow.utf8))
+        #expect(fromAbsent.title == nil && fromAbsent.appName == nil && fromAbsent.frame == rect)
+
+        let screen = ScreenInfo(screenId: 1, frame: rect, uuid: "id-1", name: "Main", role: .secondary)
+        let screenFields = try jsonObject(screen)
+        #expect(Set(screenFields.keys) == ["screenId", "frame", "uuid", "name", "role"])
+        #expect(screenFields["frame"] as? [String: Int] == flat)
+        let screenFromNulls = try JSONDecoder().decode(
+            ScreenInfo.self,
+            from: Data(#"{"screenId":1,"frame":{"x":-12,"y":4,"w":320,"h":240},"uuid":null,"name":null,"role":null}"#.utf8)
+        )
+        #expect(screenFromNulls.uuid.isEmpty && screenFromNulls.name.isEmpty && screenFromNulls.role == .primary)
+
+        let assignment = try JSONDecoder().decode(
+            FrameAssignment.self,
+            from: Data(#"{"windowId":5,"pid":9,"frame":{"x":-12,"y":4,"w":320,"h":240}}"#.utf8)
+        )
+        let assignmentFields = try jsonObject(assignment)
+        #expect(Set(assignmentFields.keys) == ["windowId", "pid", "frame"])
+        #expect(assignmentFields["frame"] as? [String: Int] == flat)
+
+        let entry = OverlayWindowEntry(
+            windowId: 5, pid: 9, appName: nil, title: nil, bundleId: nil, workspaceTag: nil,
+            frame: rect, isFocused: true, isFloating: false
+        )
+        let entryFields = try jsonObject(entry)
+        #expect(Set(entryFields.keys) == ["windowId", "pid", "frame", "isFocused", "isFloating"])
+        #expect(entryFields["frame"] as? [String: Int] == flat)
+        let entryFromNulls = try JSONDecoder().decode(
+            OverlayWindowEntry.self,
+            from: Data(#"{"windowId":5,"pid":9,"frame":{"x":-12,"y":4,"w":320,"h":240},"isFocused":null,"isFloating":null}"#.utf8)
+        )
+        #expect(!entryFromNulls.isFocused && !entryFromNulls.isFloating && entryFromNulls.frame == rect)
+
+        let overlayScreen = OverlayScreenEntry(
+            screenId: 1, frame: rect, workspaceTag: "o8", isActive: true, windows: [entry]
+        )
+        let overlayScreenFields = try jsonObject(overlayScreen)
+        #expect(Set(overlayScreenFields.keys) == ["screenId", "frame", "workspaceTag", "isActive", "windows"])
+        #expect(overlayScreenFields["frame"] as? [String: Int] == flat)
+        let decodedOverlayScreen = try JSONDecoder().decode(
+            OverlayScreenEntry.self, from: try JSONEncoder().encode(overlayScreen)
+        )
+        #expect(decodedOverlayScreen.frame == rect && decodedOverlayScreen.windows.count == 1)
+    }
+
+    @Test static func rejectsMalformedAndWrongTypeRecordFields() throws {
+        // First decode the unmodified fixture, then change one field at a time.
+        func check<T: Decodable>(_ type: T.Type, _ valid: [String: Any], _ changes: [(String, Any?)]) throws {
+            let decoder = JSONDecoder()
+            _ = try decoder.decode(type, from: JSONSerialization.data(withJSONObject: valid))
+            for (key, value) in changes {
+                var altered = valid
+                altered[key] = value
+                let data = try JSONSerialization.data(withJSONObject: altered)
+                do {
+                    _ = try decoder.decode(type, from: data)
+                    Issue.record("\(type) accepted an invalid \(key)")
+                } catch DecodingError.keyNotFound(let missing, let context) {
+                    #expect((context.codingPath.first ?? missing).stringValue == key)
+                } catch DecodingError.dataCorrupted(let context) where context.codingPath.isEmpty {
+                    // Foundation can report a nonrepresentable integer at
+                    // the document root. Only numeric ID probes allow this.
+                    #expect((key == "windowId" || key == "screenId") && value is NSNumber)
+                } catch DecodingError.typeMismatch(_, let context),
+                        DecodingError.valueNotFound(_, let context),
+                        DecodingError.dataCorrupted(let context) {
+                    #expect(context.codingPath.first?.stringValue == key)
+                }
+            }
+        }
+        let rect = ["x": 0, "y": 0, "w": 1, "h": 1]
+        let target: [String: Any] = ["windowId": 1, "pid": 2, "frame": rect]
+        let short = ["x": 0, "y": 0, "w": 1]
+        let badX: [String: Any] = ["x": "0", "y": 0, "w": 1, "h": 1]
+        try check(FrameAssignment.self, target, [
+            ("windowId", "1"), ("windowId", 1.5), ("pid", "2"), ("pid", true),
+            ("frame", badX), ("frame", short),
+            ("frame", ["x": 0, "y": 0, "w": true, "h": 1] as [String: Any]),
+            ("frame", ["x": 0, "y": 0, "w": NSNull(), "h": 1] as [String: Any]),
+        ])
+        // A nonrepresentable number cannot be constructed via JSONSerialization.
+        let overflow = #"{"windowId":1,"pid":2,"frame":{"x":1e309,"y":0,"w":1,"h":1}}"#
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(FrameAssignment.self, from: Data(overflow.utf8))
+        }
+        try check(WindowInfo.self, [
+            "windowId": 1, "pid": 2, "frame": rect, "isDialog": false, "isFixedSize": false,
+            "hasCloseButton": true, "hasFullscreenButton": true,
+        ], [("title", 1), ("windowId", -1), ("isDialog", "false"), ("frame", badX)])
+        try check(ScreenInfo.self, ["screenId": 0, "frame": rect], [
+            ("screenId", "0"), ("screenId", 1.5), ("uuid", 1), ("name", false), ("role", "left"), ("frame", short),
+        ])
+        try check(OverlayWindowEntry.self, target, [
+            ("isFocused", "true"), ("isFloating", 1), ("windowId", 4294967296),
+            ("frame", ["x": 0, "y": 0, "w": "1", "h": 1] as [String: Any]),
+        ])
+        try check(OverlayScreenEntry.self, [
+            "screenId": 0, "frame": rect, "workspaceTag": "1", "isActive": true, "windows": [],
+        ], [("isActive", "true"), ("frame", nil)])
+    }
+
+    @Test static func eventEncodingPreservesNullsOmissionsAndFlatFrames() throws {
+        let titleNil = try jsonObject(IPCEvent.windowTitleChanged(windowId: 7, pid: 42, title: nil))
+        #expect(Set(titleNil.keys) == ["event", "windowId", "pid", "title"])
+        #expect(titleNil["title"] is NSNull)
+
+        let linkWithoutTarget = try jsonObject(
+            IPCEvent.linkOpened(id: 3, senderPids: [9], lastUsed: nil, retarget: true)
+        )
+        #expect(Set(linkWithoutTarget.keys) == ["event", "id", "senderPids", "retarget"])
+        let linkWithTarget = try jsonObject(
+            IPCEvent.linkOpened(id: 3, senderPids: [9], lastUsed: (5, 9), retarget: false)
+        )
+        #expect(linkWithTarget["windowId"] as? Int == 5 && linkWithTarget["pid"] as? Int == 9)
+
+        let start = try jsonObject(IPCEvent.timerStart(seconds: 60, label: "tea"))
+        #expect(Set(start.keys) == ["event", "seconds", "label"])
+        let snooze = try jsonObject(IPCEvent.timerSnooze(seconds: 30, label: "tea", workspace: "3"))
+        #expect(Set(snooze.keys) == ["event", "seconds", "label", "workspace"])
+        let dismiss = try jsonObject(IPCEvent.timerDismiss(label: "tea", workspace: "3"))
+        #expect(Set(dismiss.keys) == ["event", "label", "workspace"])
+        let jump = try jsonObject(IPCEvent.timerJump(label: "tea", workspace: "3"))
+        #expect(Set(jump.keys) == ["event", "label", "workspace"])
+
+        let rectA = CGRect(x: 1, y: 2, width: 30, height: 40)
+        let rectB = CGRect(x: 5, y: 6, width: 70, height: 80)
+        let defied = try jsonObject(IPCEvent.windowFrameDefied(windowId: 7, pid: 42, want: rectA, frame: rectB))
+        #expect(defied["event"] as? String == "window-frame-defied")
+        #expect(defied["want"] as? [String: Int] == ["x": 1, "y": 2, "w": 30, "h": 40])
+        #expect(defied["frame"] as? [String: Int] == ["x": 5, "y": 6, "w": 70, "h": 80])
+
+        let fact = IgnoredAttributionFact(windowId: 9, pid: 12, frame: FlatRect(rectA))
+        let attribution = try jsonObject(IPCEvent.ignoredAttributionQuery(screenFrame: rectB, windows: [fact]))
+        #expect(attribution["event"] as? String == "ignored-attribution-query")
+        #expect(attribution["screenFrame"] as? [String: Int] == ["x": 5, "y": 6, "w": 70, "h": 80])
     }
 }

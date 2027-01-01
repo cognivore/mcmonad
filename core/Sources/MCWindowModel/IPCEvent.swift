@@ -38,135 +38,119 @@ package enum IPCEvent: Encodable, Sendable {
     case timerCancelAll
     case timerDismiss(label: String, workspace: String)
     case timerJump(label: String, workspace: String)
+    case queryWindowsResponse(windows: [WindowInfo])
+    case queryScreensResponse(screens: [ScreenInfo])
     case ready
 
     package func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: WireKey.self)
+        var c = encoder.container(keyedBy: WireKey.self)
+        func event(_ name: String) throws {
+            try c.encode(name, forKey: .event)
+        }
+        func event<T: Encodable>(_ name: String, _ key: WireKey, _ value: T) throws {
+            try event(name)
+            try c.encode(value, forKey: key)
+        }
+        func response<T: Encodable>(_ key: WireKey, _ entries: [T]) throws {
+            try c.encode(key.rawValue, forKey: .response)
+            try c.encode(entries, forKey: key)
+        }
+        func window(_ name: String, _ windowId: UInt32, _ pid: Int32) throws {
+            try event(name)
+            try c.encode(windowId, forKey: .windowId)
+            try c.encode(pid, forKey: .pid)
+        }
+        func timer(_ name: String, seconds: Double? = nil, label: String, workspace: String? = nil) throws {
+            try event(name)
+            try c.encodeIfPresent(seconds, forKey: .seconds)
+            try c.encode(label, forKey: .label)
+            try c.encodeIfPresent(workspace, forKey: .workspace)
+        }
+
         switch self {
         case .windowCreated(let info):
-            try container.encode("window-created", forKey: .event)
-            try info.encodeFields(into: &container)
+            try event("window-created")
+            try info.encodeFields(into: &c)
         case .windowDestroyed(let windowId):
-            try container.encode("window-destroyed", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
+            try event("window-destroyed", .windowId, windowId)
         case .windowTitleChanged(let windowId, let pid, let title):
-            try container.encode("window-title-changed", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
-            try container.encode(title, forKey: .title)
+            try window("window-title-changed", windowId, pid)
+            try c.encode(title, forKey: .title)
         case .windowFrameChanged(let windowId, let frame):
-            try container.encode("window-frame-changed", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(FlatRect(frame), forKey: .frame)
+            try event("window-frame-changed")
+            try c.encode(windowId, forKey: .windowId)
+            try c.encode(FlatRect(frame), forKey: .frame)
         case .windowFrameDefied(let windowId, let pid, let want, let frame):
-            try container.encode("window-frame-defied", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
-            try container.encode(FlatRect(want), forKey: .want)
-            try container.encode(FlatRect(frame), forKey: .frame)
+            try window("window-frame-defied", windowId, pid)
+            try c.encode(FlatRect(want), forKey: .want)
+            try c.encode(FlatRect(frame), forKey: .frame)
         case .frontAppChanged(let pid):
-            try container.encode("front-app-changed", forKey: .event)
-            try container.encode(pid, forKey: .pid)
+            try event("front-app-changed", .pid, pid)
         case .focusedWindowChanged(let windowId, let pid):
-            try container.encode("focused-window-changed", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
+            try window("focused-window-changed", windowId, pid)
         case .screensChanged(let screens):
-            try container.encode("screens-changed", forKey: .event)
-            try container.encode(screens, forKey: .screens)
+            try event("screens-changed", .screens, screens)
         case .hotkeyPressed(let hotkeyId):
-            try container.encode("hotkey-pressed", forKey: .event)
-            try container.encode(hotkeyId, forKey: .hotkeyId)
+            try event("hotkey-pressed", .hotkeyId, hotkeyId)
         case .mouseEnteredWindow(let windowId, let pid):
-            try container.encode("mouse-entered-window", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
+            try window("mouse-entered-window", windowId, pid)
         case .windowDragCompleted(let windowId, let pid, let frame):
-            try container.encode("window-drag-completed", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
-            try container.encode(FlatRect(frame), forKey: .frame)
+            try window("window-drag-completed", windowId, pid)
+            try c.encode(FlatRect(frame), forKey: .frame)
         case .userMouseDown:
-            try container.encode("user-mouse-down", forKey: .event)
+            try event("user-mouse-down")
         case .linkOpened(let id, let senderPids, let lastUsed, let retarget):
-            try container.encode("link-opened", forKey: .event)
-            try container.encode(id, forKey: .id)
-            try container.encode(senderPids, forKey: .senderPids)
-            try container.encode(retarget, forKey: .retarget)
+            try event("link-opened")
+            try c.encode(id, forKey: .id)
+            try c.encode(senderPids, forKey: .senderPids)
+            try c.encode(retarget, forKey: .retarget)
             if let lastUsed {
-                try container.encode(lastUsed.windowId, forKey: .windowId)
-                try container.encode(lastUsed.pid, forKey: .pid)
+                try c.encode(lastUsed.windowId, forKey: .windowId)
+                try c.encode(lastUsed.pid, forKey: .pid)
             }
         case .workspaceRequest(let id, let issued, let pids, let args):
-            try container.encode("workspace-request", forKey: .event)
-            try container.encode(id, forKey: .id)
-            try container.encode(issued, forKey: .issued)
-            try container.encode(pids, forKey: .senderPids)
-            try container.encode(args, forKey: .args)
+            try event("workspace-request")
+            try c.encode(id, forKey: .id)
+            try c.encode(issued, forKey: .issued)
+            try c.encode(pids, forKey: .senderPids)
+            try c.encode(args, forKey: .args)
         case .menuToggleDebug:
-            try container.encode("menu-toggle-debug", forKey: .event)
+            try event("menu-toggle-debug")
         case .menuFocusWindow(let windowId, let pid):
-            try container.encode("menu-focus-window", forKey: .event)
-            try container.encode(windowId, forKey: .windowId)
-            try container.encode(pid, forKey: .pid)
+            try window("menu-focus-window", windowId, pid)
         case .menuViewWorkspace(let tag):
-            try container.encode("menu-view-workspace", forKey: .event)
-            try container.encode(tag, forKey: .tag)
+            try event("menu-view-workspace", .tag, tag)
         case .focusedWindowQueryReply(let id, let target):
-            try container.encode(id.value, forKey: .id)
             if let target {
-                try container.encode("focused-window-query-response", forKey: .event)
-                try container.encode(target.windowId, forKey: .windowId)
-                try container.encode(target.pid, forKey: .pid)
+                try window("focused-window-query-response", target.windowId, target.pid)
+                try c.encode(id.value, forKey: .id)
             } else {
-                try container.encode("focused-window-query-empty", forKey: .event)
+                try event("focused-window-query-empty", .id, id.value)
             }
         case .ignoredAttributionQuery(let screenFrame, let windows):
-            try container.encode("ignored-attribution-query", forKey: .event)
-            try container.encode(FlatRect(screenFrame), forKey: .screenFrame)
-            try container.encode(windows, forKey: .windows)
+            try event("ignored-attribution-query")
+            try c.encode(FlatRect(screenFrame), forKey: .screenFrame)
+            try c.encode(windows, forKey: .windows)
         case .timerStart(let seconds, let label):
-            try container.encode("timer-start", forKey: .event)
-            try container.encode(seconds, forKey: .seconds)
-            try container.encode(label, forKey: .label)
+            try timer("timer-start", seconds: seconds, label: label)
         case .timerSnooze(let seconds, let label, let workspace):
-            try container.encode("timer-snooze", forKey: .event)
-            try container.encode(seconds, forKey: .seconds)
-            try container.encode(label, forKey: .label)
-            try container.encode(workspace, forKey: .workspace)
+            try timer("timer-snooze", seconds: seconds, label: label, workspace: workspace)
         case .timerFired(let id):
-            try container.encode("timer-fired", forKey: .event)
-            try container.encode(id, forKey: .id)
+            try event("timer-fired", .id, id)
         case .timerCancel(let id):
-            try container.encode("timer-cancel", forKey: .event)
-            try container.encode(id, forKey: .id)
+            try event("timer-cancel", .id, id)
         case .timerCancelAll:
-            try container.encode("timer-cancel-all", forKey: .event)
+            try event("timer-cancel-all")
         case .timerDismiss(let label, let workspace):
-            try container.encode("timer-dismiss", forKey: .event)
-            try container.encode(label, forKey: .label)
-            try container.encode(workspace, forKey: .workspace)
+            try timer("timer-dismiss", label: label, workspace: workspace)
         case .timerJump(let label, let workspace):
-            try container.encode("timer-jump", forKey: .event)
-            try container.encode(label, forKey: .label)
-            try container.encode(workspace, forKey: .workspace)
+            try timer("timer-jump", label: label, workspace: workspace)
+        case .queryWindowsResponse(let windows):
+            try response(.windows, windows)
+        case .queryScreensResponse(let screens):
+            try response(.screens, screens)
         case .ready:
-            try container.encode("ready", forKey: .event)
-            try container.encode(windowProtocolVersion, forKey: .protocolVersion)
+            try event("ready", .protocolVersion, windowProtocolVersion)
         }
     }
-}
-
-// MARK: - Query Responses
-
-package struct QueryWindowsResponse: Encodable, Sendable {
-    package let response: String = "windows"
-    package let windows: [WindowInfo]
-    package init(windows: [WindowInfo]) { self.windows = windows }
-}
-
-package struct QueryScreensResponse: Encodable, Sendable {
-    package let response: String = "screens"
-    package let screens: [ScreenInfo]
-    package init(screens: [ScreenInfo]) { self.screens = screens }
 }

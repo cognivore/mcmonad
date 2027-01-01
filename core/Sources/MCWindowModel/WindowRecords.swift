@@ -3,8 +3,9 @@ import CoreGraphics
 
 // MARK: - FlatRect: CGRect wire format as {"x":0,"y":0,"w":800,"h":600}
 
-/// Codable wrapper for CGRect that serializes as flat {x,y,w,h} instead of
-/// the system's nested {origin:{x,y},size:{width,height}} format.
+/// Immutable Codable wrapper for CGRect that serializes as flat {x,y,w,h}
+/// instead of the system's nested {origin:{x,y},size:{width,height}} format.
+@propertyWrapper
 package struct FlatRect: Codable, Sendable {
     package let x: CGFloat
     package let y: CGFloat
@@ -18,6 +19,12 @@ package struct FlatRect: Codable, Sendable {
         self.h = rect.size.height
     }
 
+    package init(wrappedValue: CGRect) {
+        self.init(wrappedValue)
+    }
+
+    package var wrappedValue: CGRect { cgRect }
+
     package var cgRect: CGRect {
         CGRect(x: x, y: y, width: w, height: h)
     }
@@ -25,7 +32,7 @@ package struct FlatRect: Codable, Sendable {
 
 // MARK: - WindowInfo
 
-package struct WindowInfo: Sendable {
+package struct WindowInfo: Codable, Sendable {
     package let windowId: UInt32
     package let pid: Int32
     package let title: String?
@@ -36,7 +43,7 @@ package struct WindowInfo: Sendable {
     package let isFixedSize: Bool
     package let hasCloseButton: Bool
     package let hasFullscreenButton: Bool
-    package let frame: CGRect
+    @FlatRect package var frame: CGRect
 
     package init(
         windowId: UInt32, pid: Int32, title: String?, appName: String?, bundleId: String?,
@@ -53,32 +60,16 @@ package struct WindowInfo: Sendable {
         self.isFixedSize = isFixedSize
         self.hasCloseButton = hasCloseButton
         self.hasFullscreenButton = hasFullscreenButton
-        self.frame = frame
-    }
-}
-
-extension WindowInfo: Codable {
-    package init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: WireKey.self)
-        windowId = try c.decode(UInt32.self, forKey: .windowId)
-        pid = try c.decode(Int32.self, forKey: .pid)
-        title = try c.decodeIfPresent(String.self, forKey: .title)
-        appName = try c.decodeIfPresent(String.self, forKey: .appName)
-        bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId)
-        subrole = try c.decodeIfPresent(String.self, forKey: .subrole)
-        isDialog = try c.decode(Bool.self, forKey: .isDialog)
-        isFixedSize = try c.decode(Bool.self, forKey: .isFixedSize)
-        hasCloseButton = try c.decode(Bool.self, forKey: .hasCloseButton)
-        hasFullscreenButton = try c.decode(Bool.self, forKey: .hasFullscreenButton)
-        frame = try c.decode(FlatRect.self, forKey: .frame).cgRect
+        self._frame = FlatRect(frame)
     }
 
+    // Explicit encode preserves JSON nulls for absent optional strings on the wire.
     package func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: WireKey.self)
         try encodeFields(into: &c)
     }
 
-    // A window-created event and a windows query carry the same flat fields.
+    // Shared by full queries and the top-level window-created event.
     func encodeFields(into c: inout KeyedEncodingContainer<WireKey>) throws {
         try c.encode(windowId, forKey: .windowId)
         try c.encode(pid, forKey: .pid)
@@ -90,50 +81,39 @@ extension WindowInfo: Codable {
         try c.encode(isFixedSize, forKey: .isFixedSize)
         try c.encode(hasCloseButton, forKey: .hasCloseButton)
         try c.encode(hasFullscreenButton, forKey: .hasFullscreenButton)
-        try c.encode(FlatRect(frame), forKey: .frame)
+        try c.encode(_frame, forKey: .frame)
     }
 }
 
 /// One attached display as the brain sees it: index and geometry as
 /// before, plus its identity and the role this daemon assigned it (see
 /// `ScreenRoleMap`). The brain places workspaces by role, never by side.
-package struct ScreenInfo: Sendable {
+package struct ScreenInfo: Codable, Sendable {
     package let screenId: Int
-    package let frame: CGRect
+    @FlatRect package var frame: CGRect
     package let uuid: String
     package let name: String
     package let role: ScreenRole
 
+    private enum CodingKeys: String, CodingKey {
+        case screenId, frame, uuid, name, role
+    }
+
     package init(screenId: Int, frame: CGRect, uuid: String, name: String, role: ScreenRole) {
         self.screenId = screenId
-        self.frame = frame
+        self._frame = FlatRect(frame)
         self.uuid = uuid
         self.name = name
         self.role = role
-    }
-}
-
-extension ScreenInfo: Codable {
-    private enum CodingKeys: String, CodingKey {
-        case screenId, frame, uuid, name, role
     }
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         screenId = try c.decode(Int.self, forKey: .screenId)
-        frame = try c.decode(FlatRect.self, forKey: .frame).cgRect
+        _frame = try c.decode(FlatRect.self, forKey: .frame)
         uuid = try c.decodeIfPresent(String.self, forKey: .uuid) ?? ""
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         role = try c.decodeIfPresent(ScreenRole.self, forKey: .role) ?? .primary
-    }
-
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(screenId, forKey: .screenId)
-        try c.encode(FlatRect(frame), forKey: .frame)
-        try c.encode(uuid, forKey: .uuid)
-        try c.encode(name, forKey: .name)
-        try c.encode(role, forKey: .role)
     }
 }
 
@@ -155,7 +135,7 @@ package struct WindowTarget: Decodable, Sendable {
 package struct FrameAssignment: Codable, Sendable {
     package let windowId: UInt32
     package let pid: Int32
-    package let frame: CGRect
+    @FlatRect package var frame: CGRect
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: WireKey.self)
@@ -170,14 +150,7 @@ package struct FrameAssignment: Codable, Sendable {
                 debugDescription: "Cannot place this window. Its frame has a negative size or a non-finite coordinate or edge."
             )
         }
-        frame = rect.cgRect
-    }
-
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: WireKey.self)
-        try c.encode(windowId, forKey: .windowId)
-        try c.encode(pid, forKey: .pid)
-        try c.encode(FlatRect(frame), forKey: .frame)
+        _frame = rect
     }
 }
 

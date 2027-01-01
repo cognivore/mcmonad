@@ -4,9 +4,6 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
-import os
-
-private let logger = Logger(subsystem: "com.mcmonad.core", category: "CommandExecutor")
 
 @MainActor
 final class CommandExecutor {
@@ -23,7 +20,6 @@ final class CommandExecutor {
     var onExistingWindowsEnumerated: (([WindowInfo]) -> Void)?
 
     private let spaceReveal = SpaceReveal()
-    private let encoder = JSONEncoder()
 
     init(
         hotkeyManager: HotkeyManager,
@@ -322,27 +318,14 @@ final class CommandExecutor {
                 // emitting commands that depend on focus events.
                 onExistingWindowsEnumerated?(windowInfos)
 
-                let response = QueryWindowsResponse(windows: windowInfos)
-                do {
-                    let data = try encoder.encode(response)
-                    socketServer.sendRaw(data)
-                } catch {
-                    logger.error("Failed to encode query-windows response: \(error)")
-                }
+                socketServer.send(.queryWindowsResponse(windows: windowInfos))
                 return
             }
         }
     }
 
     private func executeQueryScreens() {
-        let screens = displayManager.currentScreens()
-        let response = QueryScreensResponse(screens: screens)
-        do {
-            let data = try encoder.encode(response)
-            socketServer.sendRaw(data)
-        } catch {
-            logger.error("Failed to encode query-screens response: \(error)")
-        }
+        socketServer.send(.queryScreensResponse(screens: displayManager.currentScreens()))
     }
 
     private func executeRegisterHotkeys(_ hotkeys: [HotkeySpec]) {

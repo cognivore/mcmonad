@@ -78,7 +78,6 @@ module MCMonad.Persistence
     , pruneExtras
     ) where
 
-import Control.Monad (join)
 import Data.Aeson ((.=), (.:), (.:?))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
@@ -93,6 +92,7 @@ import Text.Read (readPrec_to_S)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Kernel (stackWindows)
+import MCMonad.Kernel.Affinity (assignScreens)
 import MCMonad.Core
     ( WindowRef(..), ScreenId(..), ScreenDetail(..), Timer(..)
     , PendingWindow(..), Rectangle, Layout, LayoutClass(layoutReadPrec), WindowSet
@@ -213,63 +213,27 @@ serialToWindowSet
 serialToWindowSet layout allTags screens saved =
     built { W.floating = pruneToMembers built floats }
   where
-    built = W.StackSet
-        { W.current  = currentSc
-        , W.visible  = visibleScs
-        , W.hidden   = map mkWorkspace leftover
-        , W.floating = Map.empty
-        }
+    built = fromMaybe (error "MCMonad.Persistence.serialToWindowSet: no screens") $
+        assignScreens screens (mkWorkspace <$> reserved) (map mkWorkspace pool)
+            ((== current) . W.tag . W.workspace) Map.empty
     floats = Map.fromList [(w, toRect r) | (w, r) <- ssFloating saved]
     savedMap = Map.fromList (ssStacks saved)
     mkWorkspace tag = W.Workspace tag layout
-        (toStack <$> join (Map.lookup tag savedMap))
+        (toStack <$> Map.findWithDefault Nothing tag savedMap)
     toStack (SerStack f u d) = W.Stack f u d
 
-    -- Pre-built affinity lookup: ScreenId index → tag at save time.
-    -- Drop entries whose tag is no longer in the config or whose screen is
-    -- no longer present. Otherwise the tag is removed from the fallback pool
-    -- without ever receiving a screen, deleting that workspace on restore.
-    affByScreen :: Map.Map Int String
-    affByScreen = Map.fromList
-        [ (sid, tag)
-        | (tag, sid) <- ssAffinity saved
-        , tag `elem` allTags
-        , sid `Set.member` liveScreenIds
-        ]
-    liveScreenIds = Set.fromList [i | (S i, _) <- screens]
-    affTags = Map.elems affByScreen
-
-    -- Tags not claimed by affinity, with 'ssCurrentTag' moved to the
-    -- front when it's still unclaimed. Preserves "current tag on first
-    -- screen" for empty-affinity saves.
-    poolInit =
-        let unused = filter (`notElem` affTags) allTags
-            cur    = ssCurrentTag saved
-        in if cur `elem` unused
-            then cur : filter (/= cur) unused
-            else unused
-
-    -- Leave surplus displays unassigned, as in reassignScreens. Keep
-    -- walking even when the pool runs out. A later screen can still own
-    -- a saved workspace reserved for its index.
-    (assignments, leftover) = foldl' assignOne ([], poolInit) screens
-      where
-        assignOne (acc, pool) (sid@(S i), sd) =
-            case Map.lookup i affByScreen of
-                Just tag -> (acc ++ [(sid, sd, tag)], pool)
-                Nothing  -> case pool of
-                    (t:rest') -> (acc ++ [(sid, sd, t)], rest')
-                    []        -> (acc, [])
-
-    mkScreen (sid, sd, tag) = W.Screen (mkWorkspace tag) sid sd
-    (currentSc, visibleScs) =
-        case break (\(_, _, t) -> t == ssCurrentTag saved) assignments of
-            (before, curr:after) ->
-                (mkScreen curr, map mkScreen (before ++ after))
-            (_, []) -> case assignments of
-                (a:rest') -> (mkScreen a, map mkScreen rest')
-                []        -> error
-                    "MCMonad.Persistence.serialToWindowSet: no screens"
+    -- Reserve only configured tags on live displays. Otherwise a disconnected
+    -- display can claim a tag that should still be available in the pool.
+    live = Set.fromList (map fst screens)
+    configured = Set.fromList allTags
+    reserved = Map.fromList
+        [ (S i, tag) | (tag, i) <- ssAffinity saved
+        , tag `Set.member` configured, S i `Set.member` live ]
+    unused = filter (`Set.notMember` claimed) allTags
+    claimed = Set.fromList (Map.elems reserved)
+    current = ssCurrentTag saved
+    pool | current `elem` unused = current : filter (/= current) unused
+         | otherwise             = unused
 
 -- ---------------------------------------------------------------------------
 -- Lazy restore

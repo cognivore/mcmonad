@@ -4,14 +4,13 @@ module MCMonad.Kernel.Affinity
     ( ScreenRole(..), roleName, parseRole, AffinityRule(..), ViewMode(..)
     , resolveAffinity, splitChunks, screenForRole
     , viewOn, placeForRoles, viewByRole, focusByRole
-    , updateAffinities, visibleAffinities, reassignScreens, visibleRoles
+    , updateAffinities, visibleAffinities, reassignScreens, assignScreens, visibleRoles
     ) where
 
 import Control.Applicative ((<|>))
-import Data.List (find)
 import qualified Data.List as List
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import qualified XMonad.StackSet as W
 
@@ -235,41 +234,37 @@ reassignScreens
     -> Maybe (W.StackSet i l a sid sd)
 reassignScreens newDetails ws
     | Set.size liveSids /= length newDetails = Nothing
-    | otherwise = case assigned of
-        []           -> Nothing
-        (firstScr:_) ->
-            let newCurrent = case find ((== oldCurrentSid) . W.screen) assigned of
-                    Just scr -> scr
-                    Nothing  -> firstScr   -- focused monitor was unplugged
-            in Just ws { W.current = newCurrent
-                       , W.visible = filter ((/= W.screen newCurrent) . W.screen)
-                                            assigned
-                       , W.hidden  = newHidden
-                       }
+    | otherwise = assignScreens newDetails heldBySid pool isCurrent (W.floating ws)
   where
-    liveSids      = Set.fromList (map fst newDetails)
-    oldScreens    = W.screens ws
-    oldCurrentSid = W.screen (W.current ws)
-    heldBySid     = Map.fromList [ (W.screen s, W.workspace s) | s <- oldScreens ]
+    liveSids  = Set.fromList (map fst newDetails)
+    isCurrent = (== W.screen (W.current ws)) . W.screen
+    heldBySid = Map.fromList [(W.screen s, W.workspace s) | s <- W.screens ws]
+    -- Orphans were visible moments ago. Offer them before hidden workspaces.
+    pool = [W.workspace s | s <- W.screens ws, W.screen s `Set.notMember` liveSids]
+        ++ W.hidden ws
 
-    -- Workspaces whose monitor disappeared, then the hidden pool.
-    -- Orphans first: they were on a screen a moment ago, so they are the
-    -- better candidates for a newly-appeared one.
-    orphans = [ W.workspace s | s <- oldScreens
-              , not (W.screen s `Set.member` liveSids) ]
-    pool    = orphans ++ W.hidden ws
-
-    -- Walk the new screen list, giving each id back its own workspace
-    -- where possible and drawing from the pool otherwise.
-    (assigned, newHidden) = assign newDetails pool
-    assign []               leftover = ([], leftover)
-    assign ((sid, sd):rest) leftover =
-        case Map.lookup sid heldBySid of
-            Just wsp ->
-                let (done, rest') = assign rest leftover
-                in (W.Screen wsp sid sd : done, rest')
-            Nothing -> case leftover of
-                (wsp:leftover') ->
-                    let (done, rest') = assign rest leftover'
-                    in (W.Screen wsp sid sd : done, rest')
-                [] -> assign rest []   -- no workspace to spare
+-- | Old displays keep their workspaces. New displays draw from the pool
+-- in order. Even with an empty pool a later display may have a reservation.
+-- Hotplug follows the old screen, restart follows the saved workspace.
+assignScreens
+    :: Ord sid
+    => [(sid, sd)]
+    -> Map.Map sid (W.Workspace i l a)
+    -> [W.Workspace i l a]
+    -> (W.Screen i l a sid sd -> Bool)
+    -> Map.Map a W.RationalRect
+    -> Maybe (W.StackSet i l a sid sd)
+assignScreens details reserved pool preferred floats =
+    case break preferred (catMaybes assigned) of
+        (before, current:after) -> build current (before ++ after)
+        (first:rest, [])       -> build first rest
+        ([], [])               -> Nothing
+  where
+    build current others = Just (W.StackSet current others hidden floats)
+    (hidden, assigned) = List.mapAccumL assign pool details
+    assign available (sid, sd) =
+        let screen wsp = Just (W.Screen wsp sid sd)
+        in case (Map.lookup sid reserved, available) of
+            (Just held, _)    -> (available, screen held)
+            (Nothing, w:rest) -> (rest, screen w)
+            (Nothing, [])     -> ([], Nothing)

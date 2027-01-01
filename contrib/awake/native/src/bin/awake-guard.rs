@@ -25,12 +25,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use awake_core::{GuardPlan, GuardSight, guard_step, parse_clamshell, parse_sleep_disabled};
-use awake_native::{LEASE, now, read_lease, run, runs};
+use awake_core::{GuardPlan, GuardSight, guard_step};
+use awake_native::{LEASE, now, pmset, read_lease, read_lid_closed, read_sleep_disabled, remove_if_exists, runs};
 
 const MARKER: &str = "/var/db/de.memorici.awake.owned";
-const PMSET: &str = "/usr/bin/pmset";
-const IOREG: &str = "/usr/sbin/ioreg";
 
 fn main() {
     let dry = env::args().any(|a| a == "--dry-run");
@@ -64,16 +62,14 @@ fn main() {
 
 /// `Contents/Helpers/awake`, beside this `Contents/Helpers/awake-guard`.
 fn awake_beside() -> std::io::Result<PathBuf> {
-    let me = env::current_exe()?.canonicalize()?;
-    me.with_file_name("awake").canonicalize()
+    env::current_exe()?.canonicalize()?.with_file_name("awake").canonicalize()
 }
 
 fn look(awake: &Path) -> Result<GuardSight, String> {
     let lease = read_lease();
     let holder_is_awake = lease.is_some_and(|l| runs(l.pid, awake));
-    let pmset = run(PMSET, &["-g"])?;
-    let sleep_disabled = parse_sleep_disabled(&pmset).ok_or("pmset -g has no SleepDisabled line")?;
-    let lid_closed = parse_clamshell(&run(IOREG, &["-r", "-k", "AppleClamshellState", "-d", "1"])?).unwrap_or(false);
+    let sleep_disabled = read_sleep_disabled()?;
+    let lid_closed = read_lid_closed()?;
     Ok(GuardSight {
         now: now(),
         lease,
@@ -86,9 +82,9 @@ fn look(awake: &Path) -> Result<GuardSight, String> {
 
 fn apply(plan: &GuardPlan) {
     if let Some(on) = plan.set_disabled {
-        match run(PMSET, &["-a", "disablesleep", if on { "1" } else { "0" }]) {
+        match pmset(&["-a", "disablesleep", if on { "1" } else { "0" }]) {
             Ok(_) => {
-                let marked = if on { fs::write(MARKER, b"awake\n") } else { fs::remove_file(MARKER).or_else(absent) };
+                let marked = if on { fs::write(MARKER, b"awake\n") } else { remove_if_exists(MARKER) };
                 if let Err(e) = marked {
                     log(&format!("marker {MARKER}: {e}"));
                 }
@@ -96,20 +92,12 @@ fn apply(plan: &GuardPlan) {
             Err(e) => log(&format!("disablesleep {on}: {e}")),
         }
     }
-    if plan.remove_lease
-        && let Err(e) = fs::remove_file(LEASE).or_else(absent)
-    {
+    if plan.remove_lease && let Err(e) = remove_if_exists(LEASE) {
         log(&format!("lease: {e}"));
     }
-    if plan.sleep_now
-        && let Err(e) = run(PMSET, &["sleepnow"])
-    {
+    if plan.sleep_now && let Err(e) = pmset(&["sleepnow"]) {
         log(&format!("sleepnow: {e}"));
     }
-}
-
-fn absent(e: std::io::Error) -> std::io::Result<()> {
-    if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
 }
 
 /// launchd sends stdout to the guard's log file.

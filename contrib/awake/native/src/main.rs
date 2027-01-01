@@ -32,13 +32,15 @@ use awake_native::{
 };
 
 const USAGE: &str = "usage: awake <length> [--floor <percent>] [--json] | awake check [<length>] [--floor <percent>] [--json] | awake stop\n       a length is minutes (90), hours (2h) or both (1h30m)";
+const NEED_LENGTH: &str = "say how long, for example `awake 90` or `awake 2h`";
 
 /// What `awake check` plans when no length is given.
 const CHECK_LENGTH: &str = "30";
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Session { length: String, floor: u8, json: bool },
-    Check { length: String, floor: u8, json: bool },
+    Session { length: String, floor: u8, output: Output },
+    Check { length: String, floor: u8, output: Output },
     Stop,
 }
 
@@ -49,14 +51,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
             return if rest.is_empty() { Ok(Command::Stop) } else { Err("`stop` takes nothing more".into()) };
         }
         Some(_) => (false, args),
-        None => return Err("say how long, for example `awake 90` or `awake 2h`".into()),
+        None => return Err(NEED_LENGTH.into()),
     };
     let mut length: Vec<&str> = Vec::new();
-    let (mut floor, mut json) = (DEFAULT_FLOOR, false);
+    let (mut floor, mut output) = (DEFAULT_FLOOR, Output::Words);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--json" => json = true,
+            "--json" => output = Output::Json,
             "--floor" => {
                 let p = it.next().ok_or("--floor needs a percent")?;
                 floor = p.parse::<u8>().map_err(|_| format!("{p:?} is not a percent"))?;
@@ -66,12 +68,12 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
     }
     let length = length.join(" ");
-    Ok(match (checking, length.is_empty()) {
-        (true, true) => Command::Check { length: CHECK_LENGTH.into(), floor, json },
-        (true, false) => Command::Check { length, floor, json },
-        (false, true) => return Err("say how long, for example `awake 90` or `awake 2h`".into()),
-        (false, false) => Command::Session { length, floor, json },
-    })
+    match (checking, length.is_empty()) {
+        (true, true) => Ok(Command::Check { length: CHECK_LENGTH.into(), floor, output }),
+        (true, false) => Ok(Command::Check { length, floor, output }),
+        (false, true) => Err(NEED_LENGTH.into()),
+        (false, false) => Ok(Command::Session { length, floor, output }),
+    }
 }
 
 fn main() {
@@ -87,46 +89,43 @@ fn main() {
             std::process::exit(64);
         }
     };
-    let output = |json| if json { Output::Json } else { Output::Words };
-    match command {
-        Command::Stop => std::process::exit(stop()),
-        Command::Check { length, floor, json } => {
-            let host = Native::new(output(json));
+    let code = match command {
+        Command::Stop => stop(),
+        Command::Check { length, floor, output } => {
+            let host = Native::new(output);
             let c = check(&host, &length, floor);
-            if !json && let Some(seen) = &c.seen {
+            if output == Output::Words && let Some(seen) = &c.seen {
                 println!("{seen}");
             }
             host.report(&c.report);
-            std::process::exit(if c.report.phase == Phase::Ready { 0 } else { 2 });
+            if c.report.phase == Phase::Ready { 0 } else { 2 }
         }
-        Command::Session { length, floor, json } => {
-            let host = Native::new(output(json));
-            let minutes = match awake_core::parse_minutes(&length) {
-                Ok(m) => m,
-                Err(e) => {
-                    host.report(&Report { phase: Phase::Refused, line: e.to_string(), warning: None, holders: Vec::new() });
-                    std::process::exit(2);
+        Command::Session { length, floor, output } => {
+            let host = Native::new(output);
+            match awake_core::parse_minutes(&length) {
+                Ok(minutes) => {
+                    stop_on_signals();
+                    if output == Output::Json {
+                        stop_when_stdin_closes();
+                    }
+                    run_session(&host, NATIVE_PACE, minutes, floor).code()
                 }
-            };
-            stop_on_signals();
-            if json {
-                stop_when_stdin_closes();
+                Err(e) => {
+                    host.report(&Report::new(Phase::Refused, e.to_string()));
+                    2
+                }
             }
-            std::process::exit(run_session(&host, NATIVE_PACE, minutes, floor).code());
         }
-    }
+    };
+    std::process::exit(code);
 }
 
 /// Ask the running session, if any, to stop.
 fn stop() -> i32 {
-    let (Some(lease), Some(exe)) = (read_lease(), this_exe()) else {
+    let Some(lease) = read_lease().filter(|l| this_exe().is_some_and(|exe| runs(l.pid, &exe))) else {
         println!("awake: no session is running");
         return 0;
     };
-    if !runs(lease.pid, &exe) {
-        println!("awake: no session is running");
-        return 0;
-    }
     let Ok(pid) = i32::try_from(lease.pid) else { return 1 };
     // SAFETY: plain kill(2) on a pid just seen to run this program.
     if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
@@ -135,5 +134,34 @@ fn stop() -> i32 {
     } else {
         eprintln!("awake: could not signal pid {pid}: {}", std::io::Error::last_os_error());
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).into()).collect()
+    }
+
+    #[test]
+    fn parses_cli_modes_options_and_errors() {
+        assert_eq!(
+            parse(&args(&["1h", "30m", "--floor", "30", "--json"])),
+            Ok(Command::Session { length: "1h 30m".into(), floor: 30, output: Output::Json })
+        );
+        assert_eq!(
+            parse(&args(&["check"])),
+            Ok(Command::Check { length: CHECK_LENGTH.into(), floor: DEFAULT_FLOOR, output: Output::Words })
+        );
+        assert_eq!(
+            parse(&args(&["check", "2h", "--json"])),
+            Ok(Command::Check { length: "2h".into(), floor: DEFAULT_FLOOR, output: Output::Json })
+        );
+        assert_eq!(parse(&args(&["stop"])), Ok(Command::Stop));
+        for bad in [&[][..], &["--json"], &["stop", "now"], &["--floor"], &["--floor", "x"], &["--bogus"]] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
     }
 }

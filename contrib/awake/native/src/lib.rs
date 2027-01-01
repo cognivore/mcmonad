@@ -19,12 +19,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use awake_core::{EndReason, Holder, Lease, Observation, Phase, Report, Session, Thermal, Tick, Want};
+use awake_core::{Holder, Lease, Observation, Phase, Report, Session, Thermal, Tick, Want};
 
 /// The lease a session writes and the guard reads.
 pub const LEASE: &str = "/Users/Shared/de.memorici.awake/lease";
-const PMSET: &str = "/usr/bin/pmset";
-const IOREG: &str = "/usr/sbin/ioreg";
 
 /// What the session sees of the Mac, apart from the clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +43,15 @@ pub enum Interrupt {
     Signal,
     /// The program that started it (mcmonad) closed its end of stdin.
     ParentGone,
+}
+
+impl Interrupt {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Signal => "stopped; normal sleep is back",
+            Self::ParentGone => "mcmonad went away; normal sleep is back",
+        }
+    }
 }
 
 /// Everything a session does to the world.
@@ -107,72 +114,65 @@ const GUARD_MISSING: &str = "the guard is not keeping the Mac awake: allow MCMon
 
 /// Run one session to its end.
 pub fn run_session(host: &impl Host, pace: Pace, minutes: u64, floor: u8) -> Outcome {
-    let refuse = |why: String| {
-        host.log(&format!("refused {why}"));
-        host.report(&Report { phase: Phase::Refused, line: why, warning: None, holders: Vec::new() });
-        Outcome::Refused
-    };
-    let fail = |why: String| {
-        host.log(&format!("failed {why}"));
-        host.report(&Report { phase: Phase::Failed, line: why, warning: None, holders: Vec::new() });
-        Outcome::Failed
-    };
     if let Some(pid) = host.other_session() {
-        return refuse(format!("a session is already running (pid {pid}); `awake stop` ends it"));
+        return finish(host, Outcome::Refused, already_running(pid), None);
     }
-    let o = match host.observe() {
-        Ok(m) => observation(host.now(), &m),
-        Err(e) => return fail(format!("could not look at the Mac: {e}")),
+    let o = match observe(host) {
+        Ok(o) => o,
+        Err(e) => return finish(host, Outcome::Failed, format!("could not look at the Mac: {e}"), None),
     };
     let session = match awake_core::start(&o, minutes, floor) {
         Ok(s) => s,
-        Err(e) => return refuse(e.to_string()),
+        Err(e) => return finish(host, Outcome::Refused, e.to_string(), None),
     };
     if let Err(e) = host.lease(Some(session.lease(std::process::id(), Want::Awake, host.now()))) {
-        return fail(format!("writing the lease failed: {e}"));
+        return finish(host, Outcome::Failed, format!("writing the lease failed: {e}"), None);
     }
     host.log(&format!("start {session:?}"));
     match lock_and_confirm(host, pace) {
         Ok(()) => {}
-        Err(Stop::Interrupted(why)) => return stopped(host, why),
+        Err(Stop::Interrupted(why)) => return end(host, None, why.message().into()),
         Err(Stop::Failed(e)) => {
             take_back(host);
-            return fail(format!("locking the screen failed: {e}"));
+            return finish(host, Outcome::Failed, format!("locking the screen failed: {e}"), None);
         }
     }
-    let mut warning = host.display_off().err().map(|e| format!("turning the display off failed: {e}"));
-    let mut last = Report { phase: Phase::Running, line: awake_core::describe(&session, &o), warning, holders: host.holders() };
+    let running = |o: &Observation, warning| {
+        Report { warning, holders: host.holders(), ..Report::new(Phase::Running, awake_core::describe(&session, o)) }
+    };
+    let darken = || host.display_off().err().map(|e| format!("turning the display off failed: {e}"));
+    let mut last = running(&o, darken());
     host.report(&last);
     let mut ticks: u32 = 0;
     let mut failures: u32 = 0;
     loop {
         if let Err(why) = host.wait(pace.every) {
-            return stopped(host, why);
+            return end(host, None, why.message().into());
         }
         ticks += 1;
-        let o = match host.observe() {
-            Ok(m) => {
+        let o = match observe(host) {
+            Ok(o) => {
                 failures = 0;
-                observation(host.now(), &m)
+                o
             }
             Err(e) if failures < 3 => {
                 failures += 1;
                 host.log(&format!("observe {e}"));
                 continue;
             }
-            Err(_) => return end(host, &session, "could not look at the Mac three times in a row".into(), true),
+            Err(_) => return end(host, Some(&session), "could not look at the Mac three times in a row".into()),
         };
         // The session's own end comes first: when time is up, the guard is
         // still holding (the lease has LEASE_GRACE to run) and gets asked to
         // sleep, instead of being blamed.
         let (lock, display_off) = match awake_core::tick(&session, &o) {
-            Tick::End(reason) => return end(host, &session, ended(reason), true),
+            Tick::End(reason) => return end(host, Some(&session), format!("{reason}; the Mac goes to sleep")),
             Tick::Continue { lock, display_off } => (lock, display_off),
         };
         if ticks >= pace.guard_grace && !host.sleep_disabled().unwrap_or(false) {
-            return end(host, &session, GUARD_MISSING.into(), false);
+            return end(host, None, GUARD_MISSING.into());
         }
-        warning = None;
+        let mut warning = None;
         if lock {
             warning = match host.lock() {
                 Err(e) => Some(format!("the lid is closed and locking failed: {e}")),
@@ -181,15 +181,10 @@ pub fn run_session(host: &impl Host, pace: Pace, minutes: u64, floor: u8) -> Out
                 Ok(()) => None,
             };
         }
-        if display_off && let Err(e) = host.display_off() {
-            warning = Some(format!("turning the display off failed: {e}"));
+        if display_off {
+            warning = darken().or(warning);
         }
-        let now = Report {
-            phase: Phase::Running,
-            line: awake_core::describe(&session, &o),
-            warning: warning.clone(),
-            holders: host.holders(),
-        };
+        let now = running(&o, warning);
         if now != last {
             host.report(&now);
             last = now;
@@ -208,32 +203,31 @@ pub struct Check {
 /// Look at the Mac and say what a session of `length` would do now,
 /// changing nothing: no lease, no lock, no display change.
 pub fn check(host: &impl Host, length: &str, floor: u8) -> Check {
-    let answer = |phase, line: String, seen| Check { report: Report { phase, line, warning: None, holders: Vec::new() }, seen };
-    let m = match host.observe() {
-        Ok(m) => m,
+    let answer = |phase, line: String, seen| Check { report: Report::new(phase, line), seen };
+    let o = match observe(host) {
+        Ok(o) => o,
         Err(e) => return answer(Phase::Failed, format!("could not look at the Mac: {e}"), None),
     };
-    let o = observation(host.now(), &m);
     let seen = Some(format!(
         "battery {}{}, heat {:?}, lid {}, {}, screen {}",
-        m.battery.map_or_else(|| String::from("none"), |b| format!("{b}%")),
-        if m.on_ac { " on power" } else { " on battery" },
-        m.thermal,
-        if m.lid_closed { "closed" } else { "open" },
-        match m.displays_on {
+        o.battery.map_or_else(|| String::from("none"), |b| format!("{b}%")),
+        if o.on_ac { " on power" } else { " on battery" },
+        o.thermal,
+        if o.lid_closed { "closed" } else { "open" },
+        match o.displays_on {
             0 => String::from("no display on"),
             1 => String::from("1 display on"),
             n => format!("{n} displays on"),
         },
-        if m.locked { "locked" } else { "unlocked" },
+        if o.locked { "locked" } else { "unlocked" },
     ));
     if let Some(pid) = host.other_session() {
-        return answer(Phase::Refused, format!("a session is already running (pid {pid}); `awake stop` ends it"), seen);
+        return answer(Phase::Refused, already_running(pid), seen);
     }
-    let planned = awake_core::parse_minutes(length)
+    match awake_core::parse_minutes(length)
         .map_err(|e| e.to_string())
-        .and_then(|minutes| awake_core::start(&o, minutes, floor).map_err(|e| e.to_string()));
-    match planned {
+        .and_then(|minutes| awake_core::start(&o, minutes, floor).map_err(|e| e.to_string()))
+    {
         Ok(session) => answer(Phase::Ready, awake_core::describe_plan(&session, &o), seen),
         Err(why) => answer(Phase::Refused, why, seen),
     }
@@ -263,56 +257,48 @@ fn take_back(host: &impl Host) {
     }
 }
 
-/// Stopped on request: normal sleep returns; the Mac is not put to sleep.
-fn stopped(host: &impl Host, why: Interrupt) -> Outcome {
-    take_back(host);
-    let line = match why {
-        Interrupt::Signal => "stopped; normal sleep is back",
-        Interrupt::ParentGone => "mcmonad went away; normal sleep is back",
+fn finish(host: &impl Host, outcome: Outcome, line: String, warning: Option<String>) -> Outcome {
+    let (phase, tag) = match outcome {
+        Outcome::Ended => (Phase::Ended, "end"),
+        Outcome::Refused => (Phase::Refused, "refused"),
+        Outcome::Failed => (Phase::Failed, "failed"),
     };
-    host.log(&format!("end {line}"));
-    host.report(&Report { phase: Phase::Ended, line: line.into(), warning: None, holders: Vec::new() });
-    Outcome::Ended
+    match &warning {
+        Some(w) => host.log(&format!("{tag} {line} ({w})")),
+        None => host.log(&format!("{tag} {line}")),
+    }
+    host.report(&Report { warning, ..Report::new(phase, line) });
+    outcome
 }
 
 /// How long a session waits for the guard to act on its request to sleep.
 const GUARD_ANSWER: Duration = Duration::from_secs(10);
 
-/// End a session: `sleep` asks the guard to restore and sleep now, and
-/// waits for it to; otherwise the lease is removed and normal sleep returns.
-fn end(host: &impl Host, session: &Session, why: String, sleep: bool) -> Outcome {
-    let mut warning = None;
-    if sleep {
+/// End a session: `Some(session)` asks the guard to restore and sleep now, and
+/// waits for it to; `None` removes the lease and returns normal sleep.
+fn end(host: &impl Host, sleep_for: Option<&Session>, why: String) -> Outcome {
+    let handed_off = sleep_for.is_some_and(|session| {
         let asked = host.lease(Some(session.lease(std::process::id(), Want::Sleep, host.now())));
         if let Err(e) = &asked {
             host.log(&format!("lease {e}"));
         }
-        if asked.is_err() || !host.lease_taken(GUARD_ANSWER) {
-            take_back(host);
-            warning = Some(String::from("the guard did not answer: normal sleep is back, but the Mac was not put to sleep"));
-        }
-    } else {
+        asked.is_ok() && host.lease_taken(GUARD_ANSWER)
+    });
+    if !handed_off {
         take_back(host);
     }
-    host.log(&format!("end {why}{}", warning.as_deref().map_or_else(String::new, |w| format!(" ({w})"))));
-    host.report(&Report { phase: Phase::Ended, line: why, warning, holders: Vec::new() });
-    Outcome::Ended
+    let warning = (sleep_for.is_some() && !handed_off)
+        .then(|| "the guard did not answer: normal sleep is back, but the Mac was not put to sleep".into());
+    finish(host, Outcome::Ended, why, warning)
 }
 
-fn ended(r: EndReason) -> String {
-    format!("{r}; the Mac goes to sleep")
+fn already_running(pid: u32) -> String {
+    format!("a session is already running (pid {pid}); `awake stop` ends it")
 }
 
-fn observation(now: u64, m: &MacState) -> Observation {
-    Observation {
-        now,
-        battery: m.battery,
-        on_ac: m.on_ac,
-        thermal: m.thermal,
-        lid_closed: m.lid_closed,
-        displays_on: m.displays_on,
-        locked: m.locked,
-    }
+fn observe(host: &impl Host) -> Result<Observation, String> {
+    let MacState { battery, on_ac, thermal, lid_closed, displays_on, locked } = host.observe()?;
+    Ok(Observation { now: host.now(), battery, on_ac, thermal, lid_closed, displays_on, locked })
 }
 
 // ---------------------------------------------------------------------------
@@ -380,14 +366,12 @@ impl Host for Native {
     }
     fn observe(&self) -> Result<MacState, String> {
         let (battery, on_ac) =
-            awake_core::parse_battery(&run(PMSET, &["-g", "batt"])?).ok_or("pmset -g batt names no power source")?;
-        let lid_closed =
-            awake_core::parse_clamshell(&run(IOREG, &["-r", "-k", "AppleClamshellState", "-d", "1"])?).unwrap_or(false);
+            awake_core::parse_battery(&pmset(&["-g", "batt"])?).ok_or("pmset -g batt names no power source")?;
         Ok(MacState {
             battery,
             on_ac,
+            lid_closed: read_lid_closed()?,
             thermal: Thermal::from_pressure_level(thermal_pressure_level()?),
-            lid_closed,
             displays_on: displays_on()?,
             locked: screen_locked()?,
         })
@@ -396,15 +380,12 @@ impl Host for Native {
         lock_screen()
     }
     fn display_off(&self) -> Result<(), String> {
-        run(PMSET, &["displaysleepnow"]).map(drop)
+        pmset(&["displaysleepnow"]).map(drop)
     }
     fn lease(&self, lease: Option<Lease>) -> Result<(), String> {
         let path = Path::new(LEASE);
         match lease {
-            None => match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{LEASE}: {e}")),
-                _ => Ok(()),
-            },
+            None => remove_if_exists(path).map_err(|e| format!("{LEASE}: {e}")),
             Some(l) => {
                 let dir = path.parent().ok_or("lease has no directory")?;
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -415,20 +396,13 @@ impl Host for Native {
         }
     }
     fn lease_taken(&self, within: Duration) -> bool {
-        let until = Instant::now() + within;
-        while Path::new(LEASE).exists() {
-            if Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        true
+        poll_until(within, Duration::from_millis(200), || (!Path::new(LEASE).exists()).then_some(())).is_some()
     }
     fn sleep_disabled(&self) -> Result<bool, String> {
-        awake_core::parse_sleep_disabled(&run(PMSET, &["-g"])?).ok_or_else(|| "pmset -g has no SleepDisabled".into())
+        read_sleep_disabled()
     }
     fn holders(&self) -> Vec<Holder> {
-        let text = run(PMSET, &["-g", "assertions"]).unwrap_or_default();
+        let text = pmset(&["-g", "assertions"]).unwrap_or_default();
         awake_core::parse_holders(&text).into_iter().filter(|h| h.pid != std::process::id()).collect()
     }
     fn other_session(&self) -> Option<u32> {
@@ -443,42 +417,71 @@ impl Host for Native {
         }
     }
     fn wait(&self, d: Duration) -> Result<(), Interrupt> {
-        let until = Instant::now() + d;
-        loop {
-            match INTERRUPT.load(Ordering::SeqCst) {
-                BY_SIGNAL => return Err(Interrupt::Signal),
-                BY_PARENT => return Err(Interrupt::ParentGone),
-                _ => {}
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(left.min(Duration::from_millis(100)));
-        }
+        poll_until(d, Duration::from_millis(100), || match INTERRUPT.load(Ordering::SeqCst) {
+            BY_SIGNAL => Some(Interrupt::Signal),
+            BY_PARENT => Some(Interrupt::ParentGone),
+            _ => None,
+        })
+        .map_or(Ok(()), Err)
     }
     fn report(&self, r: &Report) {
-        let text = match self.output {
-            Output::Json => r.encode(),
-            Output::Words => {
-                let mut s = match r.phase {
-                    Phase::Ready => format!("awake: would run: {}", r.line),
-                    Phase::Running => format!("awake: {}", r.line),
-                    Phase::Ended => format!("awake: ended: {}", r.line),
-                    Phase::Refused => format!("awake: refused: {}", r.line),
-                    Phase::Failed => format!("awake: failed: {}", r.line),
-                };
-                if let Some(w) = &r.warning {
-                    s.push_str(&format!("\nawake: warning: {w}"));
-                }
-                s
-            }
-        };
         let mut out = std::io::stdout().lock();
-        if writeln!(out, "{text}").and_then(|()| out.flush()).is_err() && self.output == Output::Json {
+        if writeln!(out, "{}", format_report(self.output, r)).and_then(|()| out.flush()).is_err()
+            && self.output == Output::Json
+        {
             // Nobody reads the reports any more: mcmonad is gone.
             INTERRUPT.store(BY_PARENT, Ordering::SeqCst);
         }
+    }
+}
+
+fn poll_until<T>(within: Duration, step: Duration, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + within;
+    loop {
+        if let Some(v) = ready() {
+            return Some(v);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(left.min(step));
+    }
+}
+
+fn format_report(output: Output, r: &Report) -> String {
+    if output == Output::Json {
+        return r.encode();
+    }
+    let mut s = match r.phase {
+        Phase::Ready => format!("awake: would run: {}", r.line),
+        Phase::Running => format!("awake: {}", r.line),
+        p => format!("awake: {}: {}", p.as_str(), r.line),
+    };
+    if let Some(w) = &r.warning {
+        s.push_str("\nawake: warning: ");
+        s.push_str(w);
+    }
+    s
+}
+
+pub fn pmset(args: &[&str]) -> Result<String, String> {
+    run("/usr/bin/pmset", args)
+}
+
+pub fn read_sleep_disabled() -> Result<bool, String> {
+    awake_core::parse_sleep_disabled(&pmset(&["-g"])?).ok_or_else(|| "pmset -g has no SleepDisabled line".into())
+}
+
+pub fn read_lid_closed() -> Result<bool, String> {
+    Ok(awake_core::parse_clamshell(&run("/usr/sbin/ioreg", &["-r", "-k", "AppleClamshellState", "-d", "1"])?)
+        .unwrap_or(false))
+}
+
+pub fn remove_if_exists(path: impl AsRef<Path>) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -548,8 +551,6 @@ unsafe extern "C" {
     static kOSThermalNotificationPressureLevelName: *const c_char;
     fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     fn notify_get_state(token: c_int, state: *mut u64) -> u32;
-    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -578,14 +579,8 @@ fn displays_on() -> Result<u32, String> {
     if code != 0 {
         return Err(failed("list", code));
     }
-    let mut on: u32 = 0;
-    for &id in ids.iter().take(listed as usize) {
-        // SAFETY: a plain query about a display CoreGraphics has just listed.
-        if unsafe { CGDisplayIsAsleep(id) } == 0 {
-            on += 1;
-        }
-    }
-    Ok(on)
+    // SAFETY: a plain query about each display CoreGraphics has just listed.
+    Ok(ids.iter().take(listed as usize).filter(|&&id| unsafe { CGDisplayIsAsleep(id) } == 0).count() as u32)
 }
 
 /// `CGSSessionScreenIsLocked` in the login session's dictionary; false when
@@ -635,14 +630,15 @@ fn thermal_pressure_level() -> Result<u64, String> {
 /// Accessibility. The function is private to macOS, so it is looked up when
 /// called and its absence is an error, never a silent no-op.
 fn lock_screen() -> Result<(), String> {
-    const RTLD_LAZY: c_int = 1;
     // SAFETY: the path is a NUL-terminated literal.
-    let login = unsafe { dlopen(c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(), RTLD_LAZY) };
+    let login = unsafe {
+        libc::dlopen(c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(), libc::RTLD_LAZY)
+    };
     if login.is_null() {
         return Err("macOS has no login.framework to lock with".into());
     }
     // SAFETY: the handle is live and the name is a NUL-terminated literal.
-    let symbol = unsafe { dlsym(login, c"SACLockScreenImmediate".as_ptr()) };
+    let symbol = unsafe { libc::dlsym(login, c"SACLockScreenImmediate".as_ptr()) };
     if symbol.is_null() {
         return Err("login.framework has no SACLockScreenImmediate".into());
     }
@@ -674,6 +670,8 @@ mod tests {
         lock_takes: bool,
         other: Option<u32>,
         interrupt_at: Option<(u32, Interrupt)>,
+        observe_fails_after: Option<(u32, u32)>,
+        logs: Mutex<Vec<String>>,
     }
 
     fn mac() -> MacState {
@@ -702,6 +700,8 @@ mod tests {
             lock_takes: true,
             other: None,
             interrupt_at: None,
+            observe_fails_after: None,
+            logs: Mutex::new(Vec::new()),
         }
     }
 
@@ -710,6 +710,12 @@ mod tests {
             *self.clock.lock().unwrap()
         }
         fn observe(&self) -> Result<MacState, String> {
+            if let Some((start, count)) = self.observe_fails_after {
+                let w = *self.waits.lock().unwrap();
+                if w >= start && w < start + count {
+                    return Err("sensor busy".into());
+                }
+            }
             Ok(*self.mac.lock().unwrap())
         }
         fn lock(&self) -> Result<(), String> {
@@ -743,7 +749,9 @@ mod tests {
         fn other_session(&self) -> Option<u32> {
             self.other
         }
-        fn log(&self, _: &str) {}
+        fn log(&self, line: &str) {
+            self.logs.lock().unwrap().push(line.into());
+        }
         fn wait(&self, d: Duration) -> Result<(), Interrupt> {
             let mut w = self.waits.lock().unwrap();
             *w += 1;
@@ -893,5 +901,49 @@ mod tests {
         let r = f.last_report();
         assert!(r.warning.as_deref().is_some_and(|w| w.contains("not put to sleep")), "{r:?}");
         assert_eq!(f.leases().last(), Some(&None), "the session removed its own request");
+        assert!(f.logs.lock().unwrap().last().is_some_and(|l| l.starts_with("end ") && l.contains("not put to sleep")));
+    }
+
+    #[test]
+    fn observe_failures_and_word_formatting_preserve_contract() {
+        // check fails cleanly when observe fails.
+        let broken = Fake { observe_fails_after: Some((0, 1)), ..fake() };
+        let c = check(&broken, "30", 20);
+        assert_eq!(c.report.phase, Phase::Failed);
+        assert_eq!(c.seen, None);
+
+        // Transient observe errors (< 4 in a row) do not end the session; 4 in a row do.
+        let transient = Fake { observe_fails_after: Some((2, 3)), ..fake() };
+        assert_eq!(run_session(&transient, NATIVE_PACE, 1, 20), Outcome::Ended);
+        assert!(transient.last_report().line.starts_with("time is up"));
+
+        let persistent = Fake { observe_fails_after: Some((2, 10)), ..fake() };
+        assert_eq!(run_session(&persistent, NATIVE_PACE, 30, 20), Outcome::Ended);
+        assert_eq!(persistent.last_report().line, "could not look at the Mac three times in a row");
+        assert_asked_sleep(&persistent);
+
+        // Interrupt during lock confirmation takes back the lease without sleeping.
+        let interrupted = Fake { lock_takes: false, interrupt_at: Some((1, Interrupt::Signal)), ..fake() };
+        assert_eq!(run_session(&interrupted, NATIVE_PACE, 30, 20), Outcome::Ended);
+        assert_eq!(interrupted.leases().last(), Some(&None));
+        assert!(interrupted.last_report().line.starts_with("stopped"));
+
+        // Report formatting covers all phases and warnings.
+        for (phase, expected) in [
+            (Phase::Ready, "awake: would run: x"),
+            (Phase::Running, "awake: x"),
+            (Phase::Ended, "awake: ended: x"),
+            (Phase::Refused, "awake: refused: x"),
+            (Phase::Failed, "awake: failed: x"),
+        ] {
+            assert_eq!(format_report(Output::Words, &Report::new(phase, "x")), expected);
+        }
+        let warned = Report { warning: Some("warn".into()), ..Report::new(Phase::Ended, "done") };
+        assert_eq!(format_report(Output::Words, &warned), "awake: ended: done\nawake: warning: warn");
+        assert_eq!(format_report(Output::Json, &warned), warned.encode());
+
+        // poll_until returns immediately on hit and None on zero deadline miss.
+        assert_eq!(poll_until(Duration::from_secs(1), Duration::from_millis(10), || Some(7)), Some(7));
+        assert_eq!(poll_until(Duration::ZERO, Duration::from_millis(10), || Option::<u8>::None), None);
     }
 }

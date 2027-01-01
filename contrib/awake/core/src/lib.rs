@@ -20,6 +20,7 @@
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
+use core::fmt;
 
 /// macOS's thermal pressure, in `ProcessInfo.thermalState`'s words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +62,12 @@ pub struct Observation {
     pub locked: bool,
 }
 
+impl Observation {
+    fn battery_at_or_below(&self, floor: u8) -> Option<u8> {
+        self.battery.filter(|&level| !self.on_ac && level <= floor)
+    }
+}
+
 /// What the person asked for when they started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -81,7 +88,7 @@ impl Session {
     /// session's end by [`LEASE_GRACE`], so a request to sleep made when
     /// time is up is still good when the guard reads it.
     pub fn lease(&self, pid: u32, want: Want, now: u64) -> Lease {
-        Lease { pid, until: now.max(self.until) + LEASE_GRACE, want }
+        Lease { pid, until: now.max(self.until).saturating_add(LEASE_GRACE), want }
     }
 }
 
@@ -89,6 +96,8 @@ impl Session {
 pub const MAX_SECONDS: u64 = 12 * 60 * 60;
 /// The default battery floor.
 pub const DEFAULT_FLOOR: u8 = 20;
+const FLOOR_MIN: u8 = 5;
+const FLOOR_MAX: u8 = 95;
 
 /// A length of time that is not one awake can read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,8 +105,8 @@ pub struct LengthError {
     pub said: String,
 }
 
-impl core::fmt::Display for LengthError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for LengthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} is not a length of time: say minutes (90), hours (2h) or both (1h30m)", self.said)
     }
 }
@@ -108,32 +117,26 @@ impl core::fmt::Display for LengthError {
 /// many minutes is allowed is [`start`]'s to say.
 pub fn parse_minutes(said: &str) -> Result<u64, LengthError> {
     let bad = || LengthError { said: said.into() };
-    let mut w: String = said.split_whitespace().collect::<String>().to_ascii_lowercase();
-    // Spelt-out units, longest first so "minutes" is not read as "min" + "utes".
-    for (word, unit) in
-        [("hours", "h"), ("hour", "h"), ("hrs", "h"), ("hr", "h"), ("minutes", "m"), ("minute", "m"), ("mins", "m")]
-    {
-        w = w.replace(word, unit);
+    let w: String = said.split_whitespace().collect::<String>().to_ascii_lowercase();
+    fn amount(text: &str) -> Option<(u64, &str)> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, unit) = text.split_at(digits);
+        Some((number.parse().ok()?, unit))
     }
-    let number = |digits: &str| -> Result<u64, LengthError> {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
-        }
-        digits.parse().map_err(|_| bad())
-    };
-    let (hours, rest) = match w.split_once('h') {
-        Some((h, rest)) => (Some(number(h)?), rest),
-        None => (None, w.as_str()),
-    };
-    let minutes = match rest.strip_suffix("min").or_else(|| rest.strip_suffix('m')) {
-        Some(m) => Some(number(m)?),
-        None if rest.is_empty() => None,
-        None => Some(number(rest)?),
-    };
-    if hours.is_none() && minutes.is_none() {
+    let (first, rest) = amount(&w).ok_or_else(bad)?;
+    let (hours, minutes, tail) =
+        match ["hours", "hour", "hrs", "hr", "h"].iter().find_map(|&u| rest.strip_prefix(u)) {
+            Some("") => (first, 0, ""),
+            Some(after_h) => {
+                let (m, tail) = amount(after_h).ok_or_else(bad)?;
+                (first, m, tail)
+            }
+            None => (0, first, rest),
+        };
+    if !["", "m", "min", "mins", "minute", "minutes"].contains(&tail) {
         return Err(bad());
     }
-    hours.unwrap_or(0).checked_mul(60).and_then(|h| h.checked_add(minutes.unwrap_or(0))).ok_or_else(bad)
+    hours.checked_mul(60).and_then(|h| h.checked_add(minutes)).ok_or_else(bad)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,14 +148,14 @@ pub enum StartError {
     BelowFloor { battery: u8, floor: u8 },
 }
 
-impl core::fmt::Display for StartError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroLength => f.write_str("a session needs at least one minute"),
             Self::TooLong { asked, max } => {
                 write!(f, "{} minutes is longer than the {} allowed", asked / 60, max / 60)
             }
-            Self::FloorOutOfRange(p) => write!(f, "a battery floor of {p}% is not between 5 and 95"),
+            Self::FloorOutOfRange(p) => write!(f, "a battery floor of {p}% is not between {FLOOR_MIN} and {FLOOR_MAX}"),
             Self::BelowFloor { battery, floor } => {
                 write!(f, "the battery is at {battery}%, already at or below the {floor}% floor")
             }
@@ -169,15 +172,13 @@ pub fn start(o: &Observation, minutes: u64, floor: u8) -> Result<Session, StartE
     if seconds > MAX_SECONDS {
         return Err(StartError::TooLong { asked: seconds, max: MAX_SECONDS });
     }
-    if !(5..=95).contains(&floor) {
+    if !(FLOOR_MIN..=FLOOR_MAX).contains(&floor) {
         return Err(StartError::FloorOutOfRange(floor));
     }
-    if let (false, Some(b)) = (o.on_ac, o.battery)
-        && b <= floor
-    {
-        return Err(StartError::BelowFloor { battery: b, floor });
+    if let Some(battery) = o.battery_at_or_below(floor) {
+        return Err(StartError::BelowFloor { battery, floor });
     }
-    Ok(Session { started: o.now, until: o.now + seconds, floor })
+    Ok(Session { started: o.now, until: o.now.saturating_add(seconds), floor })
 }
 
 /// Why a session ended.
@@ -188,8 +189,8 @@ pub enum EndReason {
     Heat(Thermal),
 }
 
-impl core::fmt::Display for EndReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimeUp => f.write_str("time is up"),
             Self::BatteryFloor { battery } => write!(f, "the battery fell to {battery}%"),
@@ -217,10 +218,8 @@ pub fn tick(s: &Session, o: &Observation) -> Tick {
     if o.now >= s.until {
         return Tick::End(EndReason::TimeUp);
     }
-    if let (false, Some(b)) = (o.on_ac, o.battery)
-        && b <= s.floor
-    {
-        return Tick::End(EndReason::BatteryFloor { battery: b });
+    if let Some(battery) = o.battery_at_or_below(s.floor) {
+        return Tick::End(EndReason::BatteryFloor { battery });
     }
     if o.thermal >= Thermal::Serious {
         return Tick::End(EndReason::Heat(o.thermal));
@@ -306,25 +305,20 @@ pub struct GuardPlan {
 /// and sleeps at once when the session asked to, or when it was lost while
 /// the lid is closed (a session that died in a bag must not leave it awake).
 pub fn guard_step(g: &GuardSight) -> GuardPlan {
-    let valid = g
-        .lease
-        .filter(|l| g.holder_is_awake && g.now < l.until && l.until <= g.now + MAX_SECONDS + 60);
-    let keep_awake = matches!(valid, Some(Lease { want: Want::Awake, .. }));
-    let asked_sleep = matches!(valid, Some(Lease { want: Want::Sleep, .. }));
-    let mut plan = GuardPlan::default();
-    if keep_awake {
-        if !g.sleep_disabled || !g.owned {
-            plan.set_disabled = Some(true);
-        }
-        return plan;
+    let valid = g.lease.filter(|l| {
+        g.holder_is_awake && g.now < l.until && l.until <= g.now.saturating_add(MAX_SECONDS + LEASE_GRACE)
+    });
+    match valid.map(|l| l.want) {
+        Some(Want::Awake) => GuardPlan {
+            set_disabled: (!g.sleep_disabled || !g.owned).then_some(true),
+            ..GuardPlan::default()
+        },
+        want => GuardPlan {
+            set_disabled: g.owned.then_some(false),
+            remove_lease: g.lease.is_some(),
+            sleep_now: want == Some(Want::Sleep) || (g.owned && g.sleep_disabled && g.lid_closed),
+        },
     }
-    let ours = g.owned && g.sleep_disabled;
-    if g.owned {
-        plan.set_disabled = Some(false);
-    }
-    plan.remove_lease = g.lease.is_some();
-    plan.sleep_now = asked_sleep || (ours && g.lid_closed);
-    plan
 }
 
 /// `SleepDisabled` from `pmset -g`.
@@ -372,20 +366,18 @@ const HELD_KINDS: [&str; 4] =
 /// The holders worth showing: display and sleep prevention by processes
 /// other than macOS's own power daemon.
 pub fn parse_holders(assertions: &str) -> Vec<Holder> {
-    let mut out: Vec<Holder> = Vec::new();
-    for line in assertions.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("pid ") else { continue };
-        let Some((pid, rest)) = rest.split_once('(') else { continue };
-        let Some((process, rest)) = rest.split_once(')') else { continue };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
-        let Some((_, rest)) = rest.split_once("] ") else { continue };
-        let mut fields = rest.split_whitespace();
-        let (Some(_age), Some(kind)) = (fields.next(), fields.next()) else { continue };
+    let mut out = Vec::new();
+    for h in assertions.lines().filter_map(|line| {
+        let (pid, rest) = line.trim_start().strip_prefix("pid ")?.split_once('(')?;
+        let (process, rest) = rest.split_once(')')?;
+        let (_, rest) = rest.split_once("] ")?;
+        let kind = rest.split_whitespace().nth(1)?;
         if process == "powerd" || !HELD_KINDS.contains(&kind) {
-            continue;
+            return None;
         }
         let name = rest.split_once("named: \"").and_then(|(_, n)| n.split_once('"')).map_or("", |(n, _)| n);
-        let h = Holder { pid, process: process.into(), kind: kind.into(), name: name.into() };
+        Some(Holder { pid: pid.parse().ok()?, process: process.into(), kind: kind.into(), name: name.into() })
+    }) {
         if !out.contains(&h) {
             out.push(h);
         }
@@ -395,25 +387,20 @@ pub fn parse_holders(assertions: &str) -> Vec<Holder> {
 
 /// The menu's one-line state.
 pub fn describe(s: &Session, o: &Observation) -> String {
-    format!("{} left · {}", clock(s.until.saturating_sub(o.now)), conditions(s, o))
+    summary(s.until.saturating_sub(o.now), " left", s.floor, o)
 }
 
 /// What a session would be if started now, for a preview.
 pub fn describe_plan(s: &Session, o: &Observation) -> String {
-    format!("{} · {}", clock(s.until.saturating_sub(s.started)), conditions(s, o))
+    summary(s.until.saturating_sub(s.started), "", s.floor, o)
 }
 
-/// `h:mm`.
-fn clock(seconds: u64) -> String {
-    format!("{}:{:02}", seconds / 3600, (seconds % 3600) / 60)
-}
-
-fn conditions(s: &Session, o: &Observation) -> String {
+fn summary(seconds: u64, suffix: &str, floor: u8, o: &Observation) -> String {
     let battery = match o.battery {
         Some(b) => format!("{b}%{}", if o.on_ac { " on power" } else { "" }),
         None => String::from("no battery"),
     };
-    format!("{battery} · floor {}%", s.floor)
+    format!("{}:{:02}{suffix} · {battery} · floor {floor}%", seconds / 3600, seconds / 60 % 60)
 }
 
 /// Where a session stands, as `awake --json` reports it.
@@ -430,6 +417,18 @@ pub enum Phase {
     Refused,
     /// Never started: something it needed failed, such as the lock.
     Failed,
+}
+
+impl Phase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Ended => "ended",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One line of `awake --json`, protocol 1, for mcmonad's menu:
@@ -449,14 +448,12 @@ pub struct Report {
 pub const REPORT_PROTOCOL: u32 = 1;
 
 impl Report {
+    pub fn new(phase: Phase, line: impl Into<String>) -> Self {
+        Self { phase, line: line.into(), warning: None, holders: Vec::new() }
+    }
+
     pub fn encode(&self) -> String {
-        let phase = match self.phase {
-            Phase::Ready => "ready",
-            Phase::Running => "running",
-            Phase::Ended => "ended",
-            Phase::Refused => "refused",
-            Phase::Failed => "failed",
-        };
+        let phase = self.phase.as_str();
         let warning = self.warning.as_deref().map_or_else(|| String::from("null"), json_string);
         let holders: Vec<String> = self
             .holders
@@ -741,5 +738,64 @@ mod tests {
         );
         let ended = Report { phase: Phase::Ended, line: String::from("x\u{1}"), warning: None, holders: Vec::new() };
         assert_eq!(ended.encode(), "{\"awake\":1,\"phase\":\"ended\",\"line\":\"x\\u0001\",\"warning\":null,\"holders\":[]}");
+    }
+
+    #[test]
+    fn edge_cases_for_bounds_priority_and_formatting() {
+        // Floor bounds, exact max length, and desktop (no battery) start.
+        assert_eq!(start(&obs(), 60, 4), Err(StartError::FloorOutOfRange(4)));
+        assert!(start(&obs(), 12 * 60, 5).is_ok());
+        assert!(start(&Observation { battery: None, ..obs() }, 60, 95).is_ok());
+        assert!(matches!(start(&obs(), u64::MAX, 20), Err(StartError::TooLong { .. })));
+
+        // Tick priority: time > battery > heat.
+        let s = session();
+        let all_three = Observation { now: s.until, battery: Some(10), thermal: Thermal::Critical, ..obs() };
+        assert_eq!(tick(&s, &all_three), Tick::End(EndReason::TimeUp));
+        let bat_and_heat = Observation { battery: Some(10), thermal: Thermal::Critical, ..obs() };
+        assert_eq!(tick(&s, &bat_and_heat), Tick::End(EndReason::BatteryFloor { battery: 10 }));
+
+        // Unit grammar edge cases (including rejecting chained typos and mul overflow).
+        for (said, mins) in [("1h30min", 90), ("1 hour 30", 90), ("1 hrs 30 mins", 90), ("0h", 0)] {
+            assert_eq!(parse_minutes(said), Ok(mins), "{said:?}");
+        }
+        for bad in ["1hourr", "1hmin", "1m30", "+5", "1hé", "307445734561825861h"] {
+            assert!(parse_minutes(bad).is_err(), "{bad:?}");
+        }
+
+        // Guard edge cases: stale marker when already enabled, overflow-safe cap, unowned sleep request.
+        let stale_marker = GuardSight { lease: None, sleep_disabled: false, owned: true, lid_closed: true, ..sight() };
+        assert_eq!(guard_step(&stale_marker), GuardPlan { set_disabled: Some(false), remove_lease: false, sleep_now: false });
+        let max_clock = GuardSight {
+            now: u64::MAX - 10,
+            lease: Some(Lease { pid: 7, until: u64::MAX, want: Want::Awake }),
+            sleep_disabled: false,
+            owned: false,
+            ..sight()
+        };
+        assert_eq!(guard_step(&max_clock).set_disabled, Some(true));
+        let unowned_sleep = GuardSight {
+            lease: Some(Lease { pid: 7, until: 2_000, want: Want::Sleep }),
+            sleep_disabled: false,
+            owned: false,
+            lid_closed: false,
+            ..sight()
+        };
+        assert_eq!(guard_step(&unowned_sleep), GuardPlan { set_disabled: None, remove_lease: true, sleep_now: true });
+
+        // Description variants and multi-holder JSON encoding.
+        assert_eq!(describe_plan(&s, &Observation { on_ac: true, ..obs() }), "1:00 · 80% on power · floor 20%");
+        assert_eq!(describe(&s, &Observation { battery: None, ..obs() }), "1:00 left · no battery · floor 20%");
+        let two = Report {
+            holders: alloc::vec![
+                Holder { pid: 1, process: "a".into(), kind: "K1".into(), name: "n1".into() },
+                Holder { pid: 2, process: "b".into(), kind: "K2".into(), name: "n2".into() },
+            ],
+            ..Report::new(Phase::Ready, "ok\r")
+        };
+        assert_eq!(
+            two.encode(),
+            "{\"awake\":1,\"phase\":\"ready\",\"line\":\"ok\\r\",\"warning\":null,\"holders\":[{\"pid\":1,\"process\":\"a\",\"what\":\"K1 (n1)\"},{\"pid\":2,\"process\":\"b\",\"what\":\"K2 (n2)\"}]}"
+        );
     }
 }

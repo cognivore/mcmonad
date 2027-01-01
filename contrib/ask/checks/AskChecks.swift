@@ -83,10 +83,10 @@ enum AskChecks {
         // Codex first, Claude when Codex gives no usable answer.
         precondition(Ask.Engine.allCases == [.codex, .claude])
         precondition(Ask.Engine.codex.model == "gpt-6-astra" && Ask.Engine.codex.effort == "medium")
-        precondition(Ask.candidates(.claude, home: "/h", user: "u", path: "/usr/bin:/opt/homebrew/bin")
+        precondition(Ask.CLI(inherited: ["PATH": "/usr/bin:/opt/homebrew/bin"], home: "/h", user: "u").candidates(.claude)
                      == ["/h/.local/bin/claude", "/h/.nix-profile/bin/claude", "/etc/profiles/per-user/u/bin/claude",
                          "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"])
-        precondition(Ask.candidates(.codex, home: "/h", user: "u", path: nil).first == "/h/.local/bin/codex")
+        precondition(Ask.CLI(inherited: [:], home: "/h", user: "u").candidates(.codex).first == "/h/.local/bin/codex")
     }
 
     @Test static func checkHistoryManifold() {
@@ -155,16 +155,21 @@ enum AskChecks {
         precondition(ClaudeAccess.credential("a b" + token) != .success("a b" + token))
         precondition(ClaudeAccess.ownerOnly(0o600) && ClaudeAccess.ownerOnly(0o400) && !ClaudeAccess.ownerOnly(0o640))
         // The CLI child gets an allowlist: a stray API key is not passed on.
-        let env = ClaudeAccess.cliEnvironment(inherited: ["ANTHROPIC_API_KEY": "sk-naked", "PATH": "/custom/bin", "LANG": "en_GB.UTF-8",
-                                                          "AWS_SECRET_ACCESS_KEY": "x"],
-                                              home: "/h", user: "u", token: token)
+        let host = Ask.CLI(inherited: ["ANTHROPIC_API_KEY": "sk-naked", "PATH": "/custom/bin::/custom/bin",
+                                       "LANG": "en_GB.UTF-8", "AWS_SECRET_ACCESS_KEY": "x",
+                                       "CLAUDE_CODE_OAUTH_TOKEN": "inherited"],
+                           home: "/h", user: "u")
+        let env = host.claudeEnvironment(token: token)
         precondition(env["ANTHROPIC_API_KEY"] == nil && env["AWS_SECRET_ACCESS_KEY"] == nil)
         precondition(env["CLAUDE_CODE_OAUTH_TOKEN"] == token && env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
                      && env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" && env["LANG"] == "en_GB.UTF-8" && env["USER"] == "u")
         precondition(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16000")
         precondition(env["PATH"]!.hasPrefix("/h/.local/bin:") && env["PATH"]!.hasSuffix(":/custom/bin"))
-        precondition(env["PATH"] == ClaudeAccess.searchPath(home: "/h", user: "u", inherited: "/custom/bin"))
-        precondition(ClaudeAccess.cliEnvironment(inherited: [:], home: "/h", user: "u", token: nil)["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
+        #expect(host.helperPath == "/h/.local/bin:/h/.nix-profile/bin:/etc/profiles/per-user/u/bin:"
+                + "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:"
+                + "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/custom/bin")
+        #expect(host.claudeEnvironment(token: nil)["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
+        #expect(host.environment["CLAUDE_CODE_OAUTH_TOKEN"] == nil && host.environment["DISABLE_AUTOUPDATER"] == nil)
         // The init line must show a locked-down session.
         for fragment in [#""tools":["Bash"],"mcp_servers":[],"permissionMode":"dontAsk""#,
                          #""tools":[],"mcp_servers":[{"name":"x"}],"permissionMode":"dontAsk""#,
@@ -202,8 +207,9 @@ enum AskChecks {
             precondition(after("--config").contains(setting), setting)
         }
         // An allowlist: no API key, no other Codex home, no logging switches, no Claude switches.
-        let env = CodexAccess.environment(inherited: ["OPENAI_API_KEY": "sk-naked", "CODEX_HOME": "/elsewhere", "RUST_LOG": "trace",
-                                                      "PATH": "/custom/bin", "LANG": "en_GB.UTF-8", "TMPDIR": "/t"], home: "/h", user: "u")
+        let env = Ask.CLI(inherited: ["OPENAI_API_KEY": "sk-naked", "CODEX_HOME": "/elsewhere", "RUST_LOG": "trace",
+                                      "PATH": "/custom/bin", "LANG": "en_GB.UTF-8", "TMPDIR": "/t"],
+                          home: "/h", user: "u").environment
         precondition(env["OPENAI_API_KEY"] == nil && env["CODEX_HOME"] == nil && env["RUST_LOG"] == nil)
         precondition(env["CLAUDE_CODE_OAUTH_TOKEN"] == nil && env["DISABLE_AUTOUPDATER"] == nil && env["SSL_CERT_FILE"] == nil)
         precondition(env["HOME"] == "/h" && env["LANG"] == "en_GB.UTF-8" && env["TMPDIR"] == "/t" && env["PATH"]!.hasSuffix(":/custom/bin"))

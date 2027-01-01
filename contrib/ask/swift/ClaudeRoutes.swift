@@ -47,7 +47,7 @@ enum ClaudeRoutes {
     private static func run(_ argv: [String], deadline: TimeInterval) async -> Result<String, ClaudeAccess.Problem> {
         let env = ProcessInfo.processInfo.environment
         let user = env["USER"] ?? NSUserName()
-        let path = ClaudeAccess.searchPath(home: NSHomeDirectory(), user: user, inherited: env["PATH"])
+        let path = Ask.CLI(inherited: env, home: NSHomeDirectory(), user: user).helperPath
         let executable: String
         if argv[0].hasPrefix("/") {
             executable = argv[0]

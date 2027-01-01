@@ -76,17 +76,6 @@ package final class AskRunner: AskRunning {
         var data = Data()
     }
 
-    /// Locate `engine`'s CLI when the settings do not name it; nil when
-    /// no candidate is an executable file.
-    static func locateCLI(_ engine: Ask.Engine) -> String? {
-        candidates(engine).first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    private static func candidates(_ engine: Ask.Engine) -> [String] {
-        let env = ProcessInfo.processInfo.environment
-        return Ask.candidates(engine, home: NSHomeDirectory(), user: env["USER"] ?? NSUserName(), path: env["PATH"])
-    }
-
     /// The longest a whole question may take, fetching the OAuth token
     /// included. Monitoring may withdraw permission sooner.
     static let deadline: TimeInterval = 180
@@ -152,16 +141,18 @@ package final class AskRunner: AskRunning {
     /// One run of `engine`'s locked-down CLI; nil when cancelled.
     private func runCLI(_ engine: Ask.Engine, _ request: Ask.Request, settings: ClaudeAccess.Settings,
                         deadline: TimeInterval, runID: UUID) async -> CLIResult? {
-        guard let cli = (engine == .codex ? settings.codexCLI : settings.cli) ?? Self.locateCLI(engine) else {
+        let env = ProcessInfo.processInfo.environment
+        let host = Ask.CLI(inherited: env, home: NSHomeDirectory(), user: env["USER"] ?? NSUserName())
+        let candidates = host.candidates(engine)
+        let configured = engine == .codex ? settings.codexCLI : settings.cli
+        guard let cli = configured ?? candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
             return CLIResult(outcome: .unavailable("No \(engine.rawValue) CLI found. Looked in:\n"
-                                                   + Self.candidates(engine).joined(separator: "\n")),
+                                                   + candidates.joined(separator: "\n")),
                              facts: Ask.Facts(detail: "no-cli"))
         }
         guard FileManager.default.isExecutableFile(atPath: cli) else {
             return CLIResult(outcome: .unavailable("\(cli) is not executable"), facts: Ask.Facts(detail: "not-executable"))
         }
-        let env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory(), user = env["USER"] ?? NSUserName()
         // An empty private directory: nothing for the CLI to find around it.
         let cwd = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mcmonad-ask", isDirectory: true)
         try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -173,7 +164,7 @@ package final class AskRunner: AskRunning {
                 return CLIResult(outcome: .unavailable("could not write Codex's schema and instructions files"),
                                  facts: Ask.Facts(detail: "contract"))
             }
-            environment = CodexAccess.environment(inherited: env, home: home, user: user)
+            environment = host.environment
             arguments = CodexAccess.arguments(files: files, cwd: cwd.path)
         case .claude:
             var token: String?
@@ -184,7 +175,7 @@ package final class AskRunner: AskRunning {
                 case .success(let t): token = t
                 }
             }
-            environment = ClaudeAccess.cliEnvironment(inherited: env, home: home, user: user, token: token)
+            environment = host.claudeEnvironment(token: token)
             arguments = Ask.arguments(for: request)
         }
         guard self.runID == runID else { return nil }

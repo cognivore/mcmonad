@@ -185,16 +185,42 @@ package enum Ask {
         }
     }
 
-    /// Where `engine`'s CLI may live when the settings do not name it and
-    /// the daemon's own PATH (a launchd agent's, so nearly empty) does not
-    /// either: the CLIs' own installers, the Nix profiles, Homebrew.
-    static func candidates(_ engine: Engine, home: String, user: String, path: String?) -> [String] {
-        var dirs = [home + "/.local/bin", home + "/.nix-profile/bin", "/etc/profiles/per-user/\(user)/bin",
-                    "/opt/homebrew/bin", "/usr/local/bin"]
-        for dir in (path ?? "").split(separator: ":").map(String.init) where !dirs.contains(dir) {
-            dirs.append(dir)
+    /// One host reading determines the search order, missing-CLI diagnostic
+    /// and inherited environment. Only helpers search system directories.
+    struct CLI {
+        private let directories: [String]
+        let helperPath: String
+        let environment: [String: String]
+
+        init(inherited env: [String: String], home: String, user: String) {
+            let profiles = [home + "/.local/bin", home + "/.nix-profile/bin", "/etc/profiles/per-user/\(user)/bin"]
+            let local = ["/opt/homebrew/bin", "/usr/local/bin"]
+            let inherited = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+            func search(_ preferred: [String]) -> [String] {
+                var seen = Set(preferred)
+                return preferred + inherited.filter { seen.insert($0).inserted }
+            }
+            directories = search(profiles + local)
+            let system = ["/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin"]
+            helperPath = search(profiles + system + local + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+                .joined(separator: ":")
+            var child = ["HOME": home, "USER": user, "LOGNAME": user, "PATH": helperPath]
+            for key in ["TMPDIR", "LANG", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE"] { child[key] = env[key] }
+            environment = child
         }
-        return dirs.map { $0 + "/" + engine.rawValue }
+
+        func candidates(_ engine: Engine) -> [String] { directories.map { $0 + "/" + engine.rawValue } }
+
+        func claudeEnvironment(token: String?) -> [String: String] {
+            var out = environment
+            out["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = String(Ask.maxOutputTokens)
+            out["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+            out["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+            out["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+            out["DISABLE_AUTOUPDATER"] = "1"
+            out["CLAUDE_CODE_OAUTH_TOKEN"] = token
+            return out
+        }
     }
 
     // MARK: - Manifold (what we tell the model)

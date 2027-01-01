@@ -155,36 +155,6 @@ enum ClaudeAccess {
 
     // MARK: - The SDK route
 
-    /// Where binaries a launchd agent's PATH does not name may live: the
-    /// CLI's own installer, Homebrew, and the Nix profiles (rageveil).
-    static func searchPath(home: String, user: String, inherited: String?) -> String {
-        var dirs = [home + "/.local/bin", home + "/.nix-profile/bin", "/etc/profiles/per-user/\(user)/bin",
-                    "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin",
-                    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        for dir in (inherited ?? "").split(separator: ":").map(String.init) where !dirs.contains(dir) { dirs.append(dir) }
-        return dirs.joined(separator: ":")
-    }
-
-    /// The CLI child's whole environment: what it needs to find itself and
-    /// the login, the OAuth token when one was named, and the switches that
-    /// keep memory, CLAUDE.md files and background traffic out of the call.
-    static func cliEnvironment(inherited env: [String: String], home: String, user: String, token: String?) -> [String: String] {
-        var out: [String: String] = [
-            "HOME": home,
-            "USER": user,
-            "LOGNAME": user,
-            "PATH": searchPath(home: home, user: user, inherited: env["PATH"]),
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": String(Ask.maxOutputTokens),
-            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "DISABLE_AUTOUPDATER": "1",
-        ]
-        for key in ["TMPDIR", "LANG", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE"] { if let v = env[key] { out[key] = v } }
-        if let token { out["CLAUDE_CODE_OAUTH_TOKEN"] = token }
-        return out
-    }
-
     /// What the `init` line must say before an answer is believed: no tool
     /// but structured output, no MCP server, nothing asked.
     static func lockedDown(_ fields: Ask.Fields) -> String? {

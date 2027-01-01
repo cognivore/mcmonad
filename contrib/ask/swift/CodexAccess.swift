@@ -70,19 +70,6 @@ enum CodexAccess {
         "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    /// The Codex child's whole environment: what it needs to find itself and
-    /// the login, and nothing else.
-    static func environment(inherited env: [String: String], home: String, user: String) -> [String: String] {
-        var out: [String: String] = [
-            "HOME": home,
-            "USER": user,
-            "LOGNAME": user,
-            "PATH": ClaudeAccess.searchPath(home: home, user: user, inherited: env["PATH"]),
-        ]
-        for key in ["TMPDIR", "LANG", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE"] { if let v = env[key] { out[key] = v } }
-        return out
-    }
-
     /// Item types that are the model talking or thinking, or Codex's own
     /// warnings. Any other item is a tool.
     static let quietItems: Set<String> = ["agent_message", "reasoning", "error"]

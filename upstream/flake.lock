@@ -3,11 +3,11 @@
     "ask": {
       "flake": false,
       "locked": {
-        "lastModified": 1798603061,
-        "narHash": "sha256-NqIuOoZ+ElB/t1BslRGKeH9mM85ZFInVxYVFRthC6sg=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-BMcEuX2ZGBdlXW9R04xnFf9L/MrWrm8luAke11B0KUg=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-ask",
-        "rev": "ea96de346d537122a629d853a7f66c54268a3eda",
+        "rev": "22d99d265e9f4caaa803338794a6dda822ddb9e6",
         "type": "github"
       },
       "original": {
@@ -40,11 +40,11 @@
     "capture": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-mP1PZmFHGog1YBR0LYvlfBdmlQEb8OEdrnU/Hzwc2TY=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-E4g964Rpe6gTd5riRYnWMHhuMg7deIIysDpBgWx6Muk=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-capture",
-        "rev": "9eb6d52bb267d21dc33c7f3cfbe365437d3e46f8",
+        "rev": "d130055556e4833406bb3458f53c94baab4b4250",
         "type": "github"
       },
       "original": {
@@ -74,11 +74,11 @@
     "i3": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-RlHQJBKeSdP1feJYpLOHE1mGJsfhZ48LX63MCEP08pQ=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-bCv60eTmCOtRhe6DhOfwLFqgjp0w0SDsU2zdnF9l4vM=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-i3",
-        "rev": "cc0d65d75f18ee78dcdccf2b235fc76670085058",
+        "rev": "3731fdae6bb926520a2149321f8d29ba4c4fd192",
         "type": "github"
       },
       "original": {
@@ -90,11 +90,11 @@
     "index": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-4ZSezF4HGV7wXzEA5OH8DS25SYx6otoxaOfggl+9tC8=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-3XauB2h3yvMdUQNQkdLHJAkSP7FT2jrbpNJnvNKMMJE=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-index",
-        "rev": "3e496b7c44c84b81485deb588f87964d8c5a8381",
+        "rev": "20f350c1693d6bbe8302b7b63548f86f174a0328",
         "type": "github"
       },
       "original": {
@@ -106,11 +106,11 @@
     "later": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-UmcLI//Noxj5cEsMO21r7s2SAaXv7yJdI/SbhrM+BFo=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-2CDN9W3CuXOsLAbAipiKEo+e9huBdOHolkb1rMoMS2E=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-later",
-        "rev": "7e91984148c4fd7c9f6b8328974505b3b0071460",
+        "rev": "7fb0942e4cd0617af6d98eb10e3af7f5fe379110",
         "type": "github"
       },
       "original": {
@@ -122,11 +122,11 @@
     "launcher": {
       "flake": false,
       "locked": {
-        "lastModified": 1798603061,
-        "narHash": "sha256-oUFySVv+SrvzhaD4oMNq9UIf2dcrlsxcDkg7YwC/OUs=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-HdZo+pbwZUNNXQq5NbRP11628NCGI32zV1okkAQ9XII=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-launcher",
-        "rev": "ef7608bf5150b6bc2e0475b299bc0cff7f48741e",
+        "rev": "6d8e6f439509698b9445eb687e93bb2166fd0d7f",
         "type": "github"
       },
       "original": {
@@ -138,11 +138,11 @@
     "links": {
       "flake": false,
       "locked": {
-        "lastModified": 1798603061,
-        "narHash": "sha256-dJqYuWwXefKhGqbpmFHC9clZ417Z6N9aFqJZHDZXnTs=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-i+rzjhQTGJ978WDPpzLtZ9vTNdVWh19fRIVOrO9f8dc=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-links",
-        "rev": "fee35100bae87cb8716574cdda4fb99e9ef6da5b",
+        "rev": "a2c5b546ff04624de3e4195597638f877d67be49",
         "type": "github"
       },
       "original": {
@@ -226,11 +226,11 @@
     "menu": {
       "flake": false,
       "locked": {
-        "lastModified": 1798685883,
-        "narHash": "sha256-BBDNzH3POY63UnalD2JCZtEuPSJb4jv2VNQ8Qct5xQo=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-www3zgxdACqTNlSVm7B9fzWNCkPkRTtA/5b27ngmMbQ=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-menu",
-        "rev": "220b96b0af41aee5755afb344c94ff07486f2b08",
+        "rev": "fc3009eb287efc50772e6ea55ecb815f1839c604",
         "type": "github"
       },
       "original": {
@@ -258,11 +258,11 @@
     "notice": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-PubefrD5oebPnaodCxlRl/5M7BYqb55+Nz6gD5Q6gkQ=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-CKX8UhYPs6PyO38Ad6lziAta5eaV20CXGI8V5C5dJn4=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-notice",
-        "rev": "7f91f0e7205183764f1ad40a0749be6e69e9952b",
+        "rev": "e7c521497100a80697ea6e748c5bfbad4eec287f",
         "type": "github"
       },
       "original": {
@@ -274,11 +274,11 @@
     "overlay": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-DVUu7qWb0ld35sd2oiyzXfLYTOgT/T9+oBUZaZcK+S4=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-Tu3SyRtqdHjo/KdmyGg6yPHePtw3eNoXK3TnFF54p+I=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-overlay",
-        "rev": "ef5759fd7fa136a31aba8d7f43c33528f90d2dd6",
+        "rev": "ea374cb3c6ffb40e98c09216b1c05002a843b555",
         "type": "github"
       },
       "original": {
@@ -290,11 +290,11 @@
     "palinchron": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-E6iRA+PA+xdgh5Al/VBaSbHWdK0Ffi2EexJJhmiqOqA=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-BQtXakiMgyxnr+lMA+oPb+/GSblV8khdA93NhYjwKfg=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-palinchron",
-        "rev": "d5d08479bce3725e5c877d2aec92d63891bd71ee",
+        "rev": "df630ddeb903a08c7167c4fdf8097e7fc7cd8556",
         "type": "github"
       },
       "original": {
@@ -306,11 +306,11 @@
     "query": {
       "flake": false,
       "locked": {
-        "lastModified": 1798688480,
-        "narHash": "sha256-B/nmB3zbBigW+o1oJPvhKUaxG//BQ3twe2Nd1U9Hydc=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-wUXsAP9e0TYA2LlrMUewbawYaEeQ3L/VdxbrBkFVZDg=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-query",
-        "rev": "320e969cf363c5ce636700082b6f3fff41b99629",
+        "rev": "ea1eaebff9a26d43ca826ca778ab558e68a04c26",
         "type": "github"
       },
       "original": {
@@ -346,11 +346,11 @@
     "search": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-JSZZQHv1J1xDHaAm5LdUMTy1FTyVQ/nZnIrpYn6mKlY=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-J/N/kpE22eWDj+Veb0FDYVMxQjemZ7ks0peXFwiwXuY=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-search",
-        "rev": "cc6bcad536e2f543c0089965aea5a0838ce4ad56",
+        "rev": "fa8d3642d24160376665d3f2711106c609eb2816",
         "type": "github"
       },
       "original": {
@@ -362,11 +362,11 @@
     "sway": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-9Pf9H6JrRI3ehLmRja0dbcYvDD0grLARu+QbHzMLo5w=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-4kTJBcBaC/g3suOrVFJwXLtBAFcKWmRxnenlaTda8FE=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-sway",
-        "rev": "d39e54dce07d59631fa2210f99d5afa211501db1",
+        "rev": "857fcd52ded893cae433b71e69ec356b98773821",
         "type": "github"
       },
       "original": {
@@ -378,11 +378,11 @@
     "system": {
       "flake": false,
       "locked": {
-        "lastModified": 1798686973,
-        "narHash": "sha256-qDs1plitxpSYOLV6EEbcI490AaKfdVp0VzphA9yD8Aw=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-HV1GCnMnWxtevC2nebcyIVnYGDyCrYWo5x1pezULkzo=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-system",
-        "rev": "27e23681ca389ba9c1bb6e0fbfae2a471014841b",
+        "rev": "02817b1f75e8789878f98ba504090770345a2248",
         "type": "github"
       },
       "original": {
@@ -409,11 +409,11 @@
     "timer": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-vDl0tju7fw08t53wmNRu6616TZF/lLOmOUVv5vvkFgc=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-YCzCTJaf6Dlb6iVN9ITWeRhlxlE3yTHrVm+C9TCJ/aI=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-timer",
-        "rev": "64432c49cd09de8e0ef917da89d340dbeb9d1fb2",
+        "rev": "68209f2db24a1fe17558f3b1b71427383ae793ef",
         "type": "github"
       },
       "original": {
@@ -425,11 +425,11 @@
     "voice": {
       "flake": false,
       "locked": {
-        "lastModified": 1798600499,
-        "narHash": "sha256-rhyNoVoqJYJLbAtBmhTmtSGnXWwbkVjPtMqQX/50Y0Y=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-FotmmcLtCFLiU9nuv8mpx1jch15Un46rrDalUuYs4fc=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-voice",
-        "rev": "d8296e24ab86fee4d1469d8e4ce7b13b314d08ca",
+        "rev": "d6ebc4575def00588134a80bbfa00c977e228236",
         "type": "github"
       },
       "original": {
@@ -441,11 +441,11 @@
     "xmonad": {
       "flake": false,
       "locked": {
-        "lastModified": 1798601764,
-        "narHash": "sha256-CZRM+k83FbEF50qvg8YljL7xdIDiG3TEB/RU59ASwYQ=",
+        "lastModified": 1798820447,
+        "narHash": "sha256-5z/dT8UrKm+8pYgQp0w9Bqe+FS8PaP649OKX5C3pXsM=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-xmonad",
-        "rev": "723ed9838063c7dd87dee6a86d5300455877fd92",
+        "rev": "523536153876092c3206400f3f523c9d862a50c8",
         "type": "github"
       },
       "original": {

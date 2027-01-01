@@ -49,6 +49,7 @@ checkActions = do
         rectangle w = Map.lookup w . W.floating
         frame x = M.Rectangle x 0 100 100
     M.windows (W.focusWindow first . W.shiftWin "NSP" third)
+    checkContainers first second third
     -- A closer neighbour that isn't on screen must be skipped.
     M.modify $ \s -> s { M.windowRects = Map.fromList
         [(first,frame 0), (second,frame 500), (third,frame 100)] }
@@ -80,3 +81,34 @@ checkActions = do
     key M.k1
     expect "numbered key" ((== "1") . W.currentTag . M.windowset)
     M.showSpotlight "passed"
+
+-- Keep a vertical split under a horizontal one. Each edit starts with the
+-- same focus, but the appropriate container depends on the message.
+checkContainers :: M.WindowRef -> M.WindowRef -> M.WindowRef -> M.M ()
+checkContainers first second third = do
+    let row = M.Split M.SplitH
+        column = M.Split M.SplitV
+        children = [M.Leaf first, M.Leaf second]
+        left = M.Container column [1,1] children
+        outer = [left, M.Leaf third]
+        root = M.Container row [1,1] outer
+        layout = M.I3Layout (Just root) M.SplitH 0 28
+        check label initial message expected = do
+            result <- M.handleMessage initial (M.someMessage message)
+            unless ((result >>= M.tree) == Just expected && fmap M.parentDepth result == Just 0) $
+                M.showSpotlight label
+    check "resize ancestor" layout (M.ResizeDir M.SplitH 0.25) (M.Container row [1.25,1] outer)
+    check "resize parent" layout (M.ResizeDir M.SplitV (-1))
+        (M.Container row [1,1] [M.Container column [0.1,1] children, M.Leaf third])
+    check "switch siblings" layout (M.MoveDir M.SplitV 1)
+        (M.Container row [1,1] [M.Container column [1,1] (reverse children), M.Leaf third])
+    check "tab parent" layout M.ToggleTabbed
+        (M.Container row [1,1] [M.Container M.Tabbed [1,1] children, M.Leaf third])
+    check "tab root" layout { M.parentDepth = 1 } M.ToggleTabbed (M.Container M.Tabbed [1,1] outer)
+    check "cap parent selection" layout { M.parentDepth = maxBound } M.ToggleTabbed
+        (M.Container M.Tabbed [1,1] outer)
+    let stack = W.Stack first [] [third]
+    (tiles, next) <- M.doLayout layout (M.Rectangle 0 0 800 600) stack
+    unless (tiles == [(first, M.Rectangle 0 0 400 600), (third, M.Rectangle 400 0 400 600)]
+            && (next >>= M.tree) == Just (M.Container row [1,1] [M.Leaf first, M.Leaf third])) $
+        M.showSpotlight "collapse after removal"

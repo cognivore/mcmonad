@@ -168,8 +168,9 @@ package struct WindowPage: Sendable {
                 // A part larger than what is left is read from its top, a
                 // band at a time, if a band worth reading is left.
                 let rows = min(whole.h, left / max(1, whole.w))
+                guard rows > 0 else { continue partsLoop }
                 if rows < whole.h, rows < Self.band, left < budget { break partsLoop }
-                let sample = PixelRect(x: whole.x, y: whole.y, w: whole.w, h: max(1, rows))
+                let sample = PixelRect(x: whole.x, y: whole.y, w: whole.w, h: rows)
                 let found: [FoundLine]
                 switch engine(sample) {
                 case .failure(let fault):

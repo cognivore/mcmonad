@@ -163,6 +163,25 @@ enum TextHistoryChecks {
         precondition(scrolled.newRows == (30..<34).map { "compiling crate \($0) of the workspace" }, "\(scrolled.newRows)")
     }
 
+    @Test static func smallerThanARowLeavesTheWholeSamplePending() {
+        let c = Canvas(width: 128, rows: 4, lines: [Drawn(row: 1, text: "unchanged")])
+        var page = WindowPage()
+        page.observe(c.tiles(), at: t0)
+        let before = page.unread
+        for limit in [-1, 0, c.width - 1] {
+            var invoked = false
+            let work = page.read(budget: limit, at: t0) { _ in
+                invoked = true
+                return .success([])
+            }
+            #expect(!invoked)
+            #expect(work == GlanceWork())
+            #expect(page.unread == before)
+        }
+        let ample = look(&page, c)
+        #expect(ample.reads == 1 && page.rows == c.truth && page.isFullyRead)
+    }
+
     @Test static func checkBudgetCarriesUnread() {
         var c = Canvas(width: 1000, rows: 40)
         c.lines = (0..<40).map { Drawn(row: $0, text: "paragraph \($0) of a long document") }

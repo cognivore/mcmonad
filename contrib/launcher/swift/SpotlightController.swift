@@ -86,9 +86,12 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     typealias Mode = LauncherMode
 
+    private var laterEnabled: Bool { later?.isOn == true }
+    private var isOpen: Bool { panel?.isVisible == true }
+
     /// The modes Tab cycles through now.
     private var availableModes: [Mode] {
-        later?.isOn == true ? Mode.allCases : [.command, .window]
+        Mode.available(laterEnabled: laterEnabled)
     }
 
     // MARK: - State
@@ -158,79 +161,18 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     /// Open in `mode`. If already open: switch to `mode` when it differs from
     /// the current one, otherwise close (pressing the same hotkey is a cancel).
     package func toggle(_ command: String) {
-        switch command {
-        case "new-window": toggleNewWindow()
-        case "window": toggle(mode: .window)
-        case "later": toggle(mode: .later)
-        default: toggle(mode: .command)
+        let query = isOpen ? searchField.stringValue : ""
+        switch state.toggle(command, isOpen: isOpen, mode: mode, query: query) {
+        case .show(let target, let typing): show(mode: target, typing: typing)
+        case .cancel: cancel()
         }
-    }
-
-    func toggle(mode: Mode) {
-        if let panel, panel.isVisible {
-            if state == .browsing, mode != self.mode {
-                switchTo(mode)
-            } else {
-                cancel()
-            }
-        } else {
-            show(mode: mode)
-        }
-    }
-
-    private func show(mode: Mode) {
-        if panel?.isVisible == true { return switchTo(mode) }
-        later?.refresh()
-        self.mode = availableModes.contains(mode) ? mode : .command
-        self.state = .browsing
-        let panel = view.window
-
-        appIndex.refreshIfStale()
-        catalog = LauncherCatalog(apps: appIndex.apps, displays: displays?() ?? [],
-                                  snapshot: snapshotProvider?(), summariesEnabled: whatsUpCache?.isEnabled == true)
-        // "At a given moment": re-read the displayed windows as the launcher opens.
-        screenIndex?.requestSoon(after: 0)
-
-        restoreTarget = WindowFocus.frontmostFocusedWindow()
-        laterSource = restoreTarget.flatMap { later?.describe(windowId: $0.windowId, pid: $0.pid) }
-
-        searchField.stringValue = ""
-        applyModeChrome()
-        applyFilter("")
-        view.positionAtPointer()
-
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(searchField)
-        installKeyMonitor()
-        // Voice starts on open. A keystroke or dismissal ends it.
-        beginVoice()
-    }
-
-    func hide() {
-        stopVoice()
-        cancelApproval()
-        leaveQuestion()
-        removeKeyMonitor()
-        panel?.orderOut(nil)
     }
 
     /// Open on the Later list (the menu-bar item), at one bead if given.
     package func showLater(at id: BeadID?) {
-        guard later?.isOn == true else { return }
+        guard laterEnabled else { return }
         show(mode: .later)
         if let id { openLaterBead(id) }
-    }
-
-    /// Command mode with the bang already typed, before whatever else is.
-    /// The same hotkey again closes the launcher.
-    func toggleNewWindow() {
-        var typed = ""
-        if panel?.isVisible == true, state == .browsing, mode == .command {
-            typed = searchField.stringValue
-            if typed.hasPrefix("!") { return cancel() }
-        }
-        show(mode: .command, typing: "!" + typed)
     }
 
     /// Open in `mode` with `text` already typed, the caret after it.
@@ -242,80 +184,90 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         show(mode: .window)
     }
 
-    func show(mode: Mode, typing text: String) {
-        show(mode: mode)
-        searchField.stringValue = text
-        searchField.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
-        applyFilter(text)
-    }
-
-    /// Dismiss having chosen something: don't restore prior focus.
-    private func finish() {
-        restoreTarget = nil
-        hide()
-    }
-
-    /// Dismiss without choosing: hand focus back to the previously-focused
-    /// window. In timerPrompt, the first Esc just returns to command browsing.
-    private func cancel() {
-        if state == .timerPrompt {
-            state = .browsing
-            searchField.stringValue = ""
-            applyModeChrome()
-            applyFilter("")
-            return
-        }
-        if state.isQuestion {
-            // First Esc leaves the question, keeping its text to edit.
-            leaveQuestion()
-            state = .browsing
-            applyModeChrome()
-            applyFilter(searchField.stringValue)
-            panel?.makeFirstResponder(searchField)
-            return
-        }
-        if case .laterBead = state {
-            backToLaterList()
-            return
-        }
-        dismissRestoringFocus()
-    }
-
-    /// Close the panel and hand focus back to the window it opened over.
-    private func dismissRestoringFocus() {
-        let target = restoreTarget
-        restoreTarget = nil
-        hide()
-        if let target {
-            WindowFocus.focus(windowId: target.windowId, pid: target.pid)
-        }
-    }
-
-    // MARK: - Mode chrome
-
-    private func cycleMode(forward: Bool) {
-        // Tab always returns to the top-level browsing state.
-        let modes = availableModes
-        switchTo(forward ? mode.next(among: modes) : mode.prev(among: modes))
-    }
-
-    /// Switch to a top-level mode, resetting any sub-prompt and the query.
-    private func switchTo(_ newMode: Mode) {
-        // Menu commands and global shortcuts can replace the search while
-        // its confirmation sheet is up, even when the field cannot be edited.
-        if approval.isOpen {
+    private func show(mode: Mode, typing text: String = "") {
+        let opening = !isOpen
+        if opening {
+            later?.refresh()
+            appIndex.refreshIfStale()
+            catalog = LauncherCatalog(
+                apps: appIndex.apps, displays: displays?() ?? [],
+                snapshot: snapshotProvider?(), summariesEnabled: whatsUpCache?.isEnabled == true
+            )
+            // "At a given moment": re-read the displayed windows as the launcher opens.
+            screenIndex?.requestSoon(after: 0)
+            restoreTarget = WindowFocus.frontmostFocusedWindow()
+            laterSource = restoreTarget.flatMap { later?.describe(windowId: $0.windowId, pid: $0.pid) }
+        } else if approval.isOpen {
+            // Menu commands and global shortcuts can replace the search while
+            // its confirmation sheet is up, even when the field cannot be edited.
             cancelApproval()
             installKeyMonitor()
         }
-        leaveQuestion()
-        state = .browsing
-        mode = availableModes.contains(newMode) ? newMode : .command
-        searchField.stringValue = ""
-        applyModeChrome()
-        applyFilter("")
-        panel?.makeFirstResponder(searchField)
-        // Keep voice live across mode switches (no-op if already listening).
+        let panel = view.window
+        self.mode = mode.resolved(laterEnabled: laterEnabled)
+        enter(.browsing, query: text)
+        if opening {
+            view.positionAtPointer()
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+        panel.makeFirstResponder(searchField)
+        if opening { installKeyMonitor() }
+        if !text.isEmpty {
+            let end = (text as NSString).length
+            searchField.currentEditor()?.selectedRange = NSRange(location: end, length: 0)
+        }
+        // Voice starts on open and stays live across mode switches.
         beginVoice()
+    }
+
+    private func hide() {
+        stopVoice()
+        cancelApproval()
+        cleanupQuestion()
+        removeKeyMonitor()
+        panel?.orderOut(nil)
+    }
+
+    /// Close the panel, optionally returning focus to the window it opened
+    /// over, then perform any follow-up action.
+    private func dismiss(restoringFocus: Bool = false, then action: () -> Void = {}) {
+        let target = restoringFocus ? restoreTarget : nil
+        restoreTarget = nil
+        hide()
+        if let target { WindowFocus.focus(windowId: target.windowId, pid: target.pid) }
+        action()
+    }
+
+    /// Step back out of a sub-page, or close restoring prior focus from browsing.
+    private func cancel() {
+        guard let parent = state.parent(mode: mode, query: searchField.stringValue) else {
+            dismiss(restoringFocus: true)
+            return
+        }
+        let refocus = state != .timerPrompt
+        mode = parent.mode
+        enter(.browsing, query: parent.query)
+        if refocus { panel?.makeFirstResponder(searchField) }
+    }
+
+    // MARK: - Page transitions & chrome
+
+    /// A page owns its progress timer and transcript until the next transition.
+    private func enter(_ page: LauncherPage, query: String? = nil) {
+        cleanupQuestion()
+        state = page
+        if let query, query != searchField.stringValue { searchField.stringValue = query }
+        applyModeChrome()
+        if page.started != nil {
+            results.replace([])
+            view.beginTranscript()
+            askTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.askTick() }
+            }
+        } else {
+            applyFilter(searchField.stringValue)
+        }
     }
 
     private func applyModeChrome() {
@@ -342,11 +294,8 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         switch state {
         case .timerPrompt:
             let field = raw.trimmingCharacters(in: .whitespaces)
-            if let countdown = Countdown(field) {
-                rows = [.timer(.start(countdown))]
-            } else {
-                rows = [.hint("Type minutes, e.g. “15 check on agents”")]
-            }
+            rows = Countdown(field).map { [LauncherRow.timer(.start($0))] }
+                ?? [.hint("Type minutes, e.g. “15 check on agents”")]
         case .indexing, .asking, .answered, .summaries:
             return
         case .laterBead(let id, _):
@@ -384,35 +333,29 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         guard let awake, let length = AwakeVerb.words(in: q) else { return [] }
         if awake.isRunning {
             return [LauncherRow(title: "Stop keeping awake — \(awake.report?.line ?? "starting…")",
-                         action: .stopAwake, haystack: AwakeVerb.verb)]
+                                action: .stopAwake, haystack: AwakeVerb.verb)]
         }
-        var rows: [LauncherRow]
+        let primary: LauncherRow
         if length.isEmpty {
-            rows = [.hint("Keep awake: type how long — awake 30, awake 2h, awake 1h30m")]
+            primary = .hint("Keep awake: type how long — awake 30, awake 2h, awake 1h30m")
         } else {
             switch awake.preview(length) {
-            case .asking:
-                rows = [.hint("Keep awake \(length): asking awake…")]
             case .answer(let r) where r.phase == .ready:
-                rows = [LauncherRow(title: "Keep awake \(r.line) — locks the screen now",
-                             action: .startAwake(length: length), haystack: AwakeVerb.verb)]
-            case .answer(let r):
-                rows = [.hint("Keep awake \(length): \(r.line)")]
-            case .unreadable(let why):
-                rows = [.hint("Keep awake \(length): \(why)")]
+                primary = LauncherRow(title: "Keep awake \(r.line) — locks the screen now",
+                                      action: .startAwake(length: length), haystack: AwakeVerb.verb)
+            case .asking:             primary = .hint("Keep awake \(length): asking awake…")
+            case .answer(let r):      primary = .hint("Keep awake \(length): \(r.line)")
+            case .unreadable(let why): primary = .hint("Keep awake \(length): \(why)")
             }
         }
-        if let outcome = awake.outcome {
-            rows.append(.hint("Last session: \(outcome)"))
-        }
-        return rows
+        return [primary] + (awake.outcome.map { [LauncherRow.hint("Last session: \($0)")] } ?? [])
     }
 
     /// The screen index changed while the launcher may be open: show a
     /// forced pass moving, or re-rank a live window search unless the user
     /// has moved the selection.
     package func screenIndexUpdated() {
-        guard panel?.isVisible == true else { return }
+        guard isOpen else { return }
         if case .indexing = state, let left = screenIndex?.passRemaining, left > 0 {
             view.appendTranscript("· \(left) windows left\n")
             return
@@ -424,7 +367,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     /// awake answered a preview: redraw its rows if they are on screen.
     package func awakeUpdated() {
-        guard let panel, panel.isVisible, state == .browsing,
+        guard isOpen, state == .browsing,
               AwakeVerb.words(in: searchField.stringValue) != nil else { return }
         applyFilter(searchField.stringValue, preservingSelection: true)
     }
@@ -432,15 +375,13 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     /// The inbox changed: redraw whatever shows it, keeping the selection
     /// where it still lands on a row that can be chosen.
     package func laterUpdated() {
-        guard let panel, panel.isVisible else { return }
+        guard isOpen else { return }
         let query = searchField.stringValue
         switch state {
-        case .laterBead:
-            break
+        case .laterBead: break
         case .browsing where mode == .later || LaterVerb.words(in: query) != nil || (mode == .command && !query.isEmpty):
             break
-        default:
-            return
+        default: return
         }
         applyFilter(query, preservingSelection: true)
     }
@@ -454,45 +395,28 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         }
         if let key = item.recentKey { recentUse.touch(key) }
         switch item.action {
-        case .whereIs(let query, let reindex):
-            beginWhereIs(query, reindex: reindex)
-        case .whatsUp(let reindex):
-            requestWhatsUp(force: reindex)
-        case .viewWorkspace(let tag):
-            finish()
-            onViewWorkspace?(tag)
-        case .setScreenRole(let uuid, let role):
-            finish()
-            onSetScreenRole?(uuid, role)
-        case .later(let action, _):
-            activateLater(action)
-        case .startAwake(let length):
-            finish()
-            awake?.start(length: length)
-        case .stopAwake:
-            finish()
-            awake?.stop()
-        case .launchApp(let app):
-            finish()
-            appIndex.launch(app)
-        case .newWindow(let app):
-            openNewWindow(of: app)
-        case .timer(let command):
-            activateTimer(command)
+        case .whereIs(let query, let reindex): beginWhereIs(query, reindex: reindex)
+        case .whatsUp(let reindex):            requestWhatsUp(force: reindex)
+        case .viewWorkspace(let tag):          dismiss { onViewWorkspace?(tag) }
+        case .setScreenRole(let uuid, let r):  dismiss { onSetScreenRole?(uuid, r) }
+        case .later(let action, _):            activateLater(action)
+        case .startAwake(let length):          dismiss { awake?.start(length: length) }
+        case .stopAwake:                       dismiss { awake?.stop() }
+        case .launchApp(let app):              dismiss { appIndex.launch(app) }
+        case .newWindow(let app):              openNewWindow(of: app)
+        case .timer(let command):              activateTimer(command)
+        case .focusWindow(let wid, let pid):   dismiss { onFocusWindow?(wid, pid) }
+        case .hint:                            break
         case .screenshot(let command):
             // Restore the previous window before capturing, as on Escape.
             let target = restoreTarget
-            cancel()
-            if case .delayed = command {
-                screenshotPicker.select(restoring: target) { command.run(region: $0) }
-            } else {
-                command.run()
+            dismiss(restoringFocus: true) {
+                if case .delayed = command {
+                    screenshotPicker.select(restoring: target) { command.run(region: $0) }
+                } else {
+                    command.run()
+                }
             }
-        case .focusWindow(let wid, let pid):
-            finish()
-            onFocusWindow?(wid, pid)
-        case .hint:
-            break
         }
     }
 
@@ -500,7 +424,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     /// When it cannot be had, say so and give the focus back.
     private func openNewWindow(of app: AppIndex.AppEntry) {
         let target = restoreTarget
-        finish()
+        dismiss()
         guard let pid = NewWindowOpener.process(of: app) else { return appIndex.launch(app) }
         Task { @MainActor [notice, appIndex] in
             let outcome = await Task.detached { NewWindowOpener.open(pid: pid) }.value
@@ -518,14 +442,10 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     private func activateTimer(_ command: TimerCommand) {
         switch command {
         case .prompt:
-            state = .timerPrompt
-            searchField.stringValue = ""
-            applyModeChrome()
-            applyFilter("")
+            enter(.timerPrompt, query: "")
             beginVoice()
         case .start(let countdown):
-            finish()
-            onStartTimer?(countdown.seconds, countdown.label)
+            dismiss { onStartTimer?(countdown.seconds, countdown.label) }
         }
     }
 
@@ -542,58 +462,32 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         case .save(let words):
             // The note is about the window the launcher opened over: go back to it.
             let source = laterSource
-            dismissRestoringFocus()
-            later.save(words: words, source: source)
-        case .browse:
-            switchTo(.later)
-        case .openView:
-            finish()
-            later.openView()
-        case .open(let id):
-            openLaterBead(id)
-        case .start(let id):
-            finish()
-            later.start(id)
+            dismiss(restoringFocus: true) { later.save(words: words, source: source) }
+        case .browse:                 show(mode: .later)
+        case .openView:               dismiss { later.openView() }
+        case .open(let id):           openLaterBead(id)
+        case .start(let id):          dismiss { later.start(id) }
         case .copyPrompt(let id):
             later.copyPrompt(id)
-            dismissRestoringFocus()
-        case .openScreenshot(let id):
-            finish()
-            later.openScreenshot(id)
-        case .snooze(let id):
-            later.snooze(id)
-            backToLaterList()
-        case .done(let id):
-            later.done(id)
-            backToLaterList()
-        case .putBack(let id):
-            later.putBack(id)
-            backToLaterList()
-        case .wake(let id):
-            later.wake(id)
-            backToLaterList()
+            dismiss(restoringFocus: true)
+        case .openScreenshot(let id): dismiss { later.openScreenshot(id) }
+        case .snooze(let id):         updateBead { later.snooze(id) }
+        case .done(let id):           updateBead { later.done(id) }
+        case .putBack(let id):        updateBead { later.putBack(id) }
+        case .wake(let id):           updateBead { later.wake(id) }
         }
     }
 
     private func openLaterBead(_ id: BeadID) {
         let query = state == .browsing && mode == .later ? searchField.stringValue : ""
-        leaveQuestion()
         mode = .later
-        state = .laterBead(id, returnQuery: query)
-        searchField.stringValue = ""
-        applyModeChrome()
-        applyFilter("")
+        enter(.laterBead(id, returnQuery: query), query: "")
         panel?.makeFirstResponder(searchField)
     }
 
-    private func backToLaterList() {
-        guard case .laterBead(_, let laterQuery) = state else { return }
-        state = .browsing
-        mode = .later
-        searchField.stringValue = laterQuery
-        applyModeChrome()
-        applyFilter(laterQuery)
-        panel?.makeFirstResponder(searchField)
+    private func updateBead(_ apply: () -> Void) {
+        apply()
+        if case .laterBead = state { cancel() }
     }
 
     // MARK: - Questions to the model ("where is …", "what's up")
@@ -611,7 +505,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         alert.beginSheetModal(for: panel) { [weak self, weak alert] response in
             guard let self, let alert else { return }
             let choice = self.approval.resolve(alert, confirmed: response == .alertFirstButtonReturn)
-            guard choice != .stale, self.panel?.isVisible == true else { return }
+            guard choice != .stale, self.isOpen else { return }
             self.installKeyMonitor()
             guard case .send(let search) = choice else { return }
             if search.reindex { self.reindexThen(.whereIs(search)) }
@@ -627,26 +521,30 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func wireQuestions() {
-        askRunner.onTranscript = { [weak self] text in self?.view.appendTranscript(text) }
-        askRunner.onNote = { [weak self] text in self?.view.appendTranscript("\n· \(text)\n") }
-        askRunner.onFinished = { [weak self] outcome in self?.finishAsk(outcome) }
+        askRunner.onTranscript = { [weak self] in self?.view.appendTranscript($0) }
+        askRunner.onNote = { [weak self] in self?.view.appendTranscript("\n· \($0)\n") }
+        askRunner.onFinished = { [weak self] in self?.finishAsk($0) }
         askRunner.onRoute = { [weak self] engine, cli, arguments in
-            guard let self, case .asking(let question, _, let start) = self.state else { return }
-            self.state = .asking(question, engine: engine, started: start)
+            guard let self, self.state.route(to: engine) else { return }
             self.updateHint()
-            self.view.appendTranscript("→ \(engine.rawValue): \(cli) " + arguments.map(Self.shellQuoted).joined(separator: " ") + "\n\n← ")
+            let quoted = arguments.map(Self.shellQuoted).joined(separator: " ")
+            self.view.appendTranscript("→ \(engine.rawValue): \(cli) \(quoted)\n\n← ")
         }
     }
 
     private func reindexThen(_ next: AfterIndex) {
-        guard let index = screenIndex, index.isEnabled else { resume(next); return }
-        beginProgress(.indexing(next, started: Date()))
+        guard let index = screenIndex, index.isEnabled else {
+            resume(next)
+            return
+        }
+        enter(.indexing(next, started: Date()))
         view.appendTranscript("· reading every window first…\n")
         index.reindexNow()
     }
 
     package func screenIndexPassEnded(forced: Bool) {
-        guard panel?.isVisible == true, let next = state.passEnded(forced: forced) else { return }
+        guard isOpen, let next = state.passEnded(forced: forced) else { return }
+        cleanupQuestion()
         resume(next)
     }
 
@@ -667,9 +565,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     private func showWhatsUp(refresh: MonitoringBurst? = nil) {
         guard let cache = whatsUpCache else { return }
-        leaveQuestion()
-        state = .summaries
-        applyModeChrome()
+        enter(.summaries)
         if let refresh { cache.refresh(after: refresh) }
         renderWhatsUp()
     }
@@ -684,22 +580,20 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     package func whatsUpUpdated() {
-        guard panel?.isVisible == true, state == .summaries else { return }
+        guard isOpen, state == .summaries else { return }
         renderWhatsUp()
     }
 
     private func askWhereIs(_ search: ApprovedQuestion) {
-        let query = search.query
         let start = Date()
-        guard let snapshot = snapshotProvider?() else {
-            let question = WindowQuestion(query, snapshot: nil, closedWindows: [])
-            beginProgress(.asking(question, engine: Ask.Engine.allCases[0], started: start))
+        let snapshot = snapshotProvider?()
+        let manifold = snapshot.map { WindowQuestion.evidence(for: search, snapshot: $0, index: screenIndex) }
+        let question = WindowQuestion(search.query, snapshot: snapshot, closedWindows: manifold?.closedWindows ?? [])
+        enter(.asking(question, engine: LauncherPage.defaultEngine, started: start))
+        guard let manifold else {
             finishAsk(.unavailable("The brain has not sent a window snapshot yet."))
             return
         }
-        let manifold = WindowQuestion.evidence(for: search, snapshot: snapshot, index: screenIndex)
-        let question = WindowQuestion(query, snapshot: snapshot, closedWindows: manifold.closedWindows ?? [])
-        beginProgress(.asking(question, engine: Ask.Engine.allCases[0], started: start))
         let request = WhereIs.request(for: manifold)
         let coverage = manifold.coverage
         let closedCount = manifold.closedWindows?.count ?? 0
@@ -708,20 +602,9 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         askRunner.start(request)
     }
 
-    private func beginProgress(_ page: LauncherPage) {
-        leaveQuestion()
-        state = page
-        results.replace([])
-        applyModeChrome()
-        view.beginTranscript()
-        askTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.askTick() }
-        }
-    }
-
     private func askTick() {
-        guard let start = state.started else { return }
-        if Date().timeIntervalSince(start) >= Self.askDeadline {
+        guard state.started != nil else { return }
+        if state.timedOut(at: Date(), deadline: Self.askDeadline) {
             askRunner.cancel()
             finishAsk(.failed("no answer within \(Int(Self.askDeadline)) s; the call was stopped"))
             return
@@ -730,28 +613,23 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func finishAsk(_ outcome: Ask.Outcome) {
-        guard let start = state.started else { return }
+        guard let done = state.finish(at: Date()) else { return }
         stopProgress()
-        view.appendTranscript("\n· done in \(Int(Date().timeIntervalSince(start))) s\n")
-        let page = state
-        state = .answered
+        view.appendTranscript("\n· done in \(done.elapsed) s\n")
         switch outcome {
         case .answered(.windows(let matches, let dropped)):
-            guard case .asking(let question, _, _) = page else { break }
-            view.appendTranscript("\n\n✓ \(matches.count) match(es)"
-                + (dropped > 0 ? ", \(dropped) id(s) not in the manifold ignored" : "") + "\n")
+            guard let question = done.question else { break }
+            let ignored = dropped > 0 ? ", \(dropped) id(s) not in the manifold ignored" : ""
+            view.appendTranscript("\n\n✓ \(matches.count) match(es)\(ignored)\n")
             view.showResults()
             results.replace(question.results(matches, snapshot: snapshotProvider?(),
                                              coverage: screenIndex?.status ?? "screen index unavailable"))
         case .answered(.workspaces):
             // Workspace summaries come through WhatsUpCache, never this runner.
             break
-        case .unavailable(let why):
-            view.appendTranscript("\n\n✗ unavailable: \(why)\n")
-        case .failed(let why):
-            view.appendTranscript("\n\n✗ failed: \(why)\n")
-        case .malformed(let why):
-            view.appendTranscript("\n\n✗ not the expected answer: \(why)\n")
+        case .unavailable(let why): view.appendTranscript("\n\n✗ unavailable: \(why)\n")
+        case .failed(let why):      view.appendTranscript("\n\n✗ failed: \(why)\n")
+        case .malformed(let why):   view.appendTranscript("\n\n✗ not the expected answer: \(why)\n")
         }
         applyModeChrome()
     }
@@ -762,7 +640,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         view.setBusy(false)
     }
 
-    private func leaveQuestion() {
+    private func cleanupQuestion() {
         guard state.isQuestion || askTicker != nil else { return }
         state = .browsing
         askRunner.cancel()
@@ -779,22 +657,16 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     // MARK: - Voice
 
     private func wireVoice() {
-        voice.onPartial = { [weak self] text in
-            guard let self else { return }
-            self.showSpoken(text)
-        }
+        voice.onPartial = { [weak self] in self?.showSpoken($0) }
         voice.onFinal = { [weak self] text in
-            guard let self else { return }
-            self.showSpoken(text)
-            self.interpretVoice(text)
+            self?.showSpoken(text)
+            self?.interpretVoice(text)
         }
         voice.onListeningChanged = { [weak self] listening in
             self?.view.updateMicButton(listening: listening)
             self?.updateHint()
         }
-        voice.onError = { [weak self] msg in
-            self?.view.hintLabel.stringValue = msg
-        }
+        voice.onError = { [weak self] in self?.view.hintLabel.stringValue = $0 }
     }
 
     /// Speech replaces what is in the field, except a bang before it.
@@ -809,7 +681,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func toggleVoice() {
-        if voice.isListening || permission == .pending(listen: true) {
+        if voice.isListening || permission.isWaiting {
             stopVoice()
             updateHint()
         } else {
@@ -831,9 +703,9 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func beginVoice() {
-        guard !voice.isListening, panel?.isVisible == true, !approval.isOpen else { return }
+        guard !voice.isListening, isOpen, !approval.isOpen else { return }
         let effect = permission.request(listen: true)
-        if permission == .pending(listen: true) {
+        if permission.isWaiting {
             view.hintLabel.stringValue = "Requesting microphone & speech permission…"
         }
         switch effect {
@@ -848,7 +720,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
             Task { @MainActor in
                 guard let self else { return }
                 let listen = self.permission.resolve(granted: granted)
-                guard self.panel?.isVisible == true else { return }
+                guard self.isOpen else { return }
                 self.updateHint()
                 guard listen, !self.approval.isOpen else { return }
                 if granted {
@@ -863,7 +735,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func interpretVoice(_ text: String) {
-        guard let command = SpokenCommand(text, page: state, laterEnabled: later?.isOn == true) else { return }
+        guard let command = SpokenCommand(text, page: state, laterEnabled: laterEnabled) else { return }
         switch command {
         case .submitTimer: submitTimerField()
         case .whereIs(let query): beginWhereIs(query)
@@ -893,13 +765,13 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     }
 
     private func handle(_ key: LauncherKey) {
-        guard panel?.isVisible == true, !approval.isOpen else { return }
+        guard isOpen, !approval.isOpen else { return }
         switch key {
         case .toggleVoice: toggleVoice()
         case .activate: activateSelection()
         case .cancel: cancel()
         case .move(let direction): results.move(direction)
-        case .cycle(let forward): cycleMode(forward: forward)
+        case .cycle(let forward): show(mode: mode.step(forward: forward, among: availableModes))
         }
     }
 
@@ -948,14 +820,11 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         // means the user chose to type — hand off from voice to keyboard so
         // partials stop overwriting what they're typing.
         stopVoice()
-        switch state {
-        case .browsing, .timerPrompt: break
-        case .asking, .indexing, .answered, .summaries, .laterBead:
-            leaveQuestion()
-            state = .browsing
-            applyModeChrome()
+        if state.acceptsTyping {
+            applyFilter(searchField.stringValue)
+        } else {
+            enter(.browsing)
         }
-        applyFilter(searchField.stringValue)
     }
 
     // Keep `editorHasFocus` in step with the field editor's lifecycle so
@@ -987,7 +856,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     package func windowDidResignKey(_ notification: Notification) {
         // System permission prompts and live dictation can transiently take focus.
-        if permission == .pending(listen: true) || voice.isListening || approval.isOpen { return }
+        if permission.isWaiting || voice.isListening || approval.isOpen { return }
         hide()
     }
 }

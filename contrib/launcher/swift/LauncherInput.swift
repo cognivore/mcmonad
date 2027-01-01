@@ -37,6 +37,8 @@ enum VoicePermission: Equatable {
 
     enum Effect { case request, start, none }
 
+    var isWaiting: Bool { self == .pending(listen: true) }
+
     mutating func request(listen: Bool) -> Effect {
         switch self {
         case .unknown:

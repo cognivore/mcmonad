@@ -8,33 +8,26 @@ enum LauncherMode: Int, CaseIterable {
     /// What was saved for later; only while the inbox is on.
     case later
 
-    var placeholder: String {
+    static func available(laterEnabled: Bool) -> [LauncherMode] {
+        laterEnabled ? allCases : [.command, .window]
+    }
+
+    func resolved(laterEnabled: Bool) -> LauncherMode {
+        self == .later && !laterEnabled ? .command : self
+    }
+
+    var heading: (glyph: String, placeholder: String, label: String) {
         switch self {
-        case .command: return "Run command or app…"
-        case .window:  return "Search windows…"
-        case .later:   return "Search what you saved, or type a note to save…"
+        case .command: return ("command", "Run command or app…", "Run")
+        case .window:  return ("macwindow", "Search windows…", "Windows")
+        case .later:   return ("tray.full", "Search what you saved, or type a note to save…", "Later")
         }
     }
-    var label: String {
-        switch self {
-        case .command: return "Run"
-        case .window:  return "Windows"
-        case .later:   return "Later"
-        }
-    }
-    var glyph: String {
-        switch self {
-        case .command: return "command"
-        case .window:  return "macwindow"
-        case .later:   return "tray.full"
-        }
-    }
-    /// The next of `modes` (the ones available now) after this one.
-    func next(among modes: [LauncherMode]) -> LauncherMode { step(1, among: modes) }
-    func prev(among modes: [LauncherMode]) -> LauncherMode { step(-1, among: modes) }
-    private func step(_ by: Int, among modes: [LauncherMode]) -> LauncherMode {
+
+    /// The adjacent mode among `modes` (the ones available now).
+    func step(forward: Bool, among modes: [LauncherMode]) -> LauncherMode {
         guard let i = modes.firstIndex(of: self) else { return modes.first ?? self }
-        return modes[(i + by + modes.count) % modes.count]
+        return modes[(i + (forward ? 1 : -1) + modes.count) % modes.count]
     }
 }
 
@@ -55,12 +48,31 @@ enum LauncherPage: Equatable {
     case summaries
     case laterBead(BeadID, returnQuery: String)
 
+    struct Search: Equatable {
+        let mode: LauncherMode
+        let query: String
+    }
+
+    struct Finished: Equatable {
+        let question: WindowQuestion?
+        let elapsed: Int
+    }
+
+    enum ToggleOutcome: Equatable {
+        case show(LauncherMode, typing: String)
+        case cancel
+    }
+
+    static let defaultEngine = Ask.Engine.allCases[0]
+
     var isQuestion: Bool {
         switch self {
         case .indexing, .asking, .answered, .summaries: return true
         case .browsing, .timerPrompt, .laterBead: return false
         }
     }
+
+    var acceptsTyping: Bool { self == .browsing || self == .timerPrompt }
 
     var started: Date? {
         switch self {
@@ -69,10 +81,54 @@ enum LauncherPage: Equatable {
         }
     }
 
+    /// The search to restore on Escape. No parent means close the panel.
+    func parent(mode: LauncherMode, query: String) -> Search? {
+        switch self {
+        case .browsing: return nil
+        case .timerPrompt: return Search(mode: mode, query: "")
+        case .indexing, .asking, .answered, .summaries: return Search(mode: mode, query: query)
+        case .laterBead(_, let saved): return Search(mode: .later, query: saved)
+        }
+    }
+
+    /// Decide what a global toggle command does from the current panel state.
+    func toggle(_ command: String, isOpen: Bool, mode: LauncherMode, query: String) -> ToggleOutcome {
+        if command == "new-window" {
+            if isOpen, self == .browsing, mode == .command {
+                return query.hasPrefix("!") ? .cancel : .show(.command, typing: "!" + query)
+            }
+            return .show(.command, typing: "!")
+        }
+        let target: LauncherMode = switch command {
+        case "window": .window
+        case "later": .later
+        default: .command
+        }
+        return isOpen && (self != .browsing || target == mode) ? .cancel : .show(target, typing: "")
+    }
+
     mutating func passEnded(forced: Bool) -> AfterIndex? {
         guard forced, case .indexing(let next, _) = self else { return nil }
         self = .browsing
         return next
+    }
+
+    mutating func route(to engine: Ask.Engine) -> Bool {
+        guard case .asking(let question, _, let start) = self else { return false }
+        self = .asking(question, engine: engine, started: start)
+        return true
+    }
+
+    func timedOut(at now: Date, deadline: TimeInterval) -> Bool {
+        started.map { now.timeIntervalSince($0) >= deadline } ?? false
+    }
+
+    mutating func finish(at now: Date) -> Finished? {
+        guard let start = started else { return nil }
+        let question: WindowQuestion?
+        if case .asking(let current, _, _) = self { question = current } else { question = nil }
+        self = .answered
+        return Finished(question: question, elapsed: Int(now.timeIntervalSince(start)))
     }
 
     func heading(mode: LauncherMode) -> (glyph: String, placeholder: String, label: String) {
@@ -80,8 +136,8 @@ enum LauncherPage: Equatable {
         case .timerPrompt: return ("timer", "Minutes — e.g. 15 check on agents", "Timer")
         case .indexing, .asking: return ("sparkles", "where is …", "Asking")
         case .answered, .summaries: return ("sparkles", "where is …", "Where is")
-        case .laterBead: return (LauncherMode.later.glyph, "Type to search the inbox", LauncherMode.later.label)
-        case .browsing: return (mode.glyph, mode.placeholder, mode.label)
+        case .laterBead: return (LauncherMode.later.heading.glyph, "Type to search the inbox", LauncherMode.later.heading.label)
+        case .browsing: return mode.heading
         }
     }
 
@@ -93,7 +149,7 @@ enum LauncherPage: Equatable {
         case .indexing(_, let start), .asking(_, _, let start):
             let engine: Ask.Engine
             if case .asking(_, let current, _) = self { engine = current }
-            else { engine = Ask.Engine.allCases[0] }
+            else { engine = Self.defaultEngine }
             let seconds = Int(now.timeIntervalSince(start))
             return "asking \(engine.model) at \(engine.effort) effort · \(seconds) s · esc cancel"
         case .answered, .summaries: return "↩ select · esc back"
@@ -102,7 +158,8 @@ enum LauncherPage: Equatable {
             let ocr = mode == .window && screenDenied
                 ? " · ⚠ screen index: grant Screen Recording to MCMonadCore.app" : ""
             let bang = mode == .command ? " · !app new window" : ""
-            return "⇥ \(mode.next(among: availableModes).label) · ↩ select\(bang)\(voice) · esc cancel\(ocr)"
+            let nextLabel = mode.step(forward: true, among: availableModes).heading.label
+            return "⇥ \(nextLabel) · ↩ select\(bang)\(voice) · esc cancel\(ocr)"
         }
     }
 }

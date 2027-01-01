@@ -42,22 +42,28 @@ final class LauncherResults {
         let previous = preservingSelection ? table.selectedRow : -1
         selection = LauncherSelection(rows: rows)
         table.reloadData()
-        guard let row = selection.preferred(keeping: previous) else { return }
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        if let row = selection.preferred(keeping: previous) { select(row) }
     }
 
     func move(_ direction: LauncherSelection.Direction) {
-        guard let next = selection.move(from: table.selectedRow, direction) else { return }
-        table.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
-        table.scrollRowToVisible(next)
+        if let next = selection.move(from: table.selectedRow, direction) {
+            select(next, scrolling: true)
+        }
+    }
+
+    private func select(_ row: Int, scrolling: Bool = false) {
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        if scrolling { table.scrollRowToVisible(row) }
     }
 
     static let rowHeight: CGFloat = 34
+    private static let iconSize: CGFloat = 22
     /// Width the row text wraps in: panel minus insets, icon, gap, scroller.
-    private static let rowTextWidth: CGFloat = LauncherPanel.panelWidth - 2 * rowInset - 22 - 10 - 14
+    private static let rowTextWidth: CGFloat = LauncherPanel.panelWidth - 2 * rowInset - iconSize - 10 - 14
     private static let rowPadding: CGFloat = 14
     private static let rowInset = LauncherPanel.rowInset
     private static let cellId = NSUserInterfaceItemIdentifier("spotlightRow")
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
 
     func cell(in tableView: NSTableView, row: Int) -> NSView? {
         guard selection.rows.indices.contains(row) else { return nil }
@@ -102,28 +108,13 @@ final class LauncherResults {
         NSLayoutConstraint.activate([
             iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: rowInset),
             iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            iv.widthAnchor.constraint(equalToConstant: 22),
-            iv.heightAnchor.constraint(equalToConstant: 22),
+            iv.widthAnchor.constraint(equalToConstant: iconSize),
+            iv.heightAnchor.constraint(equalToConstant: iconSize),
             tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 10),
             tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -rowInset),
             tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
         return cell
-    }
-
-    /// Kagi-style: the matched words bold and orange inside a dimmer line.
-    private static func highlighted(_ text: String, ranges: [NSRange]) -> NSAttributedString {
-        let s = NSMutableAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5),
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        for r in ranges where r.location >= 0 && NSMaxRange(r) <= s.length {
-            s.addAttributes([
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
-                .foregroundColor: NSColor.systemOrange,
-            ], range: r)
-        }
-        return s
     }
 
     private static let rowParagraph: NSParagraphStyle = {
@@ -133,60 +124,59 @@ final class LauncherResults {
         return p
     }()
 
+    /// Title plus Kagi-style detail line with matched words bold and orange.
     private static func rowText(_ item: LauncherRow) -> NSAttributedString {
         let s = NSMutableAttributedString(string: item.title, attributes: [
             .font: NSFont.systemFont(ofSize: 14),
             .foregroundColor: NSColor.labelColor,
         ])
         if let sub = item.detail {
-            s.append(NSAttributedString(string: "\n"))
-            s.append(highlighted(sub.text, ranges: sub.ranges))
+            let base = s.length + 1
+            s.append(NSAttributedString(string: "\n" + sub.text, attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+            let subLength = (sub.text as NSString).length
+            for r in sub.ranges where r.location >= 0 && NSMaxRange(r) <= subLength {
+                s.addAttributes([
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
+                    .foregroundColor: NSColor.systemOrange,
+                ], range: NSRange(location: base + r.location, length: r.length))
+            }
         }
         s.addAttribute(.paragraphStyle, value: rowParagraph, range: NSRange(location: 0, length: s.length))
         return s
     }
 
-    /// Icon caches.
-    private var appIconCache: [String: NSImage] = [:]
-    private var pidIconCache: [pid_t: NSImage] = [:]
-
-    private func appIcon(for app: AppIndex.AppEntry) -> NSImage {
-        let path = app.url.path
-        if let cached = appIconCache[path] { return cached }
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        icon.size = NSSize(width: 22, height: 22)
-        appIconCache[path] = icon
-        return icon
+    private enum Icon: Hashable {
+        case file(String), app(pid_t), symbol(String)
     }
 
-    private func windowIcon(pid: Int32) -> NSImage? {
-        if let cached = pidIconCache[pid] { return cached }
-        guard let icon = NSRunningApplication(processIdentifier: pid)?.icon else { return nil }
-        icon.size = NSSize(width: 22, height: 22)
-        pidIconCache[pid] = icon
-        return icon
-    }
-
-    private func symbolIcon(_ name: String) -> NSImage? {
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
-        img?.size = NSSize(width: 22, height: 22)
-        return img
-    }
+    private var iconCache: [Icon: NSImage] = [:]
 
     private func icon(for item: LauncherRow) -> NSImage? {
-        switch item.action {
-        case .launchApp(let app):       return appIcon(for: app)
-        case .newWindow(let app):       return appIcon(for: app)
-        case .focusWindow(_, let pid):  return windowIcon(pid: pid)
-        case .timer:                    return symbolIcon("timer")
-        case .screenshot:               return symbolIcon("camera")
-        case .whereIs, .whatsUp:        return symbolIcon("sparkles")
-        case .viewWorkspace:            return symbolIcon("rectangle.3.group")
-        case .setScreenRole:            return symbolIcon("display.2")
-        case .later(_, let symbol):     return symbolIcon(symbol)
-        case .startAwake, .stopAwake:   return symbolIcon("cup.and.saucer")
-        case .hint:                     return symbolIcon("info.circle")
+        let key: Icon = switch item.action {
+        case .launchApp(let app), .newWindow(let app): .file(app.url.path)
+        case .focusWindow(_, let pid): .app(pid)
+        case .timer: .symbol("timer")
+        case .screenshot: .symbol("camera")
+        case .whereIs, .whatsUp: .symbol("sparkles")
+        case .viewWorkspace: .symbol("rectangle.3.group")
+        case .setScreenRole: .symbol("display.2")
+        case .later(_, let symbol): .symbol(symbol)
+        case .startAwake, .stopAwake: .symbol("cup.and.saucer")
+        case .hint: .symbol("info.circle")
         }
+        if let cached = iconCache[key] { return cached }
+        let image: NSImage? = switch key {
+        case .file(let path): NSWorkspace.shared.icon(forFile: path)
+        case .app(let pid): NSRunningApplication(processIdentifier: pid)?.icon
+        case .symbol(let name):
+            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(Self.symbolConfig)
+        }
+        image?.size = NSSize(width: Self.iconSize, height: Self.iconSize)
+        iconCache[key] = image
+        return image
     }
 }

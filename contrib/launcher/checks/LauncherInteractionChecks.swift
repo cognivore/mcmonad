@@ -215,4 +215,97 @@ enum LauncherInteractionChecks {
         }
         #expect(timer.minutes == 5)
     }
+
+    @Test static func toggleAndModeSequencing() throws {
+        let off = LauncherMode.available(laterEnabled: false)
+        let on = LauncherMode.available(laterEnabled: true)
+        #expect(off == [.command, .window])
+        #expect(on == [.command, .window, .later])
+        #expect(LauncherMode.later.resolved(laterEnabled: false) == .command)
+        #expect(LauncherMode.later.resolved(laterEnabled: true) == .later)
+        #expect(LauncherMode.window.step(forward: true, among: off) == .command)
+        #expect(LauncherMode.command.step(forward: false, among: off) == .window)
+        #expect(LauncherMode.command.step(forward: false, among: on) == .later)
+        #expect(LauncherMode.later.step(forward: true, among: on) == .command)
+
+        let browsing = LauncherPage.browsing
+        #expect(browsing.toggle("command", isOpen: false, mode: .window, query: "") == .show(.command, typing: ""))
+        #expect(browsing.toggle("window", isOpen: false, mode: .command, query: "") == .show(.window, typing: ""))
+        #expect(browsing.toggle("later", isOpen: false, mode: .command, query: "") == .show(.later, typing: ""))
+        #expect(browsing.toggle("new-window", isOpen: false, mode: .command, query: "chr") == .show(.command, typing: "!"))
+
+        #expect(browsing.toggle("command", isOpen: true, mode: .command, query: "chr") == .cancel)
+        #expect(browsing.toggle("window", isOpen: true, mode: .command, query: "chr") == .show(.window, typing: ""))
+        #expect(browsing.toggle("new-window", isOpen: true, mode: .command, query: "chr") == .show(.command, typing: "!chr"))
+        #expect(browsing.toggle("new-window", isOpen: true, mode: .command, query: "!chr") == .cancel)
+        #expect(browsing.toggle("new-window", isOpen: true, mode: .window, query: "chr") == .show(.command, typing: "!"))
+
+        let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
+        let subpages: [LauncherPage] = [.timerPrompt, .answered, .summaries, .laterBead(id, returnQuery: "q")]
+        for page in subpages {
+            #expect(page.toggle("window", isOpen: true, mode: .command, query: "x") == .cancel)
+            #expect(page.toggle("new-window", isOpen: true, mode: .command, query: "x") == .show(.command, typing: "!"))
+        }
+    }
+
+    @Test static func pageEscapeTypingAndQuestionLifecycle() throws {
+        let t0 = Date(timeIntervalSinceReferenceDate: 100)
+        let query = try #require(WhereIsQuery("where is invoice"))
+        let question = WindowQuestion(query, snapshot: nil, closedWindows: [])
+        let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
+        let indexing = LauncherPage.indexing(.whatsUp(MonitoringBurst(now: { .now })), started: t0)
+        let asking = LauncherPage.asking(question, engine: .codex, started: t0)
+
+        #expect(LauncherPage.browsing.parent(mode: .command, query: "") == nil)
+        #expect(LauncherPage.timerPrompt.parent(mode: .window, query: "20") == .init(mode: .window, query: ""))
+        for qPage in [indexing, asking, .answered, .summaries] {
+            #expect(qPage.parent(mode: .window, query: "work") == .init(mode: .window, query: "work"))
+            #expect(!qPage.acceptsTyping)
+        }
+        #expect(LauncherPage.laterBead(id, returnQuery: "Stargaze").parent(mode: .later, query: "")
+            == .init(mode: .later, query: "Stargaze"))
+        #expect(!LauncherPage.laterBead(id, returnQuery: "").acceptsTyping)
+        #expect(LauncherPage.browsing.acceptsTyping && LauncherPage.timerPrompt.acceptsTyping)
+
+        // Route switches from Codex to Claude, respects deadline, and finishes once.
+        var active = asking
+        #expect(!active.timedOut(at: t0.addingTimeInterval(119), deadline: 120))
+        #expect(active.timedOut(at: t0.addingTimeInterval(120), deadline: 120))
+        let routed = active.route(to: .claude)
+        #expect(routed)
+        #expect(active == .asking(question, engine: .claude, started: t0))
+        let routedHint = active.hint(mode: .command, availableModes: [.command, .window],
+                                     voiceDenied: true, listening: false, screenDenied: false,
+                                     now: t0.addingTimeInterval(12))
+        #expect(routedHint.contains(Ask.Engine.claude.model) && routedHint.contains("12 s"))
+        let completion = active.finish(at: t0.addingTimeInterval(15))
+        let done = try #require(completion)
+        #expect(done.question == question && done.elapsed == 15)
+        #expect(active == .answered)
+        let stale = active.finish(at: t0.addingTimeInterval(16))
+        let rerouted = active.route(to: .codex)
+        #expect(stale == nil && !rerouted)
+
+        // Forced indexing ignores route updates and retires cleanly on timeout.
+        var reindexing = indexing
+        let didSwitch = reindexing.route(to: .claude)
+        #expect(!didSwitch)
+        #expect(reindexing.timedOut(at: t0.addingTimeInterval(120), deadline: 120))
+        let timeout = reindexing.finish(at: t0.addingTimeInterval(120))
+        let timedOut = try #require(timeout)
+        #expect(timedOut.question == nil && timedOut.elapsed == 120)
+        #expect(reindexing == .answered)
+        let lateEnd = reindexing.passEnded(forced: true)
+        #expect(lateEnd == nil)
+
+        // Permission waiting flag tracks only an active audio request.
+        var permission = VoicePermission.unknown
+        #expect(!permission.isWaiting)
+        _ = permission.request(listen: false)
+        #expect(!permission.isWaiting)
+        _ = permission.request(listen: true)
+        #expect(permission.isWaiting)
+        permission.stop()
+        #expect(!permission.isWaiting)
+    }
 }

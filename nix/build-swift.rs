@@ -47,6 +47,12 @@ fn run() -> Result<(), Failure> {
     let work = env::current_dir().map_err(|e| Failure::File("locate the build directory", e))?;
     let scratch = work.join(".build");
     let report = work.join("checks.xml");
+    // Respect the builder's allocation. With zero or no setting SwiftPM
+    // remains free to choose its own degree of parallelism.
+    let jobs = env::var_os("NIX_BUILD_CORES").map(|value| {
+        value.to_str().and_then(|s| s.parse::<u32>().ok())
+            .ok_or(Failure::Setup("NIX_BUILD_CORES must be an unsigned integer for SwiftPM."))
+    }).transpose()?.unwrap_or(0);
     let swift = |task: &'static str, options: &[&str]| {
         let mut cmd = Command::new("/usr/bin/swift");
         cmd.current_dir(source)
@@ -63,6 +69,9 @@ fn run() -> Result<(), Failure> {
             .arg("--security-path")
             .arg(work.join("security"))
             .args(options);
+        if jobs > 0 {
+            cmd.arg("--jobs").arg(jobs.to_string());
+        }
         if task == "test" {
             cmd.arg("--xunit-output").arg(&report);
         }
@@ -130,6 +139,7 @@ fn run() -> Result<(), Failure> {
         "MenuChecks",
         "QueryChecks",
         "SearchChecks",
+        "TimerChecks",
     ] {
         if (desktop || suite == "ServerChecks") && !xml.contains(&format!("classname=\"{suite}.")) {
             return Err(Failure::MissingSuite(suite));

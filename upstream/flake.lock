@@ -362,11 +362,11 @@
     "sway": {
       "flake": false,
       "locked": {
-        "lastModified": 1798820447,
-        "narHash": "sha256-4kTJBcBaC/g3suOrVFJwXLtBAFcKWmRxnenlaTda8FE=",
+        "lastModified": 1798834510,
+        "narHash": "sha256-toGxGnaF2xVNP8kUayGpkEUOfeyoaevePOUrJABj4SI=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-sway",
-        "rev": "857fcd52ded893cae433b71e69ec356b98773821",
+        "rev": "d9d39cb59f7ca49daefb7d10a9be8cecfbe40259",
         "type": "github"
       },
       "original": {

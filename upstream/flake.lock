@@ -74,11 +74,11 @@
     "i3": {
       "flake": false,
       "locked": {
-        "lastModified": 1798820447,
-        "narHash": "sha256-bCv60eTmCOtRhe6DhOfwLFqgjp0w0SDsU2zdnF9l4vM=",
+        "lastModified": 1798835437,
+        "narHash": "sha256-kwgmoYLJEdR4SXksXZqEtNnwoJ3FNeoCSy7h+n/av5g=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-i3",
-        "rev": "3731fdae6bb926520a2149321f8d29ba4c4fd192",
+        "rev": "6dad74fbfeb78e286e9c70a3bd9156bbe0c5134e",
         "type": "github"
       },
       "original": {

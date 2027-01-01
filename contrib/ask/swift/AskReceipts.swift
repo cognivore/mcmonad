@@ -49,29 +49,20 @@ extension Ask {
 
     /// Tokens one call used, as the CLI's result line counts them.
     struct Usage: Equatable, Sendable {
-        var input = 0
-        var output = 0
-        var cacheRead = 0
-        var cacheWrite = 0
+        // Four 32-bit counters per attempt, two attempts per receipt and
+        // at most 500 receipts fit in a 64-bit menu total.
+        let input, output, cacheRead, cacheWrite: UInt32
 
-        var total: Int { input + output + cacheRead + cacheWrite }
+        var total: Int { Int(input) + Int(output) + Int(cacheRead) + Int(cacheWrite) }
 
-        /// From a `usage` object; nil when there is none or it has no
-        /// input and output counts.
-        init?(_ object: Any?) {
-            guard let o = object as? [String: Any],
-                  let input = o["input_tokens"] as? Int, let output = o["output_tokens"] as? Int else { return nil }
-            self.input = input
-            self.output = output
-            cacheRead = o["cache_read_input_tokens"] as? Int ?? 0
-            cacheWrite = o["cache_creation_input_tokens"] as? Int ?? 0
-        }
-
-        init(input: Int, output: Int, cacheRead: Int = 0, cacheWrite: Int = 0) {
-            self.input = input
-            self.output = output
-            self.cacheRead = cacheRead
-            self.cacheWrite = cacheWrite
+        static func read(_ obj: Fields, for engine: Engine) -> Usage? {
+            let codex = engine == .codex
+            guard let input = obj.count(.input_tokens), let output = obj.count(.output_tokens),
+                  let read = obj.count(codex ? .cached_input_tokens : .cache_read_input_tokens, default: 0),
+                  let write = obj.count(codex ? .cache_write_input_tokens : .cache_creation_input_tokens, default: 0),
+                  !codex || read <= input else { return nil }
+            // Only Codex includes cached input in its input count.
+            return Usage(input: codex ? input - read : input, output: output, cacheRead: read, cacheWrite: write)
         }
     }
 
@@ -79,21 +70,25 @@ extension Ask {
     struct Facts: Equatable, Sendable {
         /// A short reason from a closed vocabulary: the CLI's result
         /// subtype, "exit-3", "no-cli"… Never words from the call.
-        var detail: String?
-        var usage: Usage?
-        var turns: Int?
+        let detail: String?
+        let usage: Usage?
+        let turns: UInt32?
 
-        init(detail: String? = nil, usage: Usage? = nil, turns: Int? = nil) {
+        init(detail: String? = nil, usage: Usage? = nil, turns: UInt32? = nil) {
             self.detail = detail.flatMap(Facts.token)
             self.usage = usage
             self.turns = turns
         }
 
-        /// The facts of a stream-json result line; nil for any other line.
-        static func ofResultLine(_ line: String) -> Facts? {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                  obj["type"] as? String == "result" else { return nil }
-            return Facts(detail: obj["subtype"] as? String, usage: Usage(obj["usage"]), turns: obj["num_turns"] as? Int)
+        static func result(_ engine: Engine, _ type: String, _ obj: Fields) -> Facts? {
+            func usage() -> Usage? { obj.object(.usage).flatMap { Usage.read($0, for: engine) } }
+            switch (engine, type) {
+            case (.claude, "result"):
+                return Facts(detail: obj[.subtype], usage: usage(), turns: obj.count(.num_turns))
+            case (.codex, "turn.completed"): return Facts(detail: "completed", usage: usage())
+            case (.codex, "turn.failed"): return Facts(detail: "turn-failed")
+            default: return nil
+            }
         }
 
         /// `s` when it is a token of the closed vocabularies above (lower

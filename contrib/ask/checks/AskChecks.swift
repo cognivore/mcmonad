@@ -7,6 +7,14 @@
 import Foundation
 import Testing
 
+private extension WhereIs {
+    static func parseLine(_ line: String, known: Set<UInt32>) -> Ask.StreamItem {
+        let request = Ask.Request(scope: .whereIs(known), prompt: "")
+        var reader = request.reader(for: .claude)
+        return reader.read(line).item
+    }
+}
+
 enum AskChecks {
     // MARK: WhereIs
 
@@ -58,9 +66,8 @@ enum AskChecks {
         precondition(prompt.hasPrefix("Where is: the deploy\n\nManifold:\n{\"current_workspace\":\"3\""), prompt)
         precondition(prompt.contains("\"on_screen\":true"))
         let request = WhereIs.request(for: m)
-        let claude = WhereIs.claudeArguments
-        precondition(request.prompt == prompt && request.kind == .whereIs
-                     && claude == Ask.arguments(schema: request.schema, systemPrompt: request.systemPrompt))
+        let claude = Ask.arguments(for: request)
+        precondition(request.prompt == prompt && request.contract.kind == .whereIs && claude.contains(WhereIs.schemaJSON))
         for flag in ["--no-session-persistence", "--json-schema", "--strict-mcp-config", "--setting-sources"] {
             precondition(claude.contains(flag), flag)
         }
@@ -75,7 +82,7 @@ enum AskChecks {
         precondition(WhereIs.systemPrompt.contains("snippets") && WhereIs.systemPrompt.contains("Reconstruct"))
         // Codex first, Claude when Codex gives no usable answer.
         precondition(Ask.Engine.allCases == [.codex, .claude])
-        precondition(Ask.Engine.codex.model == "gpt-6-astra" && Ask.Engine.codex.effort == "medium" && Ask.Engine.codex.provider == "OpenAI")
+        precondition(Ask.Engine.codex.model == "gpt-6-astra" && Ask.Engine.codex.effort == "medium")
         precondition(Ask.candidates(.claude, home: "/h", user: "u", path: "/usr/bin:/opt/homebrew/bin")
                      == ["/h/.local/bin/claude", "/h/.nix-profile/bin/claude", "/etc/profiles/per-user/u/bin/claude",
                          "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"])
@@ -113,7 +120,8 @@ enum AskChecks {
         let windows = ((decoded["workspaces"] as! [[String: Any]])[0]["windows"] as! [[String: Any]])
         precondition(windows[1]["title"] as? String == "mail@example.com", "the escape is JSON's own")
         let request = WhereIs.request(for: m)
-        let answered = request.parseLine(#"{"type":"result","is_error":false,"structured_output":{"matches":[{"id":40,"reason":"closed pdf"},{"id":7,"reason":"build"},{"id":99,"reason":"?"}]}}"#)
+        var reader = request.reader(for: .claude)
+        let answered = reader.read(#"{"type":"result","is_error":false,"structured_output":{"matches":[{"id":40,"reason":"closed pdf"},{"id":7,"reason":"build"},{"id":99,"reason":"?"}]}}"#).item
         precondition(answered == .final(.answered(.windows(matches: [.init(windowId: 40, reason: "closed pdf"),
                                                                      .init(windowId: 7, reason: "build")],
                                                            droppedUnknownIds: 1))))
@@ -125,15 +133,20 @@ enum AskChecks {
     @Test static func checkClaudeAccess() {
         func parse(_ json: String) -> Result<ClaudeAccess.Settings, ClaudeAccess.Problem> { ClaudeAccess.parse(Data(json.utf8)) }
         precondition(parse("{}") == .success(ClaudeAccess.Settings()))
+        precondition(parse(#"{"codex":{},"sdk":{},"retention":{}}"#) == .success(ClaudeAccess.Settings()))
         precondition(parse(#"{"sdk":{"cli":"/x/claude","oauthTokenCommand":["rageveil","show","a/b"]}}"#)
                      == .success(ClaudeAccess.Settings(cli: "/x/claude", oauthToken: .command(["rageveil", "show", "a/b"]))))
         precondition(parse(#"{"sdk":{"oauthTokenFile":"~/.config/t"}}"#) == .success(ClaudeAccess.Settings(oauthToken: .file("~/.config/t"))))
         precondition(parse(#"{"codex":{"cli":"/x/codex"}}"#) == .success(ClaudeAccess.Settings(codexCLI: "/x/codex")))
+        precondition(parse(#"{"codex":{"apiKey":"sk-x"}}"#) == .failure(.init("unknown key \"codex.apiKey\"")))
         // There is no API route, so no place for a key.
         for bad in ["[]", #"{"apiKey":"sk-ant-x"}"#, #"{"api":{"keyFile":"~/.config/k"}}"#, #"{"sdk":{"key":"sk-ant-naked"}}"#,
+                    #"{"codex":null}"#, #"{"codex":{"cli":null}}"#, #"{"codex":{"cli":"~/bin/codex"}}"#,
                     #"{"codex":{"cli":"codex"}}"#, #"{"codex":{"apiKey":"sk-x"}}"#, #"{"codex":"/x/codex"}"#,
+                    #"{"sdk":{"oauthTokenCommand":null,"oauthTokenFile":"/k"}}"#,
                     #"{"sdk":{"oauthTokenCommand":["a"],"oauthTokenFile":"/k"}}"#, #"{"sdk":{"cli":"claude"}}"#,
-                    #"{"sdk":{"oauthTokenCommand":[]}}"#, #"{"sdk":{"oauthTokenFile":"relative"}}"#] {
+                    #"{"sdk":{"oauthTokenCommand":[]}}"#, #"{"sdk":{"oauthTokenCommand":[""]}}"#,
+                    #"{"sdk":{"oauthTokenFile":"relative"}}"#] {
             guard case .failure = parse(bad) else { preconditionFailure("accepted \(bad)") }
         }
         let token = String(repeating: "t", count: 40)
@@ -150,12 +163,19 @@ enum AskChecks {
                      && env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" && env["LANG"] == "en_GB.UTF-8" && env["USER"] == "u")
         precondition(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16000")
         precondition(env["PATH"]!.hasPrefix("/h/.local/bin:") && env["PATH"]!.hasSuffix(":/custom/bin"))
+        precondition(env["PATH"] == ClaudeAccess.searchPath(home: "/h", user: "u", inherited: "/custom/bin"))
         precondition(ClaudeAccess.cliEnvironment(inherited: [:], home: "/h", user: "u", token: nil)["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
         // The init line must show a locked-down session.
-        precondition(ClaudeAccess.lockedDown(["tools": ["StructuredOutput"], "mcp_servers": [], "permissionMode": "dontAsk"]) == nil)
-        precondition(ClaudeAccess.lockedDown(["tools": ["Bash"], "mcp_servers": [], "permissionMode": "dontAsk"]) != nil)
-        precondition(ClaudeAccess.lockedDown(["tools": [], "mcp_servers": [["name": "x"]], "permissionMode": "dontAsk"]) != nil)
-        precondition(ClaudeAccess.lockedDown(["tools": [], "mcp_servers": [], "permissionMode": "default"]) != nil)
+        for fragment in [#""tools":["Bash"],"mcp_servers":[],"permissionMode":"dontAsk""#,
+                         #""tools":[],"mcp_servers":[{"name":"x"}],"permissionMode":"dontAsk""#,
+                         #""tools":[],"mcp_servers":[],"permissionMode":"default""#,
+                         #""tools":[42],"permissionMode":"dontAsk""#,
+                         #""mcp_servers":"unreadable","permissionMode":"dontAsk""#] {
+            let message = #"{"type":"system","subtype":"init",\#(fragment)}"#
+            guard case .final(.failed) = WhereIs.parseLine(message, known: []) else {
+                preconditionFailure("An unverified session must be refused")
+            }
+        }
         let initLine = #"{"type":"system","subtype":"init","model":"m","tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}"#
         guard case .final(.failed) = WhereIs.parseLine(initLine, known: []) else { preconditionFailure("a session with tools was believed") }
         let goodInit = #"{"type":"system","subtype":"init","model":"m","tools":["StructuredOutput"],"mcp_servers":[],"permissionMode":"dontAsk","apiKeySource":"none"}"#
@@ -181,14 +201,14 @@ enum AskChecks {
         for setting in [#"history.persistence="none""#, #"web_search="disabled""#, "include_environment_context=false"] {
             precondition(after("--config").contains(setting), setting)
         }
-        // An allowlist: no API key, no other Codex home, no logging switches.
+        // An allowlist: no API key, no other Codex home, no logging switches, no Claude switches.
         let env = CodexAccess.environment(inherited: ["OPENAI_API_KEY": "sk-naked", "CODEX_HOME": "/elsewhere", "RUST_LOG": "trace",
-                                                      "PATH": "/custom/bin", "LANG": "en_GB.UTF-8"], home: "/h", user: "u")
+                                                      "PATH": "/custom/bin", "LANG": "en_GB.UTF-8", "TMPDIR": "/t"], home: "/h", user: "u")
         precondition(env["OPENAI_API_KEY"] == nil && env["CODEX_HOME"] == nil && env["RUST_LOG"] == nil)
-        precondition(env["HOME"] == "/h" && env["LANG"] == "en_GB.UTF-8" && env["PATH"]!.hasSuffix(":/custom/bin"))
+        precondition(env["CLAUDE_CODE_OAUTH_TOKEN"] == nil && env["DISABLE_AUTOUPDATER"] == nil && env["SSL_CERT_FILE"] == nil)
+        precondition(env["HOME"] == "/h" && env["LANG"] == "en_GB.UTF-8" && env["TMPDIR"] == "/t" && env["PATH"]!.hasSuffix(":/custom/bin"))
         // The stream: the turn's last agent message is the answer.
-        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "p",
-                                  answer: { WhereIs.answer(from: $0, known: [7]) })
+        let request = Ask.Request(scope: .whereIs([7]), prompt: "p")
         var reader = request.reader(for: .codex)
         func message(_ text: String) -> String {
             let quoted = String(data: try! JSONSerialization.data(withJSONObject: [text], options: []), encoding: .utf8)!.dropFirst().dropLast()
@@ -215,6 +235,12 @@ enum AskChecks {
         var prose = request.reader(for: .codex)
         _ = prose.read(message("I cannot."))
         guard case .final(.malformed) = prose.read(done).item else { preconditionFailure("prose was believed") }
+        var wrongShape = request.reader(for: .codex)
+        _ = wrongShape.read(message(#"{"workspaces":[]}"#))
+        guard case .final(.malformed) = wrongShape.read(done).item else { preconditionFailure("wrong JSON shape was believed") }
+        var emptyAnswer = request.reader(for: .codex)
+        _ = emptyAnswer.read(message(#"{"matches":[]}"#))
+        precondition(emptyAnswer.read(done).item == .final(.answered(.windows(matches: [], droppedUnknownIds: 0))))
         var empty = request.reader(for: .codex)
         guard case .final(.malformed) = empty.read(done).item else { preconditionFailure("an empty turn") }
         var failed = request.reader(for: .codex)
@@ -226,6 +252,41 @@ enum AskChecks {
         precondition(both == .failed("codex: exit 1\n\nclaude: no claude"), "\(both)")
         precondition(Ask.combined([(.codex, .unavailable("a")), (.claude, .unavailable("b"))]) == .unavailable("codex: a\n\nclaude: b"))
         precondition(Ask.combined([(.codex, .malformed("m"))]) == .malformed("m"))
+    }
+
+    @Test static func onlyExactWindowNumbersSelectMatches() {
+        for literal in ["true", "false", "null", "-1", "0.5", "1.5", "4294967296",
+                        "1.000000000000000001", "1.0000000000000001", "1e-500",
+                        "4294967295.0000001", "18446744073709551617", #""1""#] {
+            let frame = #"{"type":"result","structured_output":{"matches":[{"id":\#(literal),"reason":"first"},{"id":1,"reason":"actual"}]}}"#
+            let item = WhereIs.parseLine(frame, known: [0, 1, .max])
+            #expect(item == .final(.answered(.windows(matches: [.init(windowId: 1, reason: "actual")],
+                                                      droppedUnknownIds: 1))), "id=\(literal)")
+        }
+        for literal in ["1", "1.0", "1e0"] {
+            let frame = #"{"type":"result","structured_output":{"matches":[{"id":\#(literal),"reason":"ok"}]}}"#
+            #expect(WhereIs.parseLine(frame, known: [1]) == .final(.answered(
+                .windows(matches: [.init(windowId: 1, reason: "ok")], droppedUnknownIds: 0))))
+        }
+    }
+
+    @Test static func usageIsOptionalAndCannotAlterTheAnswer() {
+        let request = Ask.Request(scope: .whereIs([]), prompt: "")
+        let value = #"{"matches":[]}"#
+        for counts in [#""input_tokens":true,"output_tokens":1"#,
+                       #""input_tokens":-1,"output_tokens":1"#,
+                       #""input_tokens":9223372036854775807,"output_tokens":2"#,
+                       #""input_tokens":1,"output_tokens":1.5"#] {
+            var claude = request.reader(for: .claude)
+            let result = claude.read(#"{"type":"result","subtype":"success","structured_output":\#(value),"usage":{\#(counts)}}"#)
+            #expect(result.item == .final(.answered(.windows(matches: [], droppedUnknownIds: 0))))
+            #expect(result.facts == Ask.Facts(detail: "success"))
+        }
+        var codex = request.reader(for: .codex)
+        _ = codex.read(#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"matches\":[]}"}}"#)
+        let result = codex.read(#"{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":4,"output_tokens":1}}"#)
+        #expect(result.item == .final(.answered(.windows(matches: [], droppedUnknownIds: 0))))
+        #expect(result.facts == Ask.Facts(detail: "completed"))
     }
 
     @Test static func checkStream() {
@@ -249,8 +310,14 @@ enum AskChecks {
         precondition(WhereIs.parseLine(ok, known: known) == .final(.answered(.windows(
             matches: [.init(windowId: 7, reason: "title says deploy"), .init(windowId: 9, reason: "cats")],
             droppedUnknownIds: 4))))
+        // Booleans, fractions and UInt32 overflows are rejected even when 1/7 are known; UInt32.max is valid.
+        let strictIds = #"{"type":"result","is_error":false,"structured_output":{"matches":[{"id":true,"reason":"bool"},{"id":7.5,"reason":"float"},{"id":4294967296,"reason":"overflow"},{"id":4294967295,"reason":"max"}]}}"#
+        #expect(WhereIs.parseLine(strictIds, known: [1, 7, UInt32.max]) == .final(.answered(.windows(
+            matches: [.init(windowId: UInt32.max, reason: "max")], droppedUnknownIds: 3))))
         let empty = #"{"type":"result","is_error":false,"structured_output":{"matches":[]}}"#
         precondition(WhereIs.parseLine(empty, known: known) == .final(.answered(.windows(matches: [], droppedUnknownIds: 0))))
+        let missingMatches = #"{"type":"result","is_error":false,"result":"fallback","structured_output":{}}"#
+        precondition(WhereIs.parseLine(missingMatches, known: known) == .final(.malformed("fallback")))
         let failed = #"{"type":"result","is_error":true,"result":"Not logged in"}"#
         precondition(WhereIs.parseLine(failed, known: known) == .final(.failed("Not logged in")))
         let malformed = #"{"type":"result","is_error":false,"result":"plain prose"}"#

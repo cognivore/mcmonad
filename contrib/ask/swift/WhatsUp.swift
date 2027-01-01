@@ -39,39 +39,13 @@ package enum WhatsUp {
     {"type":"object","properties":{"workspaces":{"type":"array","items":{"type":"object","properties":{"tag":{"type":"string"},"summary":{"type":"string"},"reason":{"type":"string"}},"required":["tag","summary","reason"],"additionalProperties":false}}},"required":["workspaces"],"additionalProperties":false}
     """#
 
-    static let claudeArguments = Ask.arguments(schema: schemaJSON, systemPrompt: systemPrompt)
-
     package struct Summary: Equatable {
         let tag: String
         package let summary: String
         package let reason: String
     }
 
-    /// The model's `structured_output` as summaries of workspaces we have.
-    /// Tags outside the manifold, and repeats, are dropped and counted.
-    static func answer(from structured: [String: Any], knownTags: Set<String>) -> Ask.Answer? {
-        guard let raw = structured["workspaces"] as? [[String: Any]] else { return nil }
-        var summaries: [Summary] = []
-        var dropped = 0
-        var seen = Set<String>()
-        for w in raw {
-            guard let tag = w["tag"] as? String, let summary = w["summary"] as? String,
-                  let reason = w["reason"] as? String,
-                  knownTags.contains(tag), !seen.contains(tag)
-            else { dropped += 1; continue }
-            seen.insert(tag)
-            summaries.append(Summary(tag: tag, summary: summary, reason: reason))
-        }
-        return .workspaces(summaries: summaries, droppedUnknownTags: dropped)
-    }
-
-    static func parseLine(_ line: String, knownTags: Set<String>) -> Ask.StreamItem {
-        Ask.parseLine(line) { answer(from: $0, knownTags: knownTags) }
-    }
-
     static func request(for manifold: Ask.Manifold, during burst: MonitoringBurst) -> Ask.Request {
-        let tags = manifold.tags
-        return Ask.Request(scope: .whatsUp(burst), systemPrompt: systemPrompt, schema: schemaJSON, prompt: Ask.prompt(for: manifold),
-                           answer: { answer(from: $0, knownTags: tags) })
+        Ask.Request(scope: .whatsUp(manifold.tags, burst), prompt: Ask.prompt(for: manifold))
     }
 }

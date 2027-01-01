@@ -46,8 +46,7 @@ enum AskRunnerChecks {
             """)
         // Screen text in the prompt, the model's words in the answer, an
         // error's words on stderr: none of them may reach a log line.
-        let request = Ask.Request(scope: .whereIs, systemPrompt: "s", schema: WhereIs.schemaJSON, prompt: "SECRET-SCREEN-TEXT",
-                                  answer: { WhereIs.answer(from: $0, known: [7]) })
+        let request = Ask.Request(scope: .whereIs([7]), prompt: "SECRET-SCREEN-TEXT")
         let answered = Ask.Outcome.answered(.windows(matches: [.init(windowId: 7, reason: "SECRET-REASON")], droppedUnknownIds: 0))
         let token = String(repeating: "k", count: 40)
         var logged: [String] = []
@@ -67,7 +66,7 @@ enum AskRunnerChecks {
         let receipt = ledger.recent()[0]
         precondition(receipt.kind == .whereIs && receipt.end == .answered && receipt.named == 1 && receipt.dropped == 0)
         precondition(receipt.runs.count == 1 && receipt.runs[0].engine == .codex && receipt.runs[0].end == .answered)
-        precondition(receipt.runs[0].facts == Ask.Facts(detail: "completed", usage: Ask.Usage(input: 1000, output: 200, cacheRead: 300)),
+        precondition(receipt.runs[0].facts == Ask.Facts(detail: "completed", usage: Ask.Usage(input: 1000, output: 200, cacheRead: 300, cacheWrite: 0)),
                      "\(receipt.runs[0].facts)")
         precondition(logged.count == 1 && logged[0].hasPrefix("ASK: id=\(receipt.id) kind=where-is end=answered ")
                      && logged[0].contains(" run=codex:gpt-6-astra:medium:answered/completed,")
@@ -144,8 +143,7 @@ enum AskRunnerChecks {
         let now = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
         func recap() -> Ask.Request {
             let burst = MonitoringBurst(now: { now.withLock { $0 } })
-            return Ask.Request(scope: .whatsUp(burst), systemPrompt: "s", schema: WhatsUp.schemaJSON,
-                               prompt: "synthetic", answer: { _ in nil })
+            return Ask.Request(scope: .whatsUp([], burst), prompt: "synthetic")
         }
         let expiring = recap()
         let recorded = ledger.recent().first?.id
@@ -217,18 +215,22 @@ enum AskRunnerChecks {
     /// Receipts, the ledger and its retention, and the settings that name it.
     @Test @MainActor static func checkAskReceipts() {
         // Only the result line has facts; a detail that could carry words carries nothing.
-        precondition(Ask.Facts.ofResultLine(#"{"type":"assistant"}"#) == nil && Ask.Facts.ofResultLine("x") == nil)
-        let facts = Ask.Facts.ofResultLine(#"{"type":"result","subtype":"error_max_turns","num_turns":4,"usage":{"input_tokens":9,"output_tokens":1}}"#)
-        precondition(facts == Ask.Facts(detail: "error_max_turns", usage: Ask.Usage(input: 9, output: 1), turns: 4), "\(String(describing: facts))")
+        var reader = Ask.Request(scope: .whereIs([]), prompt: "")
+            .reader(for: .claude)
+        precondition(reader.read(#"{"type":"assistant"}"#).facts == nil && reader.read("x").facts == nil)
+        let facts = reader.read(#"{"type":"result","subtype":"error_max_turns","num_turns":4,"usage":{"input_tokens":9,"output_tokens":1}}"#).facts
+        precondition(facts == Ask.Facts(detail: "error_max_turns", usage: Ask.Usage(input: 9, output: 1, cacheRead: 0, cacheWrite: 0), turns: 4), "\(String(describing: facts))")
         precondition(Ask.Facts(detail: "Not logged in").detail == nil && Ask.Facts(detail: "http-529").detail == "http-529")
         precondition(Ask.Facts(detail: String(repeating: "a", count: 41)).detail == nil)
-        precondition(Ask.Usage(["input_tokens": 1]) == nil && Ask.Usage(nil) == nil)
+        for message in [#"{"type":"result","usage":{"input_tokens":1}}"#, #"{"type":"result"}"#] {
+            #expect(reader.read(message).facts == Ask.Facts())
+        }
         // A receipt closes with counts, and renders without words.
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         var r = Ask.Receipt(id: "abcd1234", kind: .whatsUp, started: t0)
         r.runs = [Ask.CLIRun(engine: .codex, seconds: 0.4, end: .failed, facts: Ask.Facts(detail: "exit-1")),
                   Ask.CLIRun(engine: .claude, seconds: 3.25, end: .answered,
-                             facts: Ask.Facts(detail: "success", usage: Ask.Usage(input: 1500, output: 100), turns: 2))]
+                             facts: Ask.Facts(detail: "success", usage: Ask.Usage(input: 1500, output: 100, cacheRead: 0, cacheWrite: 0), turns: 2))]
         r.close(.answered(.workspaces(summaries: [.init(tag: "3", summary: "SECRET", reason: "r")], droppedUnknownTags: 2)), at: t0.addingTimeInterval(3.5))
         precondition(r.end == .answered && r.named == 1 && r.dropped == 2 && r.tokens == 1600 && r.seconds == 3.5)
         precondition(r.logLine == "ASK: id=abcd1234 kind=whats-up end=answered seconds=3.5 named=1 dropped=2"

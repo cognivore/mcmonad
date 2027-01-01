@@ -34,14 +34,6 @@ package enum Ask {
             case .claude: return "low"
             }
         }
-
-        /// Who runs the model, as the consent names it.
-        var provider: String {
-            switch self {
-            case .codex: return "OpenAI"
-            case .claude: return "Anthropic"
-            }
-        }
     }
 
     /// The ceilings every Claude question runs under, as a laptop-pool
@@ -57,7 +49,7 @@ package enum Ask {
     /// SDK: no tools, no MCP server, no settings, nothing to ask, and no
     /// local session history. The prompt carries screen text; these flags do
     /// not control retention at the provider.
-    static func arguments(schema: String, systemPrompt: String) -> [String] {
+    static func arguments(for request: Request) -> [String] {
         [
             "-p",
             "--model", Engine.claude.model,
@@ -73,8 +65,8 @@ package enum Ask {
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",
-            "--json-schema", schema,
-            "--system-prompt", systemPrompt,
+            "--json-schema", request.contract.schema,
+            "--system-prompt", request.contract.systemPrompt,
         ]
     }
 
@@ -86,30 +78,26 @@ package enum Ask {
     /// goes on stdin.
     package struct Request: Sendable {
         enum Scope: Sendable {
-            case whereIs
-            case whatsUp(MonitoringBurst)
+            case whereIs(Set<UInt32>)
+            case whatsUp(Set<String>, MonitoringBurst)
         }
         let scope: Scope
-        var kind: Kind {
+        var contract: (kind: Kind, schema: String, systemPrompt: String) {
             switch scope {
-            case .whereIs: .whereIs
-            case .whatsUp: .whatsUp
+            case .whereIs: (.whereIs, WhereIs.schemaJSON, WhereIs.systemPrompt)
+            case .whatsUp: (.whatsUp, WhatsUp.schemaJSON, WhatsUp.systemPrompt)
             }
         }
         var permitsSend: Bool {
             switch scope {
             case .whereIs: true
-            case .whatsUp(let burst): burst.permitsSend
+            case .whatsUp(_, let burst): burst.permitsSend
             }
         }
-        let systemPrompt: String
-        let schema: String
         package let prompt: String
-        let answer: @Sendable ([String: Any]) -> Answer?
 
         /// A reader for one run of `engine` on this request.
-        func reader(for engine: Engine) -> Reader { Reader(engine: engine, answer: answer) }
-        func parseLine(_ line: String) -> StreamItem { Ask.parseLine(line, answer: answer) }
+        func reader(for engine: Engine) -> Reader { Reader(engine: engine, scope: scope) }
     }
 
     /// Where Codex reads a request's schema and system prompt from.
@@ -118,29 +106,81 @@ package enum Ask {
         let instructions: String
     }
 
-    /// Reads one run's stream, line by line, in order: what each line
-    /// means, and for the line that ends the run, what its receipt keeps.
+    enum Key: String, CodingKey {
+        case type, subtype, event, delta, partial_json, text, item, message, error
+        case model, status, apiKeySource, permissionMode, tools, mcp_servers, rate_limit_info
+        case result, structured_output, is_error, api_error_status, num_turns, usage
+        case input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens
+        case cache_read_input_tokens, cache_creation_input_tokens
+        case matches, id, reason, workspaces, tag, summary
+    }
+    typealias Fields = KeyedDecodingContainer<Key>
+
+    /// The last completed agent message belongs to this run alone.
     struct Reader {
         let engine: Engine
-        private let claudeAnswer: @Sendable ([String: Any]) -> Answer?
-        private var codex: CodexAccess.Stream
-
-        init(engine: Engine, answer: @escaping @Sendable ([String: Any]) -> Answer?) {
-            self.engine = engine
-            claudeAnswer = answer
-            codex = CodexAccess.Stream(answer: answer)
-        }
+        let scope: Request.Scope
+        fileprivate var lastMessage: String?
 
         mutating func read(_ line: String) -> (item: StreamItem, facts: Facts?) {
-            switch engine {
-            case .claude:
-                let item = Ask.parseLine(line, answer: claudeAnswer)
-                if case .final = item { return (item, Facts.ofResultLine(line)) }
-                return (item, nil)
-            case .codex:
-                let item = codex.read(line)
-                if case .final = item { return (item, Facts.ofCodexLine(line)) }
-                return (item, nil)
+            guard let event = try? JSONDecoder().decode(Event.self, from: Data(line.utf8), configuration: (self, line))
+            else { return (.ignore, nil) }
+            if engine == .codex, case .delta(let text) = event.item { lastMessage = text }
+            return (event.item, event.facts)
+        }
+    }
+
+    /// The transcript and its receipt consume the same event, including on failure.
+    private struct Event: DecodableWithConfiguration {
+        let item: StreamItem
+        let facts: Facts?
+
+        init(from decoder: Decoder, configuration: (Reader, String)) throws {
+            let (reader, line) = configuration
+            let obj = try decoder.container(keyedBy: Key.self)
+            let type = try obj.decode(String.self, forKey: .type)
+            switch reader.engine {
+            case .claude: item = claudeEvent(type, obj, line: line, scope: reader.scope)
+            case .codex: item = CodexAccess.event(type, obj, lastMessage: reader.lastMessage, scope: reader.scope)
+            }
+            facts = Facts.result(reader.engine, type, obj)
+        }
+    }
+
+    /// Each engine returns the same answer, embedded in a result or as its
+    /// last message. An invalid list is malformed. Within a list we retain
+    /// the first complete answer for each known window or workspace.
+    struct Reply: DecodableWithConfiguration {
+        let answer: Answer
+
+        init(from decoder: Decoder, configuration scope: Request.Scope) throws {
+            let obj = try decoder.container(keyedBy: Key.self)
+            func select<ID: Hashable, Hit>(
+                _ field: Key, known: Set<ID>, id: KeyPath<Hit, ID>, as result: ([Hit], Int) -> Answer,
+                parse: (Fields) -> Hit?
+            ) throws -> Answer {
+                var rows = try obj.nestedUnkeyedContainer(forKey: field)
+                var hits: [Hit] = []
+                var seen = Set<ID>()
+                while !rows.isAtEnd {
+                    let row = try rows.nestedContainer(keyedBy: Key.self)
+                    guard let hit = parse(row) else { continue }
+                    let key = hit[keyPath: id]
+                    if known.contains(key), seen.insert(key).inserted { hits.append(hit) }
+                }
+                return result(hits, rows.currentIndex - hits.count)
+            }
+            switch scope {
+            case .whereIs(let ids):
+                answer = try select(.matches, known: ids, id: \WhereIs.Match.windowId, as: Answer.windows) { row in
+                    guard let id = row.count(.id), let reason = row[.reason] else { return nil }
+                    return WhereIs.Match(windowId: id, reason: reason)
+                }
+            case .whatsUp(let tags, _):
+                answer = try select(.workspaces, known: tags, id: \WhatsUp.Summary.tag, as: Answer.workspaces) { row in
+                    guard let tag = row[.tag], let text = row[.summary], let reason = row[.reason] else { return nil }
+                    return WhatsUp.Summary(tag: tag, summary: text, reason: reason)
+                }
             }
         }
     }
@@ -372,53 +412,46 @@ package enum Ask {
         case ignore
     }
 
-    /// Parse one line of `--output-format stream-json`. `answer` turns the
-    /// result's `structured_output` object into an `Answer`, or nil when it
-    /// is not the contract.
-    static func parseLine(_ line: String, answer: ([String: Any]) -> Answer?) -> StreamItem {
-        guard let data = line.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let type = obj["type"] as? String
-        else { return .ignore }
+    private static func claudeEvent(
+        _ type: String, _ obj: Fields, line: String, scope: Request.Scope
+    ) -> StreamItem {
         switch type {
         case "stream_event":
-            guard let event = obj["event"] as? [String: Any],
-                  let eventType = event["type"] as? String
+            guard let event = obj.object(.event),
+                  let eventType = event[.type]
             else { return .note("stream_event") }
-            if eventType == "content_block_delta", let delta = event["delta"] as? [String: Any] {
-                if let text = delta["partial_json"] as? String { return .delta(text) }
-                if let text = delta["text"] as? String { return .delta(text) }
+            if eventType == "content_block_delta", let delta = event.object(.delta) {
+                if let text = delta[.partial_json] { return .delta(text) }
+                if let text = delta[.text] { return .delta(text) }
             }
             return .note(eventType)
         case "system":
-            let subtype = (obj["subtype"] as? String) ?? ""
+            let subtype = obj[.subtype] ?? ""
             if subtype == "init", let why = ClaudeAccess.lockedDown(obj) {
                 return .final(.failed("refused to use the answer: \(why)"))
             }
-            let model = (obj["model"] as? String).map { " model=\($0)" } ?? ""
-            let status = (obj["status"] as? String).map { " \($0)" } ?? ""
-            let source = (obj["apiKeySource"] as? String).map { " key=\($0)" } ?? ""
+            let model = obj[.model].map { " model=\($0)" } ?? ""
+            let status = obj[.status].map { " \($0)" } ?? ""
+            let source = obj[.apiKeySource].map { " key=\($0)" } ?? ""
             let text = "system \(subtype)\(model)\(status)\(source)"
             return subtype == "init" ? .session(text) : .note(text)
         case "rate_limit_event":
-            let status = ((obj["rate_limit_info"] as? [String: Any])?["status"] as? String)
-                ?? (obj["status"] as? String) ?? ""
+            let status = obj.object(.rate_limit_info)?[.status] ?? obj[.status] ?? ""
             return .note("rate_limit \(status)")
         case "assistant", "user":
             return .note("\(type) message")
         case "result":
-            if let limit = stoppedBy(obj["subtype"] as? String) { return .final(limit) }
-            if obj["is_error"] as? Bool == true {
-                let why = (obj["result"] as? String)
-                    ?? (obj["api_error_status"].map { "\($0)" })
+            if let limit = stoppedBy(obj[.subtype]) { return .final(limit) }
+            if obj.contains(.is_error), (try? obj.decode(Bool.self, forKey: .is_error)) != false {
+                let why = obj[.result]
+                    ?? obj[.api_error_status] ?? obj.count(.api_error_status).map(String.init)
                     ?? "error without a message"
                 return .final(.failed(why))
             }
-            if let structured = obj["structured_output"] as? [String: Any],
-               let parsed = answer(structured) {
-                return .final(.answered(parsed))
+            if let reply = try? obj.decode(Reply.self, forKey: .structured_output, configuration: scope) {
+                return .final(.answered(reply.answer))
             }
-            let shown = (obj["result"] as? String) ?? String(line.prefix(400))
+            let shown = obj[.result] ?? String(line.prefix(400))
             return .final(.malformed(shown))
         default:
             return .note(type)
@@ -435,5 +468,19 @@ package enum Ask {
         case "error_during_execution": return .failed("the session failed while running")
         case let other?: return .failed("the session ended as \(other)")
         }
+    }
+}
+
+extension KeyedDecodingContainer where Key == Ask.Key {
+    subscript(_ field: Key) -> String? { try? decode(String.self, forKey: field) }
+    func object(_ field: Key) -> Self? { try? nestedContainer(keyedBy: Key.self, forKey: field) }
+
+    /// Decode from the JSON number before any binary rounding can turn a
+    /// fraction into the ID of an existing window.
+    func count(_ field: Key, default fallback: UInt32? = nil) -> UInt32? {
+        guard contains(field) else { return fallback }
+        guard let n = try? decode(Decimal.self, forKey: field), n >= 0, n <= Decimal(UInt32.max) else { return nil }
+        let integer = NSDecimalNumber(decimal: n).uint32Value
+        return n == Decimal(integer) ? integer : nil
     }
 }

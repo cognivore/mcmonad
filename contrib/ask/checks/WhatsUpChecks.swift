@@ -15,15 +15,27 @@ enum WhatsUpChecks {
             precondition(!WhatsUp.matches(text), text)
         }
         precondition(WhatsUp.systemPrompt.contains("caveman"))
-        precondition(WhatsUp.claudeArguments.contains(WhatsUp.schemaJSON))
-        let tags: Set<String> = ["3", "o5"]
-        let ok = #"{"type":"result","is_error":false,"structured_output":{"workspaces":[{"tag":"3","summary":"Deploy work.","reason":"title 'deploy notes'"},{"tag":"3","summary":"dup","reason":"dup"},{"tag":"zz","summary":"invented","reason":"none"},{"tag":"o5","summary":"Cats.","reason":"title 'cat videos'"},{"tag":"o5"}]}}"#
-        precondition(WhatsUp.parseLine(ok, knownTags: tags) == .final(.answered(.workspaces(
+        let workspaces = ["3", "o5"].map { Ask.ManifoldWorkspace(tag: $0, onScreen: true, windows: []) }
+        let m = Ask.Manifold(question: "sup", currentWorkspace: nil, workspaces: workspaces)
+        let request = WhatsUp.request(for: m, during: MonitoringBurst(now: { .now }))
+        let arguments = Ask.arguments(for: request)
+        precondition(request.contract.kind == .whatsUp && arguments.contains(WhatsUp.schemaJSON))
+        precondition(arguments.contains(WhatsUp.systemPrompt) && !arguments.contains(request.prompt))
+        func parse(_ line: String) -> Ask.StreamItem {
+            var reader = request.reader(for: .claude)
+            return reader.read(line).item
+        }
+        let ok = #"{"type":"result","is_error":false,"structured_output":{"workspaces":[{"tag":"3","summary":"Deploy work.","reason":"title 'deploy notes'"},{"tag":"3","summary":"dup","reason":"dup"},{"tag":"zz","summary":"invented","reason":"none"},{"tag":"o5","summary":"Cats.","reason":"title 'cat videos'"},{"tag":"o5"},{"tag":3,"summary":"num","reason":"r"}]}}"#
+        precondition(parse(ok) == .final(.answered(.workspaces(
             summaries: [.init(tag: "3", summary: "Deploy work.", reason: "title 'deploy notes'"),
                         .init(tag: "o5", summary: "Cats.", reason: "title 'cat videos'")],
-            droppedUnknownTags: 3))))
+            droppedUnknownTags: 4))))
+        let empty = #"{"type":"result","is_error":false,"structured_output":{"workspaces":[]}}"#
+        precondition(parse(empty) == .final(.answered(.workspaces(summaries: [], droppedUnknownTags: 0))))
         let wrong = #"{"type":"result","is_error":false,"result":"x","structured_output":{"matches":[]}}"#
-        precondition(WhatsUp.parseLine(wrong, knownTags: tags) == .final(.malformed("x")))
+        precondition(parse(wrong) == .final(.malformed("x")))
+        let nonObject = #"{"type":"result","is_error":false,"result":"x","structured_output":{"workspaces":["3"]}}"#
+        precondition(parse(nonObject) == .final(.malformed("x")))
     }
 
     @Test @MainActor static func checkWhatsUpCache() {

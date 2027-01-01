@@ -97,7 +97,7 @@ package final class AskRunner: AskRunning {
         self.runID = runID
         finished = false
         let started = Date()
-        receipt = Ask.Receipt(id: String(runID.uuidString.prefix(8)).lowercased(), kind: request.kind, started: started)
+        receipt = Ask.Receipt(id: String(runID.uuidString.prefix(8)).lowercased(), kind: request.contract.kind, started: started)
         retention = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.deadline) { [weak self] in
             MainActor.assumeIsolated {
@@ -185,7 +185,7 @@ package final class AskRunner: AskRunning {
                 }
             }
             environment = ClaudeAccess.cliEnvironment(inherited: env, home: home, user: user, token: token)
-            arguments = Ask.arguments(schema: request.schema, systemPrompt: request.systemPrompt)
+            arguments = Ask.arguments(for: request)
         }
         guard self.runID == runID else { return nil }
         guard request.permitsSend else { cancel(); return nil }
@@ -205,10 +205,10 @@ package final class AskRunner: AskRunning {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mcmonad-ask-contract", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let schema = dir.appendingPathComponent("\(request.kind.rawValue).schema.json")
-            let instructions = dir.appendingPathComponent("\(request.kind.rawValue).instructions.md")
-            try Data(request.schema.utf8).write(to: schema, options: .atomic)
-            try Data(request.systemPrompt.utf8).write(to: instructions, options: .atomic)
+            let schema = dir.appendingPathComponent("\(request.contract.kind.rawValue).schema.json")
+            let instructions = dir.appendingPathComponent("\(request.contract.kind.rawValue).instructions.md")
+            try Data(request.contract.schema.utf8).write(to: schema, options: .atomic)
+            try Data(request.contract.systemPrompt.utf8).write(to: instructions, options: .atomic)
             return Ask.ContractFiles(schema: schema.path, instructions: instructions.path)
         } catch {
             return nil

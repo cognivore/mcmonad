@@ -66,45 +66,13 @@ package enum WhereIs {
     {"type":"object","properties":{"matches":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"],"additionalProperties":false}}},"required":["matches"],"additionalProperties":false}
     """#
 
-    static let claudeArguments = Ask.arguments(schema: schemaJSON, systemPrompt: systemPrompt)
-
     package struct Match: Equatable {
         package let windowId: UInt32
         package let reason: String
     }
 
-    /// The model's `structured_output` as windows we have. `known` is the
-    /// manifold's window ids; matches naming anything else are dropped and
-    /// counted rather than shown as windows we do not have.
-    static func answer(from structured: [String: Any], known: Set<UInt32>) -> Ask.Answer? {
-        guard let raw = structured["matches"] as? [[String: Any]] else { return nil }
-        var matches: [Match] = []
-        var dropped = 0
-        var seen = Set<UInt32>()
-        for m in raw {
-            guard let idNum = m["id"] as? NSNumber, let reason = m["reason"] as? String else {
-                dropped += 1
-                continue
-            }
-            let id64 = idNum.int64Value
-            guard id64 >= 0, id64 <= Int64(UInt32.max) else { dropped += 1; continue }
-            let id = UInt32(id64)
-            guard known.contains(id), !seen.contains(id) else { dropped += 1; continue }
-            seen.insert(id)
-            matches.append(Match(windowId: id, reason: reason))
-        }
-        return .windows(matches: matches, droppedUnknownIds: dropped)
-    }
-
-    static func parseLine(_ line: String, known: Set<UInt32>) -> Ask.StreamItem {
-        Ask.parseLine(line) { answer(from: $0, known: known) }
-    }
-
-    /// The question about `manifold`: its open and its closed windows are
-    /// the ids an answer may name.
     package static func request(for manifold: Ask.Manifold) -> Ask.Request {
         let known = manifold.windowIds.union(manifold.closedIds)
-        return Ask.Request(scope: .whereIs, systemPrompt: systemPrompt, schema: schemaJSON, prompt: Ask.prompt(for: manifold),
-                           answer: { answer(from: $0, known: known) })
+        return Ask.Request(scope: .whereIs(known), prompt: Ask.prompt(for: manifold))
     }
 }

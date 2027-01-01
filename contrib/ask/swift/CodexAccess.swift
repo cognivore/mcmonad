@@ -89,79 +89,42 @@ enum CodexAccess {
 
     /// Reads `codex exec --json` events in order. The structured answer is
     /// the turn's last agent message, believed when the turn completes.
-    struct Stream {
-        private let answer: @Sendable ([String: Any]) -> Ask.Answer?
-        private var lastMessage: String?
-
-        init(answer: @escaping @Sendable ([String: Any]) -> Ask.Answer?) {
-            self.answer = answer
-        }
-
-        mutating func read(_ line: String) -> Ask.StreamItem {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                  let type = obj["type"] as? String
-            else { return .ignore }
-            switch type {
-            case "thread.started":
-                return .session("codex thread started")
-            case "item.started", "item.updated", "item.completed":
-                guard let item = obj["item"] as? [String: Any], let itemType = item["type"] as? String else {
-                    return .note(type)
-                }
-                guard CodexAccess.quietItems.contains(itemType) else {
-                    return .final(.failed("refused to use the answer: the session used the tool item \(itemType)"))
-                }
-                guard type == "item.completed" else { return .ignore }
-                switch itemType {
-                case "agent_message":
-                    let text = item["text"] as? String ?? ""
-                    lastMessage = text
-                    return .delta(text)
-                case "error":
-                    let message = (item["message"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
-                    return .note("codex: \(message)")
-                default:
-                    return .note(itemType)
-                }
-            case "turn.completed":
-                guard let text = lastMessage else { return .final(.malformed("the turn ended without a message")) }
-                if let structured = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-                   let parsed = answer(structured) {
-                    return .final(.answered(parsed))
-                }
-                return .final(.malformed(String(text.prefix(400))))
-            case "turn.failed":
-                let why = ((obj["error"] as? [String: Any])?["message"] as? String) ?? "the turn failed"
-                return .final(.failed(why))
-            case "error":
-                return .note("codex error: " + ((obj["message"] as? String) ?? ""))
-            default:
+    static func event(
+        _ type: String, _ obj: Ask.Fields, lastMessage: String?, scope: Ask.Request.Scope
+    ) -> Ask.StreamItem {
+        switch type {
+        case "thread.started":
+            return .session("codex thread started")
+        case "item.started", "item.updated", "item.completed":
+            guard let item = obj.object(.item), let itemType = item[.type] else {
                 return .note(type)
             }
-        }
-    }
-}
-
-extension Ask.Facts {
-    /// The facts of a Codex turn's last event; nil for any other line.
-    /// Codex counts cached input inside `input_tokens`.
-    static func ofCodexLine(_ line: String) -> Ask.Facts? {
-        guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-              let type = obj["type"] as? String else { return nil }
-        switch type {
-        case "turn.completed":
-            var usage: Ask.Usage?
-            if let u = obj["usage"] as? [String: Any], let input = u["input_tokens"] as? Int,
-               let output = u["output_tokens"] as? Int {
-                let cached = u["cached_input_tokens"] as? Int ?? 0
-                usage = Ask.Usage(input: input - cached, output: output, cacheRead: cached,
-                                  cacheWrite: u["cache_write_input_tokens"] as? Int ?? 0)
+            guard CodexAccess.quietItems.contains(itemType) else {
+                return .final(.failed("refused to use the answer: the session used the tool item \(itemType)"))
             }
-            return Ask.Facts(detail: "completed", usage: usage)
+            guard type == "item.completed" else { return .ignore }
+            switch itemType {
+            case "agent_message":
+                return .delta(item[.text] ?? "")
+            case "error":
+                let message = (item[.message] ?? "").split(separator: "\n").first.map(String.init) ?? ""
+                return .note("codex: \(message)")
+            default:
+                return .note(itemType)
+            }
+        case "turn.completed":
+            guard let text = lastMessage else { return .final(.malformed("the turn ended without a message")) }
+            if let reply = try? JSONDecoder().decode(Ask.Reply.self, from: Data(text.utf8), configuration: scope) {
+                return .final(.answered(reply.answer))
+            }
+            return .final(.malformed(String(text.prefix(400))))
         case "turn.failed":
-            return Ask.Facts(detail: "turn-failed")
+            let why = obj.object(.error)?[.message] ?? "the turn failed"
+            return .final(.failed(why))
+        case "error":
+            return .note("codex error: " + (obj[.message] ?? ""))
         default:
-            return nil
+            return .note(type)
         }
     }
 }

@@ -187,12 +187,17 @@ enum ClaudeAccess {
 
     /// What the `init` line must say before an answer is believed: no tool
     /// but structured output, no MCP server, nothing asked.
-    static func lockedDown(_ initLine: [String: Any]) -> String? {
-        let tools = (initLine["tools"] as? [String]) ?? []
-        if let extra = tools.first(where: { $0 != "StructuredOutput" }) { return "the session has the tool \(extra)" }
-        if let mcp = initLine["mcp_servers"] as? [Any], !mcp.isEmpty { return "the session has \(mcp.count) MCP server(s)" }
-        guard initLine["permissionMode"] as? String == "dontAsk" else {
-            return "the session's permission mode is \(initLine["permissionMode"].map { "\($0)" } ?? "unstated")"
+    static func lockedDown(_ fields: Ask.Fields) -> String? {
+        if fields.contains(.tools) {
+            guard let tools = try? fields.decode([String].self, forKey: .tools) else { return "unreadable tool list" }
+            if let extra = tools.first(where: { $0 != "StructuredOutput" }) { return "the session has the tool \(extra)" }
+        }
+        if fields.contains(.mcp_servers) {
+            guard let servers = try? fields.nestedUnkeyedContainer(forKey: .mcp_servers) else { return "unreadable server list" }
+            if !servers.isAtEnd { return "the session has \(servers.count ?? 1) MCP server(s)" }
+        }
+        guard fields[.permissionMode] == "dontAsk" else {
+            return "the session's permission mode is \(fields[.permissionMode] ?? "unstated")"
         }
         return nil
     }

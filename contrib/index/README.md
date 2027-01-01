@@ -14,8 +14,8 @@ a vendored copy by default. On macOS, run this command from the root of
 this checkout to compile it with its host and run the Swift tests.
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input index "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-core --override-input index "path:$PWD"
 ```
 
 The corresponding directory in McMonad is
-https://github.com/cognivore/mcmonad/tree/elegance/contrib/index
+https://github.com/cognivore/mcmonad/tree/main/contrib/index

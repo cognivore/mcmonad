@@ -13,7 +13,7 @@ a vendored copy by default. On macOS, run this command from the root of
 this checkout to compile it with its host and run the Swift tests.
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input timer "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-core --override-input timer "path:$PWD"
 ```
 
 `MCMonad.Timer` owns the countdown lifecycle and the activity journal.
@@ -21,8 +21,8 @@ Timer changes request an immediate save through the host runtime.
 Build the Haskell library separately with
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-timer --override-input timer "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-timer --override-input timer "path:$PWD"
 ```
 
 The corresponding directory in McMonad is
-https://github.com/cognivore/mcmonad/tree/elegance/contrib/timer
+https://github.com/cognivore/mcmonad/tree/main/contrib/timer

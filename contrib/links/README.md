@@ -14,7 +14,7 @@ a vendored copy by default. On macOS, run this command from the root of
 this checkout to compile it with its host and run the Swift tests.
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input links "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-core --override-input links "path:$PWD"
 ```
 
 `MCMonad.Links` selects a window or a workspace for the caller. It can
@@ -22,8 +22,8 @@ wait for a new browser window and remember the previous browser choice.
 Build the Haskell library separately with
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-links --override-input links "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-links --override-input links "path:$PWD"
 ```
 
 The corresponding directory in McMonad is
-https://github.com/cognivore/mcmonad/tree/elegance/contrib/links
+https://github.com/cognivore/mcmonad/tree/main/contrib/links

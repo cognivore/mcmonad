@@ -15,7 +15,7 @@ a vendored copy by default. On macOS, run this command from the root of
 this checkout to compile it with its host and run the Swift tests.
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-core --override-input capture "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-core --override-input capture "path:$PWD"
 ```
 
 For the slow recognition check, run this in the McMonad checkout with Xcode.
@@ -25,4 +25,4 @@ MCMONAD_VISION_CHECK=1 swift test --package-path core -c release --enable-testab
 ```
 
 The corresponding directory in McMonad is
-https://github.com/cognivore/mcmonad/tree/elegance/contrib/capture
+https://github.com/cognivore/mcmonad/tree/main/contrib/capture

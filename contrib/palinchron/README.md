@@ -13,8 +13,8 @@ Run this command from this repository's root. The host flake supplies the
 same compiler, xmonad and runtime it uses for the rest of the desktop.
 
 ```
-nix build github:cognivore/mcmonad/elegance#mcmonad-palinchron --override-input palinchron "path:$PWD"
+nix build github:cognivore/mcmonad#mcmonad-palinchron --override-input palinchron "path:$PWD"
 ```
 
 McMonad also vendors these sources at
-https://github.com/cognivore/mcmonad/tree/elegance/contrib/palinchron
+https://github.com/cognivore/mcmonad/tree/main/contrib/palinchron

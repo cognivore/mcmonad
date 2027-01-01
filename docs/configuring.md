@@ -12,7 +12,7 @@ Use one McMonad input for the service and any library that generates
 its config. In the flake's inputs, select the branch you are testing.
 
 ```nix
-mcmonad.url = "github:cognivore/mcmonad/elegance";
+mcmonad.url = "github:cognivore/mcmonad";
 ```
 
 Include `mcmonad.homeManagerModules.default` in your Home Manager modules.

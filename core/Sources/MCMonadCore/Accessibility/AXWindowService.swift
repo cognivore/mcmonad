@@ -22,15 +22,26 @@ private let kAXFullScreen = "AXFullScreen"
 
 // AX returns CF objects. A failed operation may still have filled the out
 // parameter. Keep its status but never use that value.
+private func boxedValue(_ raw: Any?) -> AXValue? {
+    guard let raw = raw as AnyObject?, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    return unsafeDowncast(raw, to: AXValue.self)
+}
+
 struct AXAttribute {
-    /// Status of the copy operation. A successful batch can still
-    /// return a boxed AX error in place of a particular attribute.
+    /// A failed copy takes precedence over any individual slot error.
     let status: AXError
     fileprivate let value: CFTypeRef?
 
     init(_ raw: CFTypeRef?, status: AXError = .success) {
-        self.status = status
-        value = status == .success && !(raw is NSError) ? raw : nil
+        // A successful batch may still carry an AX error in an individual slot.
+        if status == .success, let box = boxedValue(raw), AXValueGetType(box) == .axError {
+            var code = AXError.failure
+            self.status = AXValueGetValue(box, .axError, &code) && code != .success ? code : .failure
+            value = nil
+        } else {
+            self.status = status
+            value = status == .success && !(raw is NSError) ? raw : nil
+        }
     }
 
     var string: String? { value as? String }
@@ -172,7 +183,7 @@ package enum AXWindowService {
         let subrole = batch[kAXSubroleAttribute].string
         // Preserve the manage hook's presence test. Actually pressing the
         // button requires a freshly resolved AXUIElement in closeWindow.
-        let hasClose = batch[kAXCloseButtonAttribute].value != nil
+        let hasClose = batch[kAXCloseButtonAttribute].element != nil
         let dialog = subrole == "AXDialog"
             || (role == kAXWindowRole && subrole != kAXStandardWindowSubrole && !hasClose)
 
@@ -314,12 +325,7 @@ package enum AXWindowService {
     }
 
     static func decodeFrame(position: Any?, size: Any?) -> CGRect? {
-        guard let position, let size,
-              CFGetTypeID(position as CFTypeRef) == AXValueGetTypeID(),
-              CFGetTypeID(size as CFTypeRef) == AXValueGetTypeID()
-        else { return nil }
-        let posValue = unsafeDowncast(position as AnyObject, to: AXValue.self)
-        let sizeValue = unsafeDowncast(size as AnyObject, to: AXValue.self)
+        guard let posValue = boxedValue(position), let sizeValue = boxedValue(size) else { return nil }
         var pos = CGPoint.zero
         var dimensions = CGSize.zero
         guard AXValueGetValue(posValue, .cgPoint, &pos),

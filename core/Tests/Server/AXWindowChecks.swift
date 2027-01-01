@@ -85,6 +85,25 @@ enum AXWindowChecks {
         }
     }
 
+    @Test static func perAttributeErrorsDoNotSupplyAWindowControl() throws {
+        for status in [AXError.noValue, .attributeUnsupported, .cannotComplete, .invalidUIElement] {
+            var code = status
+            let box = try #require(AXValueCreate(.axError, &code))
+            let batch = try #require(AXBatch(names: [kAXCloseButtonAttribute], values: [box]))
+            #expect(batch[kAXCloseButtonAttribute].status == status)
+            #expect(batch[kAXCloseButtonAttribute].element == nil)
+            #expect(AXAttribute(box, status: .apiDisabled).status == .apiDisabled)
+            let info = AXWindowService.describe(batch, windowId: 7, pid: 3, appName: nil, bundleId: nil)
+            #expect(!info.hasCloseButton)
+        }
+        let button = AXUIElementCreateApplication(getpid())
+        for value in [button as AnyObject, "not a button" as NSString, NSNull()] {
+            let batch = try #require(AXBatch(names: [kAXCloseButtonAttribute], values: [value]))
+            let info = AXWindowService.describe(batch, windowId: 7, pid: 3, appName: nil, bundleId: nil)
+            #expect(info.hasCloseButton == (value === button))
+        }
+    }
+
     @Test static func batchMatchesNamesAndKeepsSlowWindowsResizable() throws {
         let window = AXUIElementCreateApplication(getpid())
         let names = [kAXZoomButtonAttribute, kAXTitleAttribute, kAXFullScreenButtonAttribute, kAXRoleAttribute]

@@ -91,10 +91,11 @@ import qualified Data.Text as Text
 import Text.Read (readPrec_to_S)
 import qualified XMonad.StackSet as W
 
+import MCMonad.Wire.Instances (windowFields)
 import MCMonad.Kernel (stackWindows)
 import MCMonad.Kernel.Affinity (assignScreens)
 import MCMonad.Core
-    ( WindowRef(..), ScreenId(..), ScreenDetail(..), Timer(..)
+    ( WindowRef, ScreenId(..), ScreenDetail, Timer
     , PendingWindow(..), Rectangle, Layout, LayoutClass(layoutReadPrec), WindowSet
     )
 
@@ -406,7 +407,7 @@ encodeExtras e = Aeson.encode $ Aeson.object
         [ Aeson.object ["tag" .= tag, "screen" .= n]
         | (tag, S n) <- Map.toList (seLearnedAffinity e) ]
     , "nativeFloats" .=
-        [ Aeson.object ["windowId" .= wrWindowId w, "pid" .= wrPid w, "frame" .= r]
+        [ Aeson.object (windowFields w ++ ["frame" .= r])
         | (w, r) <- Map.toList (seNativeFloats e) ]
     ]
 
@@ -426,14 +427,14 @@ decodeExtras bytes = Aeson.eitherDecode bytes >>= Aeson.parseEither parser
     learnedEntry = Aeson.withObject "learnedAffinity entry" $ \o ->
         (\tag n -> (tag, S n)) <$> o .: "tag" <*> o .: "screen"
     nativeEntry = Aeson.withObject "nativeFloats entry" $ \o ->
-        (\wid pid r -> (WindowRef wid pid, r)) <$> o .: "windowId" <*> o .: "pid" <*> o .: "frame"
+        (,) <$> Aeson.parseJSON (Aeson.Object o) <*> o .: "frame"
 
 -- | Keep only the entries the main state still backs: affinities for
 -- workspaces that exist, native floats for windows that are managed or
 -- held pending.
 pruneExtras :: Set.Set String -> Set.Set WindowRef -> StateExtras -> StateExtras
 pruneExtras tags windows' e = StateExtras
-    { seLearnedAffinity = Map.filterWithKey (\t _ -> Set.member t tags) (seLearnedAffinity e)
-    , seNativeFloats    = Map.filterWithKey (\w _ -> Set.member w windows') (seNativeFloats e)
+    { seLearnedAffinity = Map.restrictKeys (seLearnedAffinity e) tags
+    , seNativeFloats    = Map.restrictKeys (seNativeFloats e) windows'
     , seLayouts         = (\s -> s { slOverrides = Map.restrictKeys (slOverrides s) tags }) <$> seLayouts e
     }

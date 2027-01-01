@@ -19,6 +19,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
 import Data.Foldable (toList)
 import Data.Int (Int32)
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as S
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -89,22 +90,16 @@ flushSnapshot conf = Snapshot.flush (stateWriter (stateProfile conf) throwIO) (l
 -- gets written.
 currentSnapshot :: M StateSnapshot
 currentSnapshot = do
-    ws   <- gets windowset
-    def  <- asks layoutDefault
-    ts   <- gets timers
-    nid  <- gets nextTimerId
-    pend <- gets pendingRestore
-    learned <- gets learnedAffinity
-    natives <- gets nativeFloats
-    return StateSnapshot
-        { snWindowSet   = ws
+    def <- asks layoutDefault
+    gets $ \s -> StateSnapshot
+        { snWindowSet     = windowset s
         , snLayoutDefault = def
-        , snAffinity    = visibleAffinities ws
-        , snLearned     = learned
-        , snNativeFloats = natives
-        , snTimers      = ts
-        , snNextTimerId = nid
-        , snPending     = pend
+        , snAffinity      = visibleAffinities (windowset s)
+        , snLearned       = learnedAffinity s
+        , snNativeFloats  = nativeFloats s
+        , snTimers        = timers s
+        , snNextTimerId   = nextTimerId s
+        , snPending       = pendingRestore s
         }
 
 -- | Compatibility entry point for a standalone save. The running brain
@@ -138,10 +133,9 @@ writeStateFiles profile snap = do
             (S.fromList (stackWindows ws))
             (StateExtras (snLearned snap) (snNativeFloats snap)
                          (Just (snapshotLayouts (snLayoutDefault snap) ws)))
-    sf <- stateFile profile
-    let ef = extrasFileFor sf
+    (sf, ef) <- statePaths profile
     staged sf (LBS.fromStrict (Text.encodeUtf8 (Text.pack (show snapshot)))) $ \tmp -> do
-        staged ef (encodeExtras extras) (`Posix.rename` ef)
+        writeAtomic ef (encodeExtras extras)
         Posix.rename tmp sf
 
 data Operation = Save | Restore | Preserve
@@ -241,24 +235,24 @@ keepStateCopyFor profile suffix = exclusive $ storing Preserve $ do
     when (null suffix || any (`elem` "/\0") suffix
           || map toLower suffix `elem` [".extras", ".prev", ".extras.prev"]) $
         throwIO UnsafeSuffix
-    sf <- stateFile profile
-    let ef = extrasFileFor sf
+    (sf, ef) <- statePaths profile
     saved <- readSaved sf >>= maybe (throwIO MissingSource) pure
     extras <- readSaved ef
     void (preserve (sf ++ suffix) saved)
     mapM_ (preserve (ef ++ suffix)) extras
     report "Saved a recovery copy before dropping workspace assignments."
 
-extrasFileFor :: FilePath -> FilePath
-extrasFileFor = (++ ".extras")
+statePaths :: Profile -> IO (FilePath, FilePath)
+statePaths profile = (\sf -> (sf, sf ++ ".extras")) <$> stateFile profile
+
+writeAtomic :: FilePath -> LBS.ByteString -> IO ()
+writeAtomic path bytes = staged path bytes (`Posix.rename` path)
 
 -- | Only the previous-session checkpoint rolls forward. Recovery files
 -- (.bak and .unknown-workspaces) are never rotated or overwritten.
 checkpoint :: FilePath -> BS.ByteString -> IO ()
 checkpoint path bytes = storing Preserve $
-    staged prev (LBS.fromStrict bytes) (`Posix.rename` prev)
-  where
-    prev = path ++ ".prev"
+    writeAtomic (path ++ ".prev") (LBS.fromStrict bytes)
 
 data Rejection
     = BadEncoding | BadRecord | UnknownVersion Int | BadFraction
@@ -291,18 +285,25 @@ quarantine path bytes reason = storing Preserve $ do
     report $ "Cannot restore " ++ takeFileName path
         ++ ". " ++ explain reason ++ " Starting without it. The original bytes are in " ++ name ++ "."
 
+-- | Read, admit and checkpoint one state file. Missing or rejected files run
+-- @onUnusable@ first (used to quarantine orphaned extras before setting aside
+-- a bad main file).
+loadFile :: FilePath -> (BS.ByteString -> IO (Either Rejection a)) -> IO () -> IO (Maybe a)
+loadFile path decode onUnusable = readSaved path >>= maybe (onUnusable >> pure Nothing) admit
+  where
+    admit bytes = decode bytes >>= either reject accept
+      where
+        accept value = checkpoint path bytes >> pure (Just value)
+        reject reason = onUnusable >> quarantine path bytes reason >> pure Nothing
+
 loadExtrasIO :: IO StateExtras
 loadExtrasIO = loadExtrasFor Desktop
 
 loadExtrasFor :: Profile -> IO StateExtras
 loadExtrasFor profile = exclusive $ storing Restore $ do
-    ef <- extrasFileFor <$> stateFile profile
-    saved <- readSaved ef
-    case saved of
-        Nothing -> pure noExtras
-        Just bytes -> case decodeExtras (LBS.fromStrict bytes) of
-            Right extras -> checkpoint ef bytes >> pure extras
-            Left _ -> quarantine ef bytes BadExtras >> pure noExtras
+    (_, ef) <- statePaths profile
+    fromMaybe noExtras <$>
+        loadFile ef (pure . first (const BadExtras) . decodeExtras . LBS.fromStrict) (pure ())
 
 -- | Keep the exact bytes before restoring or starting afresh. The launcher
 -- skips loadExtrasIO when the main file is missing or unusable, so protect
@@ -313,17 +314,9 @@ loadStateIO = loadStateFor Desktop
 
 loadStateFor :: Profile -> IO (Maybe (SerialState WindowRef))
 loadStateFor profile = exclusive $ storing Restore $ do
-    sf <- stateFile profile
-    let ef = extrasFileFor sf
-        orphan = readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
-    saved <- readSaved sf
-    case saved of
-        Nothing -> orphan >> pure Nothing
-        Just bytes -> do
-            parsed <- parseSnapshot bytes
-            case parsed of
-                Right state -> checkpoint sf bytes >> pure (Just state)
-                Left reason -> orphan >> quarantine sf bytes reason >> pure Nothing
+    (sf, ef) <- statePaths profile
+    let orphan = readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
+    loadFile sf parseSnapshot orphan
 
 -- Check the raw zippers before rebuilding maps or removing absent windows.
 -- Pending placements share the file with live ones. A reused window number

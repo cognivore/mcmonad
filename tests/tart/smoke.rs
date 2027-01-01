@@ -236,6 +236,48 @@ fn restart(guest: &Guest, which: &str, path: &str) -> Run<()> {
     Ok(())
 }
 
+// Drive the real binding and the AppKit field. Keep the probes in the
+// disposable guest and never retain the contents of a window on failure.
+fn launcher(guest: &Guest) -> Run<()> {
+    let core = r#"(first process whose bundle identifier is "com.mcmonad.core")"#;
+    let field = |mode: &str, query: &str| {
+        let request = format!(
+            r#"tell window 1 of {core} to get {{value of text field 1, focused of text field 1, value of every static text}}"#
+        );
+        wait("a focused launcher search with the expected mode and query", 8, || {
+            let state = guest.ui(&request)?;
+            let matches = state.starts_with(&format!("{query}, true, "))
+                && state.split(", ").any(|part| part == mode);
+            Ok((!matches).then(|| format!("Waiting for {mode}")))
+        })
+    };
+    guest.ui("key code 35 using option down")?;
+    field("RUN", "")?;
+    guest.ui("key code 48")?;
+    field("WINDOWS", "")?;
+    guest.ui("key code 48 using shift down")?;
+    field("RUN", "")?;
+    guest.ui(r#"keystroke "timer""#)?;
+    field("RUN", "timer")?;
+    guest.ui("key code 36")?;
+    field("TIMER", "")?;
+    guest.ui("key code 53")?;
+    field("RUN", "")?;
+    guest.ui(r#"keystroke "term""#)?;
+    field("RUN", "term")?;
+    guest.ui("key code 35 using {option down, control down}")?;
+    field("RUN", "!term")?;
+    guest.ui(r#"keystroke "z""#)?;
+    field("RUN", "!termz")?;
+    guest.ui("key code 35 using {option down, control down}")?;
+    expect(
+        guest,
+        "launcher cycles modes, cancels a timer, keeps the query and restores focus",
+        Some(Terminal),
+        &[(Terminal, Full)],
+    )
+}
+
 fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
@@ -266,6 +308,9 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
         } else {
             dismiss_optional(guest)?;
         }
+    }
+    if mode == Mode::Compatibility {
+        launcher(guest)?;
     }
     if ghostty {
         guest.install_ghostty()?;

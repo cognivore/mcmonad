@@ -296,7 +296,39 @@ fn launcher(guest: &Guest) -> Run<()> {
         "launcher cycles modes, cancels a timer, keeps the query and restores focus",
         Some(Terminal),
         &[(Terminal, Full)],
-    )
+    )?;
+
+    // Reject the confirmation before a search can send anything. Escape
+    // must reach the sheet, then the field, exactly once each.
+    guest.ui("key code 35 using option down")?;
+    field("RUN", "")?;
+    guest.ui(r#"keystroke "where is draft""#)?;
+    field("RUN", "where is draft")?;
+    guest.ui("key code 36")?;
+    let sheets = format!("count sheets of window 1 of {core}");
+    wait("the confirmation sheet", 8, || {
+        Ok((guest.ui(&sheets)? != "1").then(|| "No confirmation sheet".into()))
+    })?;
+    guest.ui("key code 53")?;
+    wait("the closed confirmation sheet", 8, || {
+        Ok((guest.ui(&sheets)? != "0").then(|| "Sheet still open".into()))
+    })?;
+    field("RUN", "where is draft")?;
+    guest.ui("key code 53")?;
+    expect(guest, "the search sheet and launcher cancel independently", Some(Terminal), &[(Terminal, Full)])?;
+
+    // Stop at region selection. No image, capture grant or provider is needed.
+    guest.ui("key code 35 using option down")?;
+    field("RUN", "")?;
+    guest.ui(r#"keystroke "3 scr""#)?;
+    field("RUN", "3 scr")?;
+    guest.ui("key code 36")?;
+    wait("the region picker", 8, || {
+        let labels = guest.ui(&format!("value of every static text of window 1 of {core}"))?;
+        Ok((!labels.contains("Drag a region")).then(|| "No region hint".into()))
+    })?;
+    guest.ui("key code 53")?;
+    expect(guest, "Escape cancels region selection and restores focus", Some(Terminal), &[(Terminal, Full)])
 }
 
 fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {

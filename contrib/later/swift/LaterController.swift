@@ -130,8 +130,8 @@ package final class LaterController: NSObject, NSMenuDelegate {
         updateStatusItem()
         Task { @MainActor [weak self] in
             var taken = LaterCapture.Taken(screenshot: nil, text: nil, missing: [])
-            if case .mac(let id, _)? = source?.window {
-                taken = await LaterCapture.take(windowId: id, displays: displays)
+            if case .mac(let id, let pid)? = source?.window {
+                taken = await LaterCapture.take(windowId: id, pid: pid, displays: displays)
             }
             let request = LaterSaveRequest(words: words, source: source, screenshot: taken.screenshot,
                                            text: taken.text, missing: taken.missing)

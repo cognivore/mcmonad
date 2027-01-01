@@ -336,7 +336,7 @@ package final class ScreenIndex {
         inFlight = true
         defer { inFlight = false }
         let started = Date()
-        let (looked, examined) = await Self.look(ids: ids, pages: pages, displays: CaptureGeometry.attachedDisplays(),
+        let (looked, examined) = await Self.look(ids: ids, pids: pids, pages: pages, displays: CaptureGeometry.attachedDisplays(),
                                                  budget: budget, limit: limit)
         guard isEnabled else { return }   // disabled mid-cycle: drop what was read
         let now = Date()
@@ -400,41 +400,29 @@ package final class ScreenIndex {
     /// updated, and what reading it cost. Windows are looked at in order
     /// until `limit` of them needed reading; `examined` is every id looked
     /// at (a window that cannot be captured counts as examined).
-    private nonisolated static func look(ids: [UInt32], pages: [UInt32: WindowPage], displays: [CaptureGeometry.Display],
+    private nonisolated static func look(ids: [UInt32], pids: [UInt32: Int32], pages: [UInt32: WindowPage], displays: [CaptureGeometry.Display],
                                          budget: Int, limit: Int) async
         -> ([UInt32: (WindowPage, GlanceWork)], Set<UInt32>) {
-        let content: SCShareableContent
+        let capture: WindowCapture
         do {
-            // Parked windows sit 1 px on screen; ask for everything anyway.
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            capture = try await WindowCapture(displays: displays)
         } catch {
-            logger.error("shareable content: \(error.localizedDescription, privacy: .public)")
+            logger.error("Shareable windows unavailable: \(error.localizedDescription, privacy: .private)")
             return ([:], [])
         }
-        let byId = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [UInt32: (WindowPage, GlanceWork)] = [:]
         var examined = Set<UInt32>()
         var readCount = 0
         for id in ids {
             if readCount >= limit { break }
             examined.insert(id)
-            guard let window = byId[id], window.frame.width >= 8, window.frame.height >= 8 else { continue }
-            // At the scale of the display holding most of the window: asked
-            // for more, ScreenCaptureKit pads a 1× window instead of
-            // enlarging it, and Vision finds nothing in the padding.
-            let scale = CaptureGeometry.scale(for: window.frame, displays: displays)
-            let cfg = SCStreamConfiguration()
-            cfg.width = Int(window.frame.width * scale)
-            cfg.height = Int(window.frame.height * scale)
-            cfg.showsCursor = false
+            guard let pid = pids[id], let target = WindowTarget(observed: (id, pid)) else { continue }
             let image: CGImage
             do {
-                image = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(desktopIndependentWindow: window),
-                    configuration: cfg
-                )
+                guard let captured = try await capture.image(of: target) else { continue }
+                image = captured
             } catch {
-                logger.debug("capture wid=\(id) failed: \(error.localizedDescription, privacy: .public)")
+                logger.debug("Capture failed for wid=\(id): \(error.localizedDescription, privacy: .private)")
                 continue
             }
             var page = pages[id] ?? WindowPage()

@@ -1,4 +1,5 @@
 import MCCapture
+import MCWindowModel
 import AppKit
 import ScreenCaptureKit
 import UniformTypeIdentifiers
@@ -22,32 +23,17 @@ enum LaterCapture {
 
     /// Off the main actor. `displays` are the attached displays, read on
     /// the main actor: the window is captured at its own display's scale.
-    static func take(windowId: UInt32, displays: [CaptureGeometry.Display]) async -> Taken {
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        } catch {
-            return Taken(screenshot: nil, text: nil, missing: [denied(error)])
-        }
-        guard let window = content.windows.first(where: { $0.windowID == windowId }),
-              window.frame.width >= 8, window.frame.height >= 8 else {
-            return Taken(screenshot: nil, text: nil, missing: ["No screenshot: the window had closed before it could be captured."])
-        }
-        let scale = CaptureGeometry.scale(for: window.frame, displays: displays)
-        let cfg = SCStreamConfiguration()
-        cfg.width = Int(window.frame.width * scale)
-        cfg.height = Int(window.frame.height * scale)
-        cfg.showsCursor = false
+    static func take(windowId: UInt32, pid: Int32, displays: [CaptureGeometry.Display]) async -> Taken {
         let image: CGImage
         do {
-            image = try await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(desktopIndependentWindow: window),
-                configuration: cfg
-            )
+            guard let target = WindowTarget(observed: (windowId, pid)),
+                  let captured = try await WindowCapture(displays: displays).image(of: target) else {
+                return Taken(screenshot: nil, text: nil, missing: ["No screenshot: the original window is no longer available."])
+            }
+            image = captured
         } catch {
             return Taken(screenshot: nil, text: nil, missing: [denied(error)])
         }
-        // The text is read from this picture, so the two always agree.
         let text = VisionReader.recognise(image).joined(separator: "\n")
         var missing: [String] = []
         let path: String?

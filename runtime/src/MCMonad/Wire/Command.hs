@@ -1,6 +1,5 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RecordWildCards #-}
 
 -- | Commands the brain may send. The kernel never serializes its plans.
 module MCMonad.Wire.Command
@@ -12,7 +11,9 @@ module MCMonad.Wire.Command
 
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
+import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as LBS
+import Data.Char (isLower, toLower)
 import Data.Int (Int32)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8)
@@ -21,6 +22,7 @@ import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, Timer(..), WindowRef(..))
 import qualified MCMonad.Wire.Control as Control
+import MCMonad.Wire.Instances (windowFields)
 
 -- | What the notification about a quiet delivery names: the workspace the
 -- link came from, if known, and the one of the window it opened in, if
@@ -144,48 +146,6 @@ data OverlaySnapshot = OverlaySnapshot
     , osIgnoredWindows   :: ![OverlayIgnoredWindow]
     } deriving (Show, Generic)
 
-instance Aeson.ToJSON OverlayWindowEntry where
-    toJSON OverlayWindowEntry{..} = Aeson.object
-        [ "windowId"     .= oweWindowId
-        , "pid"          .= owePid
-        , "appName"      .= oweAppName
-        , "title"        .= oweTitle
-        , "bundleId"     .= oweBundleId
-        , "workspaceTag" .= oweWorkspaceTag
-        , "frame"        .= oweFrame
-        , "isFocused"    .= oweIsFocused
-        , "isFloating"   .= oweIsFloating
-        ]
-
-instance Aeson.ToJSON OverlayScreenEntry where
-    toJSON OverlayScreenEntry{..} = Aeson.object
-        [ "screenId"     .= oseScreenId
-        , "frame"        .= oseFrame
-        , "workspaceTag" .= oseWorkspaceTag
-        , "isActive"     .= oseIsActive
-        , "windows"      .= oseWindows
-        ]
-
-instance Aeson.ToJSON OverlayHiddenWorkspace where
-    toJSON OverlayHiddenWorkspace{..} = Aeson.object
-        [ "tag"     .= ohwTag
-        , "windows" .= ohwWindows
-        ]
-
-instance Aeson.ToJSON OverlayIgnoredWindow where
-    toJSON OverlayIgnoredWindow{..} = Aeson.object
-        [ "windowId" .= oiwWindowId
-        , "pid"      .= oiwPid
-        ]
-
-instance Aeson.ToJSON OverlaySnapshot where
-    toJSON OverlaySnapshot{..} = Aeson.object
-        [ "debugOverlays"    .= osDebugOverlays
-        , "screens"          .= osScreens
-        , "hiddenWorkspaces" .= osHiddenWorkspaces
-        , "ignoredWindows"   .= osIgnoredWindows
-        ]
-
 -- | A frame assignment: position a specific window at a specific rectangle.
 data FrameAssignment = FrameAssignment
     { faWindowId :: !Word32
@@ -200,111 +160,68 @@ data HotkeySpec = HotkeySpec
     , hsModifiers :: !Word32
     } deriving (Show, Generic)
 
-instance Aeson.ToJSON FrameAssignment where
-    toJSON (FrameAssignment wid pid frame) = Aeson.object
-        [ "windowId" .= wid
-        , "pid"      .= pid
-        , "frame"    .= frame
-        ]
+-- Only these wire records expose all their fields. The lower-case
+-- Haskell prefixes disambiguate selectors (oweWindowId -> windowId).
+-- Keep absent values as JSON null. Commands and domain types have
+-- their own explicit projections below and in Wire.Instances.
+wireRecord :: Aeson.Options
+wireRecord = Aeson.defaultOptions { Aeson.fieldLabelModifier = key }
+  where
+    key field = case dropWhile isLower field of
+        c:cs -> toLower c : cs
+        []   -> field
 
+instance Aeson.ToJSON OverlayWindowEntry where
+    toJSON = Aeson.genericToJSON wireRecord
+instance Aeson.ToJSON OverlayScreenEntry where
+    toJSON = Aeson.genericToJSON wireRecord
+instance Aeson.ToJSON OverlayHiddenWorkspace where
+    toJSON = Aeson.genericToJSON wireRecord
+instance Aeson.ToJSON OverlayIgnoredWindow where
+    toJSON = Aeson.genericToJSON wireRecord
+instance Aeson.ToJSON OverlaySnapshot where
+    toJSON = Aeson.genericToJSON wireRecord
+instance Aeson.ToJSON FrameAssignment where
+    toJSON = Aeson.genericToJSON wireRecord
 instance Aeson.ToJSON HotkeySpec where
-    toJSON (HotkeySpec hid kc mods) = Aeson.object
-        [ "id"        .= hid
-        , "keyCode"   .= kc
-        , "modifiers" .= mods
-        ]
+    toJSON = Aeson.genericToJSON wireRecord
+
+command :: Text -> [Pair] -> Aeson.Value
+command name fields = Aeson.object ("cmd" .= name : fields)
 
 instance Aeson.ToJSON Command where
-    toJSON (SetFrames frames) = Aeson.object
-        [ "cmd"    .= ("set-frames" :: Text)
-        , "frames" .= frames
-        ]
-    toJSON (FocusWindow wid pid) = Aeson.object
-        [ "cmd"      .= ("focus-window" :: Text)
-        , "windowId" .= wid
-        , "pid"      .= pid
-        ]
-    toJSON (Reveal target) = Aeson.object $
-        ("cmd" .= ("reveal" :: Text))
-        : concat [ ["windowId" .= wid, "pid" .= pid] | Just (wid, pid) <- [target] ]
-    toJSON (HideWindows targets) = Aeson.object
-        [ "cmd" .= ("hide-windows" :: Text), "windows" .= targets ]
-    toJSON (ShowWindows targets) = Aeson.object
-        [ "cmd" .= ("show-windows" :: Text), "windows" .= targets ]
-    toJSON QueryWindows = Aeson.object
-        [ "cmd" .= ("query-windows" :: Text)
-        ]
-    toJSON QueryScreens = Aeson.object
-        [ "cmd" .= ("query-screens" :: Text)
-        ]
-    toJSON (RegisterHotkeys specs) = Aeson.object
-        [ "cmd"     .= ("register-hotkeys" :: Text)
-        , "hotkeys" .= specs
-        ]
-    toJSON (CloseWindow wid pid) = Aeson.object
-        [ "cmd"      .= ("close-window" :: Text)
-        , "windowId" .= wid
-        , "pid"      .= pid
-        ]
-    toJSON (SetWorkspaceIndicator tag) = Aeson.object
-        [ "cmd" .= ("set-workspace-indicator" :: Text)
-        , "tag" .= tag
-        ]
-    toJSON (WarpMouse x y) = Aeson.object
-        [ "cmd" .= ("warp-mouse" :: Text)
-        , "x"   .= x
-        , "y"   .= y
-        ]
-    toJSON (SetDebugOverlays on) = Aeson.object
-        [ "cmd" .= ("set-debug-overlays" :: Text)
-        , "on"  .= on
-        ]
-    toJSON (SetOverlayState snap) = Aeson.object
-        [ "cmd"      .= ("set-overlay-state" :: Text)
-        , "snapshot" .= snap
-        ]
-    toJSON (QueryFocusedWindow ticket) = Aeson.object
-        [ "cmd" .= ("query-focused-window" :: Text), "id" .= ticket
-        ]
-    toJSON ShowWindowPicker = Aeson.object
-        [ "cmd" .= ("show-window-picker" :: Text)
-        ]
-    toJSON (ShowSpotlight mode) = Aeson.object
-        [ "cmd"  .= ("show-spotlight" :: Text)
-        , "mode" .= mode
-        ]
-    toJSON (SetTimers ts) = Aeson.object
-        [ "cmd"    .= ("set-timers" :: Text)
-        , "timers" .= map timerJSON ts
-        ]
-    toJSON (SetOcrIndex on) = Aeson.object
-        [ "cmd" .= ("set-ocr-index" :: Text)
-        , "on"  .= on
-        ]
-    toJSON (SetLinkBrowsers browsers) = Aeson.object
-        [ "cmd"      .= ("set-link-browsers" :: Text)
-        , "bundleIds" .= browsers
-        ]
-    toJSON (OpenLink ident plan) = Aeson.object $
-        [ "cmd" .= ("open-link" :: Text), "id" .= ident ]
-        ++ case plan of
-            ShowIn target -> ("quiet" .= False) : window target
+    toJSON cmd = case cmd of
+        SetFrames frames -> command "set-frames" ["frames" .= frames]
+        FocusWindow wid pid -> command "focus-window" (windowFields (WindowRef wid pid))
+        Reveal target -> command "reveal" (foldMap (windowFields . uncurry WindowRef) target)
+        HideWindows targets -> command "hide-windows" ["windows" .= targets]
+        ShowWindows targets -> command "show-windows" ["windows" .= targets]
+        QueryWindows -> command "query-windows" []
+        QueryScreens -> command "query-screens" []
+        RegisterHotkeys keys -> command "register-hotkeys" ["hotkeys" .= keys]
+        CloseWindow wid pid -> command "close-window" (windowFields (WindowRef wid pid))
+        SetWorkspaceIndicator tag -> command "set-workspace-indicator" ["tag" .= tag]
+        WarpMouse x y -> command "warp-mouse" ["x" .= x, "y" .= y]
+        SetDebugOverlays on -> command "set-debug-overlays" ["on" .= on]
+        SetOverlayState snap -> command "set-overlay-state" ["snapshot" .= snap]
+        QueryFocusedWindow ticket -> command "query-focused-window" ["id" .= ticket]
+        ShowWindowPicker -> command "show-window-picker" []
+        ShowSpotlight mode -> command "show-spotlight" ["mode" .= mode]
+        SetTimers timers -> command "set-timers" ["timers" .= map timerJSON timers]
+        SetOcrIndex on -> command "set-ocr-index" ["on" .= on]
+        SetLinkBrowsers browsers -> command "set-link-browsers" ["bundleIds" .= browsers]
+        OpenLink ident plan -> command "open-link" $ "id" .= ident : case plan of
+            ShowIn target -> "quiet" .= False : foldMap windowFields target
             QuietlyIn target (LinkNotice from to) ->
-                [ "quiet" .= True, "from" .= from, "workspace" .= to ] ++ window target
-      where
-        window target = concat [ ["windowId" .= wrWindowId w, "pid" .= wrPid w] | Just w <- [target] ]
-    -- The public reply is a complete JSON line shared with mcmonadctl.
-    -- Swift relays it verbatim. Notice fields stay on the private channel.
-    toJSON (WorkspaceReply ident notice reply) = Aeson.object
-        [ "cmd" .= ("workspace-reply" :: Text), "id" .= ident
-        , "from" .= (notice >>= lnFrom), "workspace" .= (notice >>= lnTo)
-        , "reply" .= decodeUtf8 (LBS.toStrict (Aeson.encode reply))
-        ]
-    toJSON (IgnoredAttributionReply frame wids) = Aeson.object
-        [ "cmd"         .= ("ignored-attribution-reply" :: Text)
-        , "screenFrame" .= frame
-        , "windowIds"   .= wids
-        ]
+                ["quiet" .= True, "from" .= from, "workspace" .= to] ++ foldMap windowFields target
+        -- Swift relays the complete public JSON reply verbatim to
+        -- mcmonadctl. Notice fields stay on the private channel.
+        WorkspaceReply ident notice reply -> command "workspace-reply"
+            [ "id" .= ident, "from" .= (notice >>= lnFrom), "workspace" .= (notice >>= lnTo)
+            , "reply" .= decodeUtf8 (LBS.toStrict (Aeson.encode reply))
+            ]
+        IgnoredAttributionReply frame wids -> command "ignored-attribution-reply"
+            ["screenFrame" .= frame, "windowIds" .= wids]
 
 -- | Wire encoding of one 'Timer'. 'tmFireAt' is absolute POSIX epoch
 -- seconds so the daemon's countdown matches @Date().timeIntervalSince1970@.

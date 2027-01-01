@@ -4,10 +4,11 @@
 -- | Keep the public JSON instances in scope for every existing importer
 -- of MCMonad.Core. Their wire representation belongs to this process.
 -- The kernel has no dependency on the codec or the socket protocol.
-module MCMonad.Wire.Instances () where
+module MCMonad.Wire.Instances (windowFields) where
 
 import Data.Aeson (FromJSON(..), ToJSON(..), (.=), (.:))
 import qualified Data.Aeson as Aeson
+import Data.Aeson.Types (Pair)
 import MCMonad.Kernel.Geometry (validFrame)
 import MCMonad.Kernel.Types (WindowRef(..), Rectangle(..))
 
@@ -15,9 +16,12 @@ instance FromJSON WindowRef where
     parseJSON = Aeson.withObject "WindowRef" $ \v ->
         WindowRef <$> v .: "windowId" <*> v .: "pid"
 
+-- Some commands inline this pair. Keep the two forms in agreement.
+windowFields :: WindowRef -> [Pair]
+windowFields (WindowRef wid pid) = ["windowId" .= wid, "pid" .= pid]
+
 instance ToJSON WindowRef where
-    toJSON (WindowRef wid pid) =
-        Aeson.object ["windowId" .= wid, "pid" .= pid]
+    toJSON = Aeson.object . windowFields
 
 instance FromJSON Rectangle where
     parseJSON = Aeson.withObject "Rectangle" $ \v -> do

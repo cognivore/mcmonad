@@ -106,6 +106,23 @@ enum AskRunnerChecks {
         guard case .malformed = await run(ClaudeAccess.Settings(cli: prose, codexCLI: codexBroken)) else { preconditionFailure("malformed") }
         // A cancelled run reports nothing.
         let slow = fake("slow", "sleep 30\n")
+        // A timeout delivers once, after retiring its run. A new question
+        // started by that callback cannot be cancelled by the old worker.
+        let deadlines = AskLedger(write: { _ in })
+        var outcomes: [Ask.Outcome] = []
+        let timed = AskRunner(ledger: deadlines, windowDeadline: 0.25, loadSettings: {
+            let path = outcomes.isEmpty ? slow : "/nonexistent/mcmonad-cli"
+            return .success(ClaudeAccess.Settings(cli: path, codexCLI: path))
+        })
+        timed.onFinished = { [weak timed] outcome in
+            outcomes.append(outcome)
+            if outcomes.count == 1 { timed?.start(request) }
+        }
+        timed.start(request)
+        let until = ContinuousClock.now.advanced(by: .seconds(3))
+        while outcomes.count < 2 && ContinuousClock.now < until { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(outcomes.count == 2)
+        #expect(deadlines.recent().map(\.end) == [.unavailable, .timedOut])
         let runner = AskRunner(ledger: ledger, loadSettings: { .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: slow)) })
         var reported = 0
         runner.onFinished = { _ in reported += 1 }
@@ -115,6 +132,19 @@ enum AskRunnerChecks {
         try? await Task.sleep(for: .milliseconds(300))
         precondition(reported == 0, "a cancelled run reported an outcome")
         precondition(ledger.recent()[0].end == .cancelled && !exists(claudeRan), "a cancelled run left no receipt, or fell back")
+        // A transcript callback may close the question before fallback.
+        let interrupted = AskRunner(ledger: deadlines, loadSettings: {
+            .success(ClaudeAccess.Settings(cli: claudeWitness, codexCLI: codexBroken))
+        })
+        interrupted.onTranscript = { [weak interrupted] _ in interrupted?.cancel() }
+        interrupted.onFinished = { _ in reported += 1 }
+        interrupted.start(request)
+        let cutoff = ContinuousClock.now.advanced(by: .seconds(3))
+        while deadlines.recent().first?.end != .cancelled && ContinuousClock.now < cutoff {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(deadlines.recent().map(\.end) == [.cancelled, .unavailable, .timedOut])
+        #expect(reported == 0 && !exists(claudeRan))
         // A CLI that ignores SIGTERM is killed: it holds the prompt.
         let pidFile = dir.appendingPathComponent("stubborn.pid").path
         let stubborn = fake("stubborn", "trap '' TERM\necho $$ > '\(pidFile)'\nwhile :; do sleep 1; done\n")
@@ -204,6 +234,8 @@ enum AskRunnerChecks {
         }
         precondition(Date().timeIntervalSince(started) < 3, "the deadline did not answer")
         guard case .success(token) = await ClaudeRoutes.fetch(.command(["/bin/echo", token])),
+              case .failure = await ClaudeRoutes.fetch(.command([])),
+              case .failure = await ClaudeRoutes.fetch(.command(["/bin/echo", token]), permits: { false }),
               case .failure = await ClaudeRoutes.fetch(.command(["/nonexistent/key-command"])) else {
             preconditionFailure("key commands")
         }

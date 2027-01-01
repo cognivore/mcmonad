@@ -117,7 +117,7 @@ package enum Ask {
     typealias Fields = KeyedDecodingContainer<Key>
 
     /// The last completed agent message belongs to this run alone.
-    struct Reader {
+    struct Reader: Sendable {
         let engine: Engine
         let scope: Request.Scope
         fileprivate var lastMessage: String?
@@ -374,7 +374,7 @@ package enum Ask {
 
     /// The two shapes an answer takes. Unknown ids/tags are already dropped
     /// and counted: the model may not name windows or workspaces we do not have.
-    package enum Answer: Equatable {
+    package enum Answer: Equatable, Sendable {
         case windows(matches: [WhereIs.Match], droppedUnknownIds: Int)
         case workspaces(summaries: [WhatsUp.Summary], droppedUnknownTags: Int)
     }
@@ -382,7 +382,7 @@ package enum Ask {
     /// The four things a call can come back as. They are kept apart because
     /// the launcher shows each differently: an empty answer is a successful
     /// search that found nothing; the other three are not searches at all.
-    package enum Outcome: Equatable {
+    package enum Outcome: Equatable, Sendable {
         /// The CLI answered in the schema.
         case answered(Answer)
         /// No usable CLI on this machine (looked in the listed places).
@@ -417,7 +417,7 @@ package enum Ask {
     }
 
     /// What one stream-json line means for the transcript and the outcome.
-    enum StreamItem: Equatable {
+    enum StreamItem: Equatable, Sendable {
         /// Text the model produced so far — the structured answer arrives as
         /// JSON fragments, shown as they come.
         case delta(String)

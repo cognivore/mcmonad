@@ -119,8 +119,9 @@ enum LauncherPage: Equatable {
         return true
     }
 
-    func timedOut(at now: Date, deadline: TimeInterval) -> Bool {
-        started.map { now.timeIntervalSince($0) >= deadline } ?? false
+    func indexTimedOut(at now: Date, deadline: TimeInterval) -> Bool {
+        guard case .indexing(_, let start) = self else { return false }
+        return now.timeIntervalSince(start) >= deadline
     }
 
     mutating func finish(at now: Date) -> Finished? {

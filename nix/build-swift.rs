@@ -139,6 +139,7 @@ fn run() -> Result<(), Failure> {
         "MenuChecks",
         "QueryChecks",
         "SearchChecks",
+        "ProcessChecks",
         "TimerChecks",
     ] {
         if (desktop || suite == "ServerChecks") && !xml.contains(&format!("classname=\"{suite}.")) {

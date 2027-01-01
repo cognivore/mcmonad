@@ -66,7 +66,7 @@ package enum WhereIs {
     {"type":"object","properties":{"matches":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"],"additionalProperties":false}}},"required":["matches"],"additionalProperties":false}
     """#
 
-    package struct Match: Equatable {
+    package struct Match: Equatable, Sendable {
         package let windowId: UInt32
         package let reason: String
     }

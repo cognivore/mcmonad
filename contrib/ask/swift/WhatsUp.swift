@@ -39,7 +39,7 @@ package enum WhatsUp {
     {"type":"object","properties":{"workspaces":{"type":"array","items":{"type":"object","properties":{"tag":{"type":"string"},"summary":{"type":"string"},"reason":{"type":"string"}},"required":["tag","summary","reason"],"additionalProperties":false}}},"required":["workspaces"],"additionalProperties":false}
     """#
 
-    package struct Summary: Equatable {
+    package struct Summary: Equatable, Sendable {
         let tag: String
         package let summary: String
         package let reason: String

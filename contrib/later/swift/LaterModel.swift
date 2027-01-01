@@ -121,8 +121,12 @@ struct LaterUnreadable: Decodable, Equatable, Sendable {
     let reason: String
 }
 
+protocol LaterReply: Decodable {
+    var `protocol`: Int { get }
+}
+
 /// `later snapshot`: every open bead, in the order to show them.
-package struct LaterSnapshot: Decodable, Equatable, Sendable {
+package struct LaterSnapshot: LaterReply, Equatable, Sendable {
     let `protocol`: Int
     let readAt: Date
     let unreadable: [LaterUnreadable]
@@ -135,7 +139,7 @@ package struct LaterSnapshot: Decodable, Equatable, Sendable {
 }
 
 /// `later start`.
-struct LaterStarted: Decodable, Equatable, Sendable {
+struct LaterStarted: LaterReply, Equatable, Sendable {
     let `protocol`: Int
     let id: BeadID
     let prompt: String
@@ -144,7 +148,7 @@ struct LaterStarted: Decodable, Equatable, Sendable {
 }
 
 /// `later save`.
-struct LaterSaved: Decodable, Equatable, Sendable {
+struct LaterSaved: LaterReply, Equatable, Sendable {
     let `protocol`: Int
     let id: BeadID
     let title: String
@@ -178,7 +182,7 @@ struct LaterDecodeError: Error, Equatable, Sendable, CustomStringConvertible {
 
 extension Later {
     /// Decode one of `later`'s answers, checking its protocol version.
-    static func decode<T: Decodable>(_ type: T.Type, _ data: Data, version: (T) -> Int) -> Result<T, LaterDecodeError> {
+    static func decode<T: LaterReply>(_ type: T.Type, _ data: Data) -> Result<T, LaterDecodeError> {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { d in
             let s = try d.singleValueContainer().decode(String.self)
@@ -194,8 +198,8 @@ extension Later {
             let head = String(decoding: data.prefix(200), as: UTF8.self)
             return .failure(LaterDecodeError(description: "expected \(T.self); got “\(head)” (\(error))"))
         }
-        guard version(value) == LaterProtocol.version else {
-            return .failure(LaterDecodeError(description: "later answered protocol \(version(value)); mcmonad speaks \(LaterProtocol.version): build them together"))
+        guard value.protocol == LaterProtocol.version else {
+            return .failure(LaterDecodeError(description: "later answered protocol \(value.protocol); mcmonad speaks \(LaterProtocol.version): build them together"))
         }
         return .success(value)
     }
@@ -210,6 +214,12 @@ extension Later {
 
 // MARK: - Rows
 
+/// A change always targets one bead and uses a known CLI verb.
+package enum LaterChange: String, Sendable {
+    case snooze, wake, done
+    case putBack = "put-back"
+}
+
 /// What the launcher's rows do.
 package enum LaterAction: Equatable, Sendable {
     /// Save, with the words after the verb.
@@ -223,12 +233,7 @@ package enum LaterAction: Equatable, Sendable {
     case start(BeadID)
     case copyPrompt(BeadID)
     case openScreenshot(BeadID)
-    case snooze(BeadID)
-    /// A snoozed bead comes back now.
-    case wake(BeadID)
-    case done(BeadID)
-    /// A started bead goes back to waiting its turn.
-    case putBack(BeadID)
+    case change(LaterChange, BeadID)
 }
 
 /// A launcher row, before the launcher turns it into one of its own.
@@ -317,16 +322,16 @@ package enum Later {
                 }
             case "putBack":
                 rows.append(LaterRow(title: "Put it back: not started after all", detail: nil,
-                                     action: .putBack(id), haystack: "", symbol: "arrow.uturn.backward"))
+                                     action: .change(.putBack, id), haystack: "", symbol: "arrow.uturn.backward"))
             case "snooze":
                 rows.append(LaterRow(title: "Snooze until tomorrow", detail: "hidden from ready until then",
-                                     action: .snooze(id), haystack: "", symbol: "moon.zzz"))
+                                     action: .change(.snooze, id), haystack: "", symbol: "moon.zzz"))
             case "wake":
                 rows.append(LaterRow(title: "Wake it: ready again now", detail: nil,
-                                     action: .wake(id), haystack: "", symbol: "sun.max"))
+                                     action: .change(.wake, id), haystack: "", symbol: "sun.max"))
             case "done":
                 rows.append(LaterRow(title: "Done: close \(id)", detail: nil,
-                                     action: .done(id), haystack: "", symbol: "checkmark.circle"))
+                                     action: .change(.done, id), haystack: "", symbol: "checkmark.circle"))
             default:
                 continue
             }

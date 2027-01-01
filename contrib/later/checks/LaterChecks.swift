@@ -51,7 +51,7 @@ enum LaterChecks {
     """
 
     static func snapshot() -> LaterSnapshot {
-        switch Later.decode(LaterSnapshot.self, Data(snapshotJSON.utf8), version: { $0.protocol }) {
+        switch Later.decode(LaterSnapshot.self, Data(snapshotJSON.utf8)) {
         case .success(let s): return s
         case .failure(let e): expect(false, "the snapshot decodes: \(e)"); fatalError()
         }
@@ -66,19 +66,19 @@ enum LaterChecks {
         expect(s.beads[1].waitsFor == [BeadID(raw: "later-u3r")] && s.beads[1].standing == .waiting, "waits for")
         expect(s.beads[0].origin?.savedAt == Date.iso("2026-11-15T22:16:23.759672Z"), "fractional seconds")
 
-        if case .success(let st) = Later.decode(LaterStarted.self, Data(startedJSON.utf8), version: { $0.protocol }) {
+        if case .success(let st) = Later.decode(LaterStarted.self, Data(startedJSON.utf8)) {
             expect(st.claimed && st.origin?.window == .wayland(identifier: "toplevel-9"), "started, from Linux")
         } else { expect(false, "started decodes") }
 
         let v2 = snapshotJSON.replacingOccurrences(of: "\"protocol\":1", with: "\"protocol\":2")
-        if case .failure(let e) = Later.decode(LaterSnapshot.self, Data(v2.utf8), version: { $0.protocol }) {
+        if case .failure(let e) = Later.decode(LaterSnapshot.self, Data(v2.utf8)) {
             expect(e.description.contains("protocol 2"), "another version says which: \(e)")
         } else { expect(false, "protocol 2 must be refused") }
-        if case .failure(let e) = Later.decode(LaterSnapshot.self, Data("later: no".utf8), version: { $0.protocol }) {
+        if case .failure(let e) = Later.decode(LaterSnapshot.self, Data("later: no".utf8)) {
             expect(e.description.contains("later: no"), "garbage is quoted")
         } else { expect(false, "garbage must be refused") }
         let oddStanding = snapshotJSON.replacingOccurrences(of: "\"standing\":\"ready\"", with: "\"standing\":\"maybe\"")
-        if case .success = Later.decode(LaterSnapshot.self, Data(oddStanding.utf8), version: { $0.protocol }) {
+        if case .success = Later.decode(LaterSnapshot.self, Data(oddStanding.utf8)) {
             expect(false, "a standing protocol 1 does not have is refused")
         }
     }
@@ -107,17 +107,17 @@ enum LaterChecks {
 
         let a = Later.actionRows(s.beads[0], originAlive: true)
         let ready = s.beads[0].id
-        expect(a.map(\.action) == [.start(ready), .copyPrompt(ready), .openScreenshot(ready), .snooze(ready), .done(ready)],
+        expect(a.map(\.action) == [.start(ready), .copyPrompt(ready), .openScreenshot(ready), .change(.snooze, ready), .change(.done, ready)],
                "the ready bead's actions, as later allows them")
         expect(a.first?.title.hasPrefix("Start: copy the prompt, and go back to codex") == true, "start, window alive")
         let gone = Later.actionRows(s.beads[0], originAlive: false)
         expect(gone.first?.title.contains("workspace 3") == true, "window gone: its workspace")
         let blocked = s.beads[1].id
         let b = Later.actionRows(s.beads[1], originAlive: false)
-        expect(b.map(\.action) == [.copyPrompt(blocked), .snooze(blocked)], "a blocked bead is neither started nor closed")
+        expect(b.map(\.action) == [.copyPrompt(blocked), .change(.snooze, blocked)], "a blocked bead is neither started nor closed")
         let woken = LaterBead(id: blocked, title: "t", status: "deferred", standing: .waiting, priority: 2, createdAt: Date(),
                               deferUntil: nil, labels: [], origin: nil, waitsFor: [], actions: ["wake", "prompt", "done", "teleport"])
-        expect(Later.actionRows(woken, originAlive: false).map(\.action) == [.wake(blocked), .copyPrompt(blocked), .done(blocked)],
+        expect(Later.actionRows(woken, originAlive: false).map(\.action) == [.change(.wake, blocked), .copyPrompt(blocked), .change(.done, blocked)],
                "a snoozed bead is woken; an action this launcher does not know is left out")
 
         let src = LaterSource(window: .mac(windowId: 1, pid: 1), app: "Ghostty", title: "codex", workspace: "3")
@@ -180,12 +180,12 @@ enum LaterChecks {
         let args = (try? String(contentsOfFile: cli + ".prompt.args", encoding: .utf8)) ?? ""
         expect(args == "prompt\nlater-u3r\n", "prompt arguments: \(args)")
 
-        if case .failure(.exited(let verb, let status, let err)) = await inbox.done(BeadID(raw: "later-x")) {
-            expect(verb == "done" && status == 1 && err == "bd close failed with status 1: no issue found matching later-x", "stderr kept, prefix dropped: \(err)")
+        if case .failure(.exited(let verb, let status, let err)) = await inbox.change(.done, BeadID(raw: "later-x")) {
+            expect(verb == "done" && status == .exited(1) && err == "bd close failed with status 1: no issue found matching later-x", "stderr kept, prefix dropped: \(err)")
         } else { expect(false, "a non-zero exit is a fault") }
 
         let t0 = Date()
-        if case .failure(.timedOut(_, let secs)) = await inbox.snooze(BeadID(raw: "later-x")) {
+        if case .failure(.timedOut(_, let secs)) = await inbox.change(.snooze, BeadID(raw: "later-x")) {
             expect(secs == 1 && Date().timeIntervalSince(t0) < 4, "stopped at the deadline")
         } else { expect(false, "a hung call times out") }
 

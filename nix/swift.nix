@@ -15,6 +15,8 @@ let
       ../core/Tests/Server
     ] ++ lib.optionals desktop [
       ../core/Sources/MCDesktop
+      ../core/Sources/MCProcess
+      ../core/Tests/Process
     ]);
   };
   # Copy only the language-specific source into the store. Selecting

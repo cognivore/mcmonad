@@ -26,15 +26,17 @@ func contrib(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target
 }
 
 let desktop: [Target] = [
+    .target(name: "MCProcess"),
+    .testTarget(name: "ProcessChecks", dependencies: ["MCProcess"], path: "Tests/Process"),
     .target(name: "MCObjCGuard", path: "Contrib/voice/guard"),
     .target(name: "MCLinkWire", path: "Contrib/links/wire"),
     contrib("Search"),
     contrib("Notice"),
     contrib("Capture", ["MCSearch", "MCWindowModel"]),
     contrib("Index", ["MCWindowModel", "MCCapture"]),
-    contrib("Later", ["MCWindowModel", "MCCapture", "MCNotice"]),
-    contrib("Ask", ["MCWindowModel", "MCSearch", "MCLog"]),
-    contrib("Awake"),
+    contrib("Later", ["MCProcess", "MCWindowModel", "MCCapture", "MCNotice"]),
+    contrib("Ask", ["MCProcess", "MCWindowModel", "MCSearch", "MCLog"]),
+    contrib("Awake", ["MCProcess"]),
     contrib("Voice", ["MCObjCGuard"]),
     contrib("Timer", ["MCWindowModel", "MCNotice"]),
     contrib("Overlay", ["MCWindowModel", "MCLog"]),

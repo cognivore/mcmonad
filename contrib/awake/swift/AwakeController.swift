@@ -1,4 +1,5 @@
 import Foundation
+import MCProcess
 import os
 import ServiceManagement
 
@@ -225,43 +226,27 @@ package final class AwakeController {
         guard previewAsking == nil, let length = previewWanted else { return }
         previewAsking = length
         previewWanted = nil
-        let cli = self.cli
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let answer = Self.check(cli: cli, length: length)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.previewAsking = nil
-                    self.lastPreview = (length, answer, Date())
-                    self.askNextPreview()
-                    self.onPreview?()
-                }
-            }
+        Task { [weak self, cli] in
+            let answer = await Self.check(cli: cli, length: length)
+            guard let self else { return }
+            previewAsking = nil
+            lastPreview = (length, answer, Date())
+            askNextPreview()
+            onPreview?()
         }
     }
 
-    /// One `awake check <length> --json`, waited for at most `checkDeadline`.
-    nonisolated static func check(cli: String, length: String) -> Preview {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: cli)
-        p.arguments = ["check"] + words(length) + ["--json"]
-        let out = Pipe()
-        p.standardInput = FileHandle.nullDevice
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
+    /// Check can return a useful refusal with a nonzero exit status.
+    nonisolated static func check(cli: String, length: String) async -> Preview {
+        let exit: Helper.Exit
         do {
-            try p.run()
+            exit = try await Helper(cli, ["check"] + words(length) + ["--json"]).run(timeout: checkDeadline)
         } catch {
-            return .unreadable("awake could not start: \(error.localizedDescription)")
+            return .unreadable("awake check failed: \(error.localizedDescription)")
         }
-        let stop = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + checkDeadline, execute: stop)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        stop.cancel()
-        var buffer = data + Data([0x0A])
+        var buffer = exit.stdout + Data([0x0A])
         guard let line = AwakeProtocol.takeLines(&buffer).first else {
-            return .unreadable("awake check said nothing (status \(p.terminationStatus))")
+            return .unreadable("awake check said nothing. The command \(exit.status).")
         }
         switch AwakeProtocol.decode(line) {
         case .success(let report): return .answer(report)

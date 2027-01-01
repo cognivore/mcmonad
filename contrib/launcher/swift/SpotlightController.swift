@@ -105,7 +105,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     private let askRunner: AskRunner
     private var approval = QuestionApproval<NSAlert>()
     private var askTicker: Timer?
-    private static let askDeadline: TimeInterval = 120
+    private static let indexDeadline: TimeInterval = 120
     private let voice = VoiceInput()
     private var permission = VoicePermission.unknown
     private let results = LauncherResults()
@@ -471,10 +471,9 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
             later.copyPrompt(id)
             dismiss(restoringFocus: true)
         case .openScreenshot(let id): dismiss { later.openScreenshot(id) }
-        case .snooze(let id):         updateBead { later.snooze(id) }
-        case .done(let id):           updateBead { later.done(id) }
-        case .putBack(let id):        updateBead { later.putBack(id) }
-        case .wake(let id):           updateBead { later.wake(id) }
+        case .change(let change, let id):
+            later.change(change, id)
+            if case .laterBead = state { cancel() }
         }
     }
 
@@ -483,11 +482,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         mode = .later
         enter(.laterBead(id, returnQuery: query), query: "")
         panel?.makeFirstResponder(searchField)
-    }
-
-    private func updateBead(_ apply: () -> Void) {
-        apply()
-        if case .laterBead = state { cancel() }
     }
 
     // MARK: - Questions to the model ("where is …", "what's up")
@@ -604,9 +598,8 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     private func askTick() {
         guard state.started != nil else { return }
-        if state.timedOut(at: Date(), deadline: Self.askDeadline) {
-            askRunner.cancel()
-            finishAsk(.failed("no answer within \(Int(Self.askDeadline)) s; the call was stopped"))
+        if state.indexTimedOut(at: Date(), deadline: Self.indexDeadline) {
+            finishAsk(.failed("screen indexing did not finish within \(Int(Self.indexDeadline)) s. No question was sent."))
             return
         }
         updateHint()

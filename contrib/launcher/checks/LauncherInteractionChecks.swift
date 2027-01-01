@@ -278,10 +278,9 @@ enum LauncherInteractionChecks {
         #expect(!LauncherPage.laterBead(id, returnQuery: "").acceptsTyping)
         #expect(LauncherPage.browsing.acceptsTyping && LauncherPage.timerPrompt.acceptsTyping)
 
-        // Route switches from Codex to Claude, respects deadline, and finishes once.
+        // Route switches preserve elapsed time. Only the runner can time a question out.
         var active = asking
-        #expect(!active.timedOut(at: t0.addingTimeInterval(119), deadline: 120))
-        #expect(active.timedOut(at: t0.addingTimeInterval(120), deadline: 120))
+        #expect(!active.indexTimedOut(at: t0.addingTimeInterval(121), deadline: 120))
         let routed = active.route(to: .claude)
         #expect(routed)
         #expect(active == .asking(question, engine: .claude, started: t0))
@@ -301,7 +300,8 @@ enum LauncherInteractionChecks {
         var reindexing = indexing
         let didSwitch = reindexing.route(to: .claude)
         #expect(!didSwitch)
-        #expect(reindexing.timedOut(at: t0.addingTimeInterval(120), deadline: 120))
+        #expect(!reindexing.indexTimedOut(at: t0.addingTimeInterval(119), deadline: 120))
+        #expect(reindexing.indexTimedOut(at: t0.addingTimeInterval(120), deadline: 120))
         let timeout = reindexing.finish(at: t0.addingTimeInterval(120))
         let timedOut = try #require(timeout)
         #expect(timedOut.question == nil && timedOut.elapsed == 120)

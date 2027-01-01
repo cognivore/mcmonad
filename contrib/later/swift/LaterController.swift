@@ -196,34 +196,18 @@ package final class LaterController: NSObject, NSMenuDelegate {
 
     /// The inbox as a page: its graph, screenshots and everything saved.
     package func openView() {
-        guard let inbox else { return }
-        mutate { await inbox.view() }
+        mutate { await $0.view() }
     }
 
-    package func snooze(_ id: BeadID) {
-        guard let inbox else { return }
-        mutate { await inbox.snooze(id) }
-    }
-
-    package func done(_ id: BeadID) {
-        guard let inbox else { return }
-        mutate { await inbox.done(id) }
-    }
-
-    package func wake(_ id: BeadID) {
-        guard let inbox else { return }
-        mutate { await inbox.wake(id) }
-    }
-
-    package func putBack(_ id: BeadID) {
-        guard let inbox else { return }
-        mutate { await inbox.putBack(id) }
+    package func change(_ change: LaterChange, _ id: BeadID) {
+        mutate { await $0.change(change, id) }
     }
 
     /// Run one call, keep its fault if it failed, then read the inbox.
-    private func mutate(_ change: @escaping @Sendable () async -> Result<Void, LaterFault>) {
+    private func mutate(_ call: @escaping @Sendable (LaterInbox) async -> Result<Void, LaterFault>) {
+        guard let inbox else { return }
         Task { @MainActor [weak self] in
-            let result = await change()
+            let result = await call(inbox)
             guard let self else { return }
             if case .failure(let f) = result { self.fault = f }
             self.refresh()

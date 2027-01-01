@@ -1,4 +1,5 @@
 import Foundation
+import MCProcess
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
@@ -22,7 +23,8 @@ enum ClaudeRoutes {
     static let commandDeadline: TimeInterval = 60
 
     /// The secret, or why it could not be had (never the secret's text).
-    static func fetch(_ secret: ClaudeAccess.Secret, deadline: TimeInterval = commandDeadline) async -> Result<String, ClaudeAccess.Problem> {
+    static func fetch(_ secret: ClaudeAccess.Secret, deadline: TimeInterval = commandDeadline,
+                      permits: @escaping @Sendable () -> Bool = { true }) async -> Result<String, ClaudeAccess.Problem> {
         switch secret {
         case .file(let raw):
             let path = raw.hasPrefix("~/") ? NSHomeDirectory() + String(raw.dropFirst(1)) : raw
@@ -38,86 +40,43 @@ enum ClaudeRoutes {
             }
             return ClaudeAccess.credential(text).mapError { ClaudeAccess.Problem("\(path) \($0.why)") }
         case .command(let argv):
-            return await run(argv, deadline: deadline).flatMap { ClaudeAccess.credential($0).mapError { ClaudeAccess.Problem("\(argv[0]) printed a value that \($0.why)") } }
+            guard let name = argv.first, !name.isEmpty else { return .failure(ClaudeAccess.Problem("No credential program was specified.")) }
+            return await command(name, Array(argv.dropFirst()), deadline, permits).flatMap {
+                ClaudeAccess.credential($0).mapError { ClaudeAccess.Problem("\(name) printed a value that \($0.why)") }
+            }
         }
     }
 
-    /// Runs `argv` with no input and its errors discarded; its output, if
-    /// it exits 0 within `commandDeadline`.
-    private static func run(_ argv: [String], deadline: TimeInterval) async -> Result<String, ClaudeAccess.Problem> {
+    private static func command(_ name: String, _ arguments: [String], _ deadline: TimeInterval,
+                                _ permits: @escaping @Sendable () -> Bool) async -> Result<String, ClaudeAccess.Problem> {
         let env = ProcessInfo.processInfo.environment
         let user = env["USER"] ?? NSUserName()
         let path = Ask.CLI(inherited: env, home: NSHomeDirectory(), user: user).helperPath
         let executable: String
-        if argv[0].hasPrefix("/") {
-            executable = argv[0]
-        } else if let found = path.split(separator: ":").map({ "\($0)/\(argv[0])" })
+        if name.hasPrefix("/") {
+            executable = name
+        } else if let found = path.split(separator: ":").map({ "\($0)/\(name)" })
             .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
             executable = found
         } else {
-            return .failure(ClaudeAccess.Problem("\(argv[0]) is not on \(path)"))
+            return .failure(ClaudeAccess.Problem("\(name) is not on \(path)"))
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: executable)
-        p.arguments = Array(argv.dropFirst())
         var childEnv = env
         childEnv["PATH"] = path
-        p.environment = childEnv
-        p.standardInput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        let out = Pipe()
-        p.standardOutput = out
-        return await withCheckedContinuation { (done: CheckedContinuation<Result<String, ClaudeAccess.Problem>, Never>) in
-            let once = Once()
-            // The output is read to its end on its own thread; the answer
-            // needs both that end and the exit. A child the command left
-            // behind can hold the pipe open for ever: the deadline answers
-            // then, whatever else has or has not happened.
-            let output = Output()
-            let finished = DispatchGroup()
-            finished.enter()
-            finished.enter()
-            DispatchQueue.global().async {
-                output.data = out.fileHandleForReading.readDataToEndOfFile()
-                finished.leave()
+        do {
+            let helper = Helper(executable, arguments, environment: childEnv, limit: 64 * 1024)
+            let result = try await helper.run(timeout: deadline, permits: permits)
+            guard result.status == .exited(0) else {
+                return .failure(ClaudeAccess.Problem("\(name) \(result.status)"))
             }
-            p.terminationHandler = { _ in finished.leave() }
-            do {
-                try p.run()
-            } catch {
-                try? out.fileHandleForWriting.close()   // lets the reader thread end
-                once.run { done.resume(returning: .failure(ClaudeAccess.Problem("\(argv[0]) could not start: \(error.localizedDescription)"))) }
-                return
+            guard let text = String(data: result.stdout, encoding: .utf8) else {
+                return .failure(ClaudeAccess.Problem("The credential command did not return UTF-8."))
             }
-            finished.notify(queue: .global()) {
-                guard p.terminationReason == .exit, p.terminationStatus == 0 else {
-                    once.run { done.resume(returning: .failure(ClaudeAccess.Problem("\(argv[0]) exited with status \(p.terminationStatus)"))) }
-                    return
-                }
-                once.run { done.resume(returning: .success(String(decoding: output.data, as: UTF8.self))) }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + deadline) {
-                if p.isRunning { p.terminate() }
-                once.run { done.resume(returning: .failure(ClaudeAccess.Problem("\(argv[0]) gave nothing within \(Int(deadline)) s"))) }
-            }
-        }
-    }
-
-    /// What the reader thread read, handed to whoever answers.
-    private final class Output: @unchecked Sendable {
-        var data = Data()
-    }
-
-    /// Resumes a continuation once, whichever of several paths gets there.
-    private final class Once: @unchecked Sendable {
-        private let lock = NSLock()
-        private var done = false
-        func run(_ body: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard !done else { return }
-            done = true
-            body()
+            return .success(text)
+        } catch Helper.Failure.expired {
+            return .failure(ClaudeAccess.Problem("\(name) did not finish before its deadline"))
+        } catch {
+            return .failure(ClaudeAccess.Problem("\(name): \(error.localizedDescription)"))
         }
     }
 }

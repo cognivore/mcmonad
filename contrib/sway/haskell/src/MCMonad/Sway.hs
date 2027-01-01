@@ -53,12 +53,12 @@ module MCMonad.Sway
     , findVisible
     ) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, unless, when)
 import Data.Bits ((.|.))
-import Data.List (sort, sortBy)
+import Data.List (find, sort)
+import Data.List.NonEmpty (nonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Ord (comparing)
 import qualified Data.Set as Set
 import qualified XMonad.StackSet as W
 
@@ -100,29 +100,9 @@ swayLayout = Layout (I3Layout Nothing SplitH 0 28.0)
 -- resize mode, sticky toggle, and scratchpad support.
 swayKeys :: MConfig Layout -> Map (Modifiers, KeyCode) (M ())
 swayKeys conf = Map.fromList $
-    -- Focus / resize (mode-aware: resize mode changes h/j/k/l)
-    -- Normal mode: directional spatial focus (like i3/Sway)
-    -- Resize mode: directional container resize (tiled) or edge resize (floating)
-    [ ((m, kH),                    modeAction "resize"
-                                       (resizeOrFloat SplitH (-0.05))
-                                       (focusDir DirLeft))
-    , ((m, kJ),                    modeAction "resize"
-                                       (resizeOrFloat SplitV 0.05)
-                                       (focusDir DirDown))
-    , ((m, kK),                    modeAction "resize"
-                                       (resizeOrFloat SplitV (-0.05))
-                                       (focusDir DirUp))
-    , ((m, kL),                    modeAction "resize"
-                                       (resizeOrFloat SplitH 0.05)
-                                       (focusDir DirRight))
-    , ((m, kReturn),               modeAction "resize"
-                                       exitMode
-                                       (spawn (terminal conf)))
-    -- Directional window movement (i3's move left/right/up/down)
-    , ((m .|. shiftMask, kH),      moveDir DirLeft)
-    , ((m .|. shiftMask, kJ),      moveDir DirDown)
-    , ((m .|. shiftMask, kK),      moveDir DirUp)
-    , ((m .|. shiftMask, kL),      moveDir DirRight)
+    concatMap directionKeys [(kH, DirLeft), (kJ, DirDown), (kK, DirUp), (kL, DirRight)]
+    ++
+    [ ((m, kReturn), modeAction "resize" exitMode (spawn (terminal conf)))
 
     -- Kill / restart
     , ((m .|. shiftMask, kQ),      kill)
@@ -138,19 +118,9 @@ swayKeys conf = Map.fromList $
     , ((m, kT), sendMessage ToggleTabbed)  -- toggle tabbed/split
     , ((m, kA), sendMessage FocusParent)   -- focus parent container
 
-    -- Fullscreen toggle (float at full screen or unfloat)
-    , ((m, kF), withFocused $ \w -> do
-            ws <- gets windowset
-            if Map.member w (W.floating ws)
-                then windows (W.sink w)
-                else windows (W.float w (W.RationalRect 0 0 1 1)))
-
-    -- Floating toggle
-    , ((m, kSpace), withFocused $ \w -> do
-            ws <- gets windowset
-            if Map.member w (W.floating ws)
-                then windows (W.sink w)
-                else windows (W.float w (W.RationalRect 0.1 0.1 0.8 0.8)))
+    -- Fullscreen and regular floating share the same return to tiling.
+    , ((m, kF), toggleFloat (W.RationalRect 0 0 1 1))
+    , ((m, kSpace), toggleFloat defaultFloat)
 
     -- Sticky toggle (window follows across workspace switches)
     , ((m, kW), toggleSticky)
@@ -162,16 +132,26 @@ swayKeys conf = Map.fromList $
     , ((m .|. shiftMask, kSemicolon),  cycleGlobal Next)
     ]
     ++
-    -- Workspace switching: learnedAffinity-aware (THE difference from defaultKeys)
-    [ ((m, key), affinityView ws')
-    | (ws', key) <- zip (mcWorkspaces conf) [k1, k2, k3, k4, k5, k6, k7, k8, k9]
-    ]
-    ++
-    [ ((m .|. shiftMask, key), affinityShift ws')
-    | (ws', key) <- zip (mcWorkspaces conf) [k1, k2, k3, k4, k5, k6, k7, k8, k9]
-    ]
+    concatMap workspaceKeys (zip (mcWorkspaces conf) [k1, k2, k3, k4, k5, k6, k7, k8, k9])
   where
     m = modMask conf
+    workspaceKeys (tag, key) =
+        [ ((m, key), affinityView tag)
+        , ((m .|. shiftMask, key), affinityShift tag)
+        ]
+    directionKeys (key, dir) =
+        let (axis, sign) = motion dir
+            resize = resizeOrFloat axis (fromIntegral sign * 0.05)
+        in [ ((m, key), modeAction "resize" resize (focusDir dir))
+           , ((m .|. shiftMask, key), moveDir dir)
+           ]
+
+defaultFloat :: W.RationalRect
+defaultFloat = W.RationalRect 0.1 0.1 0.8 0.8
+
+toggleFloat :: W.RationalRect -> M ()
+toggleFloat rect = withFocused $ \w -> windows $ \ws ->
+    if Map.member w (W.floating ws) then W.sink w ws else W.float w rect ws
 
 -- ---------------------------------------------------------------------------
 -- Input modes
@@ -186,20 +166,15 @@ enterMode mode = do
 
 -- | Return to the default input mode.
 exitMode :: M ()
-exitMode = do
-    modify $ \s -> s { inputMode = "default" }
-    refreshModeIndicator
+exitMode = enterMode "default"
 
 -- | Update the workspace indicator to reflect the current input mode.
 -- Shows a dagger (†) when in a non-default mode.
 refreshModeIndicator :: M ()
 refreshModeIndicator = do
-    ws <- gets windowset
+    tag <- gets (W.currentTag . windowset)
     mode <- gets inputMode
-    let tag = W.tag (W.workspace (W.current ws))
-        indicator = if mode /= "default"
-                    then tag ++ " \x2020"
-                    else tag
+    let indicator = tag ++ if mode == "default" then "" else " \x2020"
     withConnection $ \conn ->
         io $ sendCommand conn (SetWorkspaceIndicator indicator)
 
@@ -217,25 +192,23 @@ modeAction modeName modeAct defaultAct = do
 resizeOrFloat :: SplitDir -> Double -> M ()
 resizeOrFloat dir delta = withFocused $ \w -> do
     ws <- gets windowset
+    let grow size = max 0.05 (size + toRational delta)
     case Map.lookup w (W.floating ws) of
-        Just (W.RationalRect rx ry rw rh) ->
-            let (rx', ry', rw', rh') = case dir of
-                    SplitH -> (rx, ry, max 0.05 (rw + toRational delta), rh)
-                    SplitV -> (rx, ry, rw, max 0.05 (rh + toRational delta))
-            in windows (W.float w (W.RationalRect rx' ry' rw' rh'))
-        Nothing ->
-            sendMessage (ResizeDir dir delta)
+        Just (W.RationalRect x y width height) -> windows $ W.float w $ case dir of
+            SplitH -> W.RationalRect x y (grow width) height
+            SplitV -> W.RationalRect x y width (grow height)
+        Nothing -> sendMessage (ResizeDir dir delta)
 
 -- | Move the focused window in the given direction within the i3 tree.
 -- Matches i3/Sway's @move left\/right\/up\/down@.
 moveDir :: Direction2D -> M ()
-moveDir dir =
-    let (splitDir, delta) = case dir of
-            DirLeft  -> (SplitH, -1)
-            DirRight -> (SplitH, 1)
-            DirUp    -> (SplitV, -1)
-            DirDown  -> (SplitV, 1)
-    in sendMessage (MoveDir splitDir delta)
+moveDir = sendMessage . uncurry MoveDir . motion
+
+motion :: Direction2D -> (SplitDir, Int)
+motion DirLeft  = (SplitH, -1)
+motion DirRight = (SplitH, 1)
+motion DirUp    = (SplitV, -1)
+motion DirDown  = (SplitV, 1)
 
 -- ---------------------------------------------------------------------------
 -- Sticky windows
@@ -254,8 +227,7 @@ toggleSticky = withFocused $ \w -> do
         else do
             -- Sticky requires floating — auto-float if tiled
             ws <- gets windowset
-            when (not $ Map.member w (W.floating ws)) $
-                windows (W.float w (W.RationalRect 0.1 0.1 0.8 0.8))
+            unless (Map.member w (W.floating ws)) $ windows (W.float w defaultFloat)
             modify $ \st -> st { sticky = Set.insert w (sticky st) }
 
 -- ---------------------------------------------------------------------------
@@ -275,61 +247,33 @@ toggleSticky = withFocused $ \w -> do
 toggleScratchpad :: String -> String -> M ()
 toggleScratchpad name cmd = do
     pads <- gets scratchpads
-    case Map.lookup name pads of
-        Just wr -> do
-            ws <- gets windowset
-            if W.member wr ws
-                then do
-                    -- Window exists in the StackSet
-                    let ct = W.currentTag ws
-                    case W.findTag wr ws of
-                        Just tag | tag == ct -> do
-                            -- On current workspace: save geometry and hide
-                            case Map.lookup wr (W.floating ws) of
-                                Just rr -> modify $ \s -> s
-                                    { scratchpadRects = Map.insert name rr
-                                                            (scratchpadRects s) }
-                                Nothing -> return ()
-                            windows (W.shift "NSP" . W.focusWindow wr)
-                        _ -> do
-                            -- Elsewhere: bring to current workspace, restore saved geometry
-                            -- First hide any other visible scratchpads
-                            hideOtherScratchpads name
-                            savedRects <- gets scratchpadRects
-                            let rr = case Map.lookup name savedRects of
-                                        Just r  -> r
-                                        Nothing -> W.RationalRect 0.1 0.05 0.8 0.6
-                            windows $ \ws' ->
-                                W.float wr rr
-                                $ W.shiftWin (W.currentTag ws') wr ws'
-                else do
-                    -- Window was destroyed, clear and re-spawn
-                    modify $ \s -> s { scratchpads = Map.delete name (scratchpads s)
-                                     , scratchpadRects = Map.delete name (scratchpadRects s) }
-                    modify $ \s -> s { pendingScratchpad = Just name }
-                    spawn cmd
-        Nothing -> do
-            -- Not registered yet, spawn and register on creation
+    ws <- gets windowset
+    let start = do
             modify $ \s -> s { pendingScratchpad = Just name }
             spawn cmd
+        here w = W.findTag w ws == Just (W.currentTag ws)
+    case Map.lookup name pads of
+        Nothing -> start
+        Just w | not (W.member w ws) -> do
+            modify $ \s -> s { scratchpads = Map.delete name pads
+                             , scratchpadRects = Map.delete name (scratchpadRects s) }
+            start
+        Just w | here w -> hideScratchpad name w
+        Just w -> do
+            forM_ (Map.toList pads) $ \(other, pad) ->
+                when (other /= name && here pad) (hideScratchpad other pad)
+            rect <- gets (Map.findWithDefault initial name . scratchpadRects)
+            windows $ \current -> W.float w rect (W.shiftWin (W.currentTag current) w current)
+  where
+    initial = W.RationalRect 0.1 0.05 0.8 0.6
 
--- | Hide all scratchpads on the current workspace except the named one.
-hideOtherScratchpads :: String -> M ()
-hideOtherScratchpads except = do
-    pads <- gets scratchpads
-    ws <- gets windowset
-    let ct = W.currentTag ws
-        visible = [ (n, wr) | (n, wr) <- Map.toList pads
-                  , n /= except
-                  , W.findTag wr ws == Just ct ]
-    mapM_ (\(n, wr) -> do
-        ws' <- gets windowset
-        case Map.lookup wr (W.floating ws') of
-            Just rr -> modify $ \s -> s
-                { scratchpadRects = Map.insert n rr (scratchpadRects s) }
-            Nothing -> return ()
-        windows (W.shift "NSP" . W.focusWindow wr)
-        ) visible
+-- Save each pad's actual geometry before moving it off screen.
+hideScratchpad :: String -> WindowRef -> M ()
+hideScratchpad name w = do
+    rect <- gets (Map.lookup w . W.floating . windowset)
+    forM_ rect $ \r -> modify $ \s ->
+        s { scratchpadRects = Map.insert name r (scratchpadRects s) }
+    windows (W.shift "NSP" . W.focusWindow w)
 
 -- ---------------------------------------------------------------------------
 -- Affinity-aware workspace switching
@@ -350,28 +294,10 @@ affinityView :: String -> M ()
 affinityView tag = do
     ws <- gets windowset
     aff <- gets learnedAffinity
-    let currentSid  = W.screen (W.current ws)
-        currentTag' = W.tag (W.workspace (W.current ws))
-        visibleSids = map W.screen (W.visible ws)
-
-    if tag == currentTag'
-        then return ()  -- already here
-        else case findVisible tag ws of
-            Just _ ->
-                -- Workspace is visible on another screen: focus it
-                windows (W.view tag)
-            Nothing ->
-                -- Workspace is hidden
-                case Map.lookup tag aff of
-                    Just sid | sid /= currentSid
-                             , sid `elem` visibleSids ->
-                        -- Affinity points to a different visible screen:
-                        -- show the workspace there and focus that screen
-                        windows (viewOnScreen sid tag)
-                    _ ->
-                        -- No learnedAffinity, or learnedAffinity is current screen,
-                        -- or learnedAffinity screen doesn't exist
-                        windows (W.view tag)
+    when (tag /= W.currentTag ws) $ windows $ case Map.lookup tag aff of
+        Just sid | Nothing <- findVisible tag ws
+                 , sid `elem` map W.screen (W.visible ws) -> viewOnScreen sid tag
+        _ -> W.view tag
 
 -- | Shift the focused window to workspace @tag@, without changing focus.
 -- Affinity update happens automatically via 'updateAffinities' in 'windows'.
@@ -388,25 +314,18 @@ data Direction = Prev | Next deriving (Eq, Show)
 -- Matches Sway's @workspace prev_on_output@ / @workspace next_on_output@.
 cycleOnOutput :: Direction -> M ()
 cycleOnOutput dir = do
-    ws <- gets windowset
+    sid <- gets (W.screen . W.current . windowset)
     aff <- gets learnedAffinity
-    let currentSid  = W.screen (W.current ws)
-        currentTag' = W.tag (W.workspace (W.current ws))
-        allTags     = sort $ map W.tag (W.workspaces ws)
-        onOutput    = filter (\t -> Map.lookup t aff == Just currentSid) allTags
-    case findNext dir currentTag' onOutput of
-        Just target -> affinityView target
-        Nothing     -> return ()
+    cycleThrough dir (\tag -> Map.lookup tag aff == Just sid)
 
 -- | Cycle through all workspaces (any output).
 cycleGlobal :: Direction -> M ()
-cycleGlobal dir = do
-    ws <- gets windowset
-    let currentTag' = W.tag (W.workspace (W.current ws))
-        allTags     = sort $ map W.tag (W.workspaces ws)
-    case findNext dir currentTag' allTags of
-        Just target -> affinityView target
-        Nothing     -> return ()
+cycleGlobal dir = cycleThrough dir (const True)
+
+cycleThrough :: Direction -> (String -> Bool) -> M ()
+cycleThrough dir include = withWindowSet $ \ws -> do
+    let tags = sort (filter include (map W.tag (W.workspaces ws)))
+    forM_ (findNext dir (W.currentTag ws) tags) affinityView
 
 -- | Find the next (or previous) tag in a list, wrapping around.
 findNext :: Direction -> String -> [String] -> Maybe String
@@ -450,30 +369,20 @@ data Direction2D = DirLeft | DirRight | DirUp | DirDown
 -- Only considers windows on visible workspaces (excludes hidden scratchpads
 -- on NSP and other hidden workspaces).
 focusDir :: Direction2D -> M ()
-focusDir dir = do
+focusDir dir = withFocused $ \focused -> do
     rects <- gets windowRects
-    ws <- gets windowset
-    let visibleWins = Set.fromList $ concatMap
-            (W.integrate' . W.stack . W.workspace)
-            (W.current ws : W.visible ws)
-    case W.peek ws of
-        Nothing -> return ()
-        Just focused ->
-            case Map.lookup focused rects of
-                Nothing -> return ()
-                Just fr ->
-                    let fc = rectCenter fr
-                        candidates =
-                            [ (w, rectCenter r)
-                            | (w, r) <- Map.toList rects
-                            , w /= focused
-                            , Set.member w visibleWins
-                            , inDirection dir fc (rectCenter r)
-                            ]
-                        sorted = sortBy (comparing (rectDist fc . snd)) candidates
-                    in case sorted of
-                        ((w, _):_) -> windows (W.focusWindow w)
-                        []         -> return ()
+    visible <- gets (Set.fromList . visibleScreenWindows . windowset)
+    forM_ (Map.lookup focused rects) $ \frame -> do
+        let origin = rectCenter frame
+            candidates =
+                [ (rectDist origin centre, w)
+                | (w, r) <- Map.toList rects, Set.member w visible
+                , let centre = rectCenter r
+                , inDirection dir origin centre
+                ]
+        -- Break distance ties by WindowRef, as in ascending map order.
+        forM_ (nonEmpty candidates) $ \choices ->
+            windows (W.focusWindow (snd (minimum choices)))
 
 rectCenter :: Rectangle -> (Double, Double)
 rectCenter (Rectangle x y w h) = (x + w / 2, y + h / 2)
@@ -492,10 +401,7 @@ rectDist (x1, y1) (x2, y2) = (x2 - x1) ** 2 + (y2 - y1) ** 2
 
 -- | Find a workspace in the visible list by tag.
 findVisible :: Eq i => i -> W.StackSet i l a sid sd -> Maybe (W.Screen i l a sid sd)
-findVisible tag ws =
-    case filter ((tag ==) . W.tag . W.workspace) (W.visible ws) of
-        (scr:_) -> Just scr
-        []      -> Nothing
+findVisible tag = find ((tag ==) . W.tag . W.workspace) . W.visible
 
 -- | View a workspace on a specific screen, then focus that screen.
 --

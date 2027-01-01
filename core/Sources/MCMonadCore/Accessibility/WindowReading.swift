@@ -27,3 +27,57 @@ func shouldReadAgain(_ info: WindowInfo, reads: Int) -> Bool {
         && (info.isFixedSize || !info.hasFullscreenButton)
         && reads < maxWindowReads
 }
+
+/// A SkyLight document can precede its Accessibility entry. A failed
+/// lookup gets a fresh chance on the next sweep. Persistent failures
+/// back off to the previous thirty-second interval.
+struct WindowAdmission {
+    enum Rejection: String { case unavailable, noCloseButton, systemUI }
+    enum Decision {
+        case accept(WindowInfo)
+        case reread
+        case deferred(Rejection, sweeps: UInt64)
+    }
+
+    private struct Miss {
+        let pid: pid_t
+        let tick, delay: UInt64
+    }
+
+    private var misses: [UInt32: Miss] = [:]
+    private var tick: UInt64 = 0
+
+    mutating func beginSweep() { tick &+= 1 }
+    mutating func forget(_ id: UInt32) { misses[id] = nil }
+
+    func due(_ snap: WindowSnapshot) -> Bool {
+        guard let last = misses[snap.windowId], last.pid == snap.pid else { return true }
+        return tick &- last.tick >= last.delay
+    }
+
+    mutating func inspect(_ snap: WindowSnapshot, _ info: WindowInfo?, reads: Int) -> Decision {
+        guard let info, info.windowId == snap.windowId, info.pid == snap.pid else {
+            return deferWindow(snap, .unavailable)
+        }
+        // Notification alerts can have both a document level and a close button.
+        switch info.bundleId {
+        case "com.apple.UserNotificationCenter", "com.apple.notificationcenterui":
+            return deferWindow(snap, .systemUI)
+        default: break
+        }
+        guard info.hasCloseButton else { return deferWindow(snap, .noCloseButton) }
+        forget(snap.windowId)
+        return shouldReadAgain(info, reads: reads) ? .reread : .accept(info)
+    }
+
+    private mutating func deferWindow(_ snap: WindowSnapshot, _ reason: Rejection) -> Decision {
+        let previous = misses[snap.windowId]
+        let last = previous.flatMap { $0.pid == snap.pid ? $0.delay : nil }
+        let delay: UInt64 = reason == .systemUI ? 15 : min(15, last.map { 2 * $0 } ?? 1)
+        misses[snap.windowId] = Miss(pid: snap.pid, tick: tick, delay: delay)
+        if misses.count > 1024, let oldest = misses.min(by: { $0.value.tick < $1.value.tick }) {
+            forget(oldest.key)
+        }
+        return .deferred(reason, sweeps: delay)
+    }
+}

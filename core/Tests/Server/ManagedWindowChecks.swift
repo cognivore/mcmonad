@@ -1,4 +1,5 @@
 import Foundation
+import MCWindowModel
 @testable import MCWindowServer
 import Testing
 
@@ -9,6 +10,83 @@ enum ManagedWindowChecks {
     ) -> WindowSnapshot {
         WindowSnapshot(windowId: id, pid: pid, frame: .zero, level: level,
                        tags: tags, attributes: attributes, parentId: parent)
+    }
+
+    private static func reading(id: UInt32 = 7, pid: pid_t = 11, close: Bool = true,
+                                fixed: Bool = false, bundle: String? = nil) -> WindowInfo {
+        WindowInfo(windowId: id, pid: pid, title: nil, appName: nil, bundleId: bundle,
+                   subrole: "AXStandardWindow", isDialog: false, isFixedSize: fixed,
+                   hasCloseButton: close, hasFullscreenButton: true, frame: .zero)
+    }
+
+    @Test static func discoveryRetriesMissesThenWaitsBetweenPersistentFailures() {
+        var policy = WindowAdmission()
+        let snap = window()
+        for ticks: UInt64 in [1, 2, 4, 8, 15, 15] {
+            #expect(policy.due(snap))
+            guard case .deferred(.unavailable, let delay) = policy.inspect(snap, nil, reads: 1) else {
+                Issue.record("A missing AX window must wait for another observation")
+                return
+            }
+            #expect(delay == ticks)
+            #expect(policy.due(window(pid: 12)))
+            for _ in 0..<ticks {
+                #expect(!policy.due(snap))
+                policy.beginSweep()
+            }
+        }
+        guard case .accept(let owner) = policy.inspect(snap, reading(), reads: 1) else {
+            Issue.record("A confirmed document should be offered to the brain")
+            return
+        }
+        #expect(owner.pid == snap.pid && policy.due(snap))
+        guard case .deferred(.noCloseButton, 1) = policy.inspect(snap, reading(close: false), reads: 1)
+        else { Issue.record("A confirmed owner must start a fresh retry budget"); return }
+        policy.forget(snap.windowId)
+        #expect(policy.due(snap))
+    }
+
+    @Test static func discoveryNeverBorrowsAnotherWindowOrAdmitsSystemAlerts() {
+        var policy = WindowAdmission()
+        let snap = window()
+        for wrong in [reading(id: 8), reading(pid: 12)] {
+            guard case .deferred(.unavailable, _) = policy.inspect(snap, wrong, reads: 1)
+            else { Issue.record("Mismatched observation must never be published"); return }
+        }
+        for bundle in ["com.apple.UserNotificationCenter", "com.apple.notificationcenterui"] {
+            guard case .deferred(.systemUI, 15) = policy.inspect(snap, reading(bundle: bundle), reads: 1)
+            else { Issue.record("System alerts are excluded even when closable"); return }
+        }
+        let replaced = window(pid: 12)
+        guard case .deferred(.unavailable, 1) = policy.inspect(replaced, nil, reads: 1)
+        else { Issue.record("A reused window ID must have its own budget"); return }
+    }
+
+    @Test static func discoveryDropsTheOldestMissWhenTheCacheIsFull() {
+        var policy = WindowAdmission()
+        let first = window(id: 1)
+        _ = policy.inspect(first, reading(id: 1, bundle: "com.apple.notificationcenterui"), reads: 1)
+        policy.beginSweep()
+        for id: UInt32 in 2...1024 { _ = policy.inspect(window(id: id), nil, reads: 1) }
+        #expect(!policy.due(first))
+        _ = policy.inspect(window(id: 1025), nil, reads: 1)
+        #expect(policy.due(first))
+        #expect((2...1025).allSatisfy { !policy.due(window(id: $0)) })
+    }
+
+    @Test static func discoveryRechecksCapabilitiesOnEitherArrivalPath() {
+        var policy = WindowAdmission()
+        let snap = window()
+        for i in 1..<maxWindowReads {
+            guard case .reread = policy.inspect(snap, reading(fixed: true), reads: i)
+            else { Issue.record("An ordinary document can still be opening"); return }
+        }
+        guard case .accept(let info) = policy.inspect(snap, reading(fixed: true), reads: maxWindowReads)
+        else { Issue.record("A limited window must eventually be reported"); return }
+        #expect(info.isFixedSize)
+        guard case .accept(let ready) = policy.inspect(snap, reading(), reads: 2)
+        else { Issue.record("Report a confirmed document without another delay"); return }
+        #expect(!ready.isFixedSize)
     }
 
     @Test static func documentsAndModalPanelsShareOneVisibilityRule() {

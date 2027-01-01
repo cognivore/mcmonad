@@ -14,26 +14,8 @@ final class EventBridge: SkyLightEventDelegate {
     private var managed = ManagedWindows()
     private var verificationFailure: SkyLightQuery.Failure?
 
-    // A busy app can fail AX classification. Retry after fifteen two-second
-    // sweeps, sooner if the window ID belongs to a different process.
-    private var rejected: [UInt32: (pid: pid_t, tick: UInt64)] = [:]
+    private var admission = WindowAdmission()
     private var settling: [UInt32: pid_t] = [:]
-    private var sweepTick: UInt64 = 0
-    private static let rejectRetryTicks: UInt64 = 15
-    private static let rejectCacheCap = 1024
-
-    /// System-UI processes whose windows must never be managed, even
-    /// though they pass the close-button test. macOS notification alerts
-    /// (UserNotificationCenter) are level-0 windows WITH close buttons —
-    /// on 2026-07-24 they were being tiled 1146x1410 onto whatever
-    /// workspace was current, focused, and then auto-dismissed seconds
-    /// later, hijacking the layout and stealing focus on every system
-    /// notification. Notification Center's banner daemon is included for
-    /// completeness (its banners are normally filtered by level anyway).
-    private static let systemUIBundleIds: Set<String> = [
-        "com.apple.UserNotificationCenter",
-        "com.apple.notificationcenterui",
-    ]
 
     init(socketServer: SocketServer, focusTracker: AXFocusTracker, displayManager: DisplayManager,
          isFocusEcho: @escaping (pid_t) -> Bool) {
@@ -49,7 +31,7 @@ final class EventBridge: SkyLightEventDelegate {
     }
 
     private func setOwner(_ owner: pid_t?, for id: UInt32) {
-        rejected[id] = nil
+        admission.forget(id)
         settling[id] = nil
         if managed[id] != owner {
             TitleHash.invalidate(windowId: id)
@@ -66,7 +48,7 @@ final class EventBridge: SkyLightEventDelegate {
     /// First retract lost windows, then offer any newly discovered ones.
     /// A reused ID must leave the old workspace before its new owner arrives.
     func reconcileWindows() {
-        sweepTick &+= 1
+        admission.beginSweep()
         validateWindows(during: .sweep)
         adoptOrphanWindows()
     }
@@ -148,64 +130,36 @@ final class EventBridge: SkyLightEventDelegate {
         for snap in SkyLightQuery.queryAllVisibleWindows() {
             guard snap.pid != ownPid else { continue }
             guard managed[snap.windowId] == nil, settling[snap.windowId] != snap.pid else { continue }
-            if let old = rejected[snap.windowId], old.pid == snap.pid,
-               sweepTick &- old.tick < Self.rejectRetryTicks { continue }
+            guard admission.due(snap) else { continue }
             adoptWindow(snap, found: .bySweep)
         }
     }
 
-    /// How a window to adopt was found.
-    private enum Found {
-        /// It has just appeared; how many times it has been read already.
-        case appearing(readsBefore: Int)
-        case bySweep
-    }
+    private enum Found { case appearing, bySweep }
 
-    /// Classify a SkyLight snapshot with AX and, if it is manageable,
-    /// register it and tell the brain. Shared by the SkyLight `created`
-    /// event and the orphan sweep so both apply exactly the same filter.
-    private func adoptWindow(_ snap: WindowSnapshot, found: Found) {
-        // Never manage our own panels and overlays.
+    /// The event and sweep paths must agree on when an AX reading is final.
+    private func adoptWindow(_ snap: WindowSnapshot, found: Found, reads: Int = 1) {
         guard snap.pid != getpid() else { return }
-
-        guard let info = AXWindowService.info(
-            windowId: snap.windowId,
-            pid: snap.pid
-        ) else {
-            // Can't read AX info — menus, tooltips, or a busy app.
-            noteRejected(snap)
-            return
-        }
-
-        // Only manage windows that have a close button — this filters
-        // out context menus, tooltips, popups, and other transient UI
-        guard info.hasCloseButton else {
-            noteRejected(snap)
-            return
-        }
-
-        // System notification alerts pass the close-button test but are
-        // transient UI all the same — never manage them.
-        if let bundleId = info.bundleId,
-           Self.systemUIBundleIds.contains(bundleId) {
-            noteRejected(snap)
-            return
-        }
-
-        if case .appearing(let readsBefore) = found {
-            if shouldReadAgain(info, reads: readsBefore + 1) {
-                readAgain(snap, reads: readsBefore + 1)
-                return
+        let reading = AXWindowService.info(windowId: snap.windowId, pid: snap.pid)
+        let info: WindowInfo
+        switch admission.inspect(snap, reading, reads: reads) {
+        case .deferred(let reason, let sweeps):
+            if found == .appearing {
+                logStderr("ADOPT: defer wid=\(snap.windowId) pid=\(snap.pid) reason=\(reason.rawValue) retrySweeps=\(sweeps)\n")
             }
-            // What the window's place was decided on, so that a window
-            // wrongly floated can be read off the log.
-            logStderr(
-                "ADOPT: wid=\(snap.windowId) pid=\(snap.pid) reads=\(readsBefore + 1) "
-                    + "standard=\(info.subrole == kAXStandardWindowSubrole as String) "
-                    + "dialog=\(info.isDialog) fixed=\(info.isFixedSize) "
-                    + "fullscreen=\(info.hasFullscreenButton)\n"
-            )
+            return
+        case .reread:
+            readAgain(snap, found: found, reads: reads)
+            return
+        case .accept(let window):
+            info = window
         }
+        logStderr(
+            "ADOPT: wid=\(snap.windowId) pid=\(snap.pid) reads=\(reads) "
+                + "standard=\(info.subrole == kAXStandardWindowSubrole as String) "
+                + "dialog=\(info.isDialog) fixed=\(info.isFixedSize) "
+                + "fullscreen=\(info.hasFullscreenButton)\n"
+        )
 
         _ = SkyLightEventObserver.shared.subscribeToWindows([snap.windowId])
         setOwner(snap.pid, for: snap.windowId)
@@ -222,7 +176,7 @@ final class EventBridge: SkyLightEventDelegate {
 
     /// Read a window that has just appeared once more in a moment. A window
     /// that goes away meanwhile was never reported, and is not.
-    private func readAgain(_ previous: WindowSnapshot, reads: Int) {
+    private func readAgain(_ previous: WindowSnapshot, found: Found, reads: Int) {
         let id = previous.windowId
         settling[id] = previous.pid
         Task { @MainActor in
@@ -234,15 +188,7 @@ final class EventBridge: SkyLightEventDelegate {
             guard settling[id] == previous.pid else { return }
             settling[id] = nil
             guard managed[id] == nil, let snap = SkyLightQuery.queryWindow(id) else { return }
-            adoptWindow(snap, found: .appearing(readsBefore: snap.pid == previous.pid ? reads : 0))
-        }
-    }
-
-    private func noteRejected(_ snapshot: WindowSnapshot) {
-        rejected[snapshot.windowId] = (snapshot.pid, sweepTick)
-        if rejected.count > Self.rejectCacheCap,
-           let oldest = rejected.min(by: { $0.value.tick < $1.value.tick }) {
-            rejected[oldest.key] = nil
+            adoptWindow(snap, found: found, reads: snap.pid == previous.pid ? reads + 1 : 1)
         }
     }
 
@@ -255,7 +201,7 @@ final class EventBridge: SkyLightEventDelegate {
             guard let snap = SkyLightQuery.queryWindow(windowId),
                   settling[windowId] != snap.pid, managed[windowId] != snap.pid else { break }
             if managed[windowId] != nil { retire(windowId, reason: .replaced) }
-            adoptWindow(snap, found: .appearing(readsBefore: 0))
+            adoptWindow(snap, found: .appearing)
 
         case .destroyed(let windowId, let spaceId):
             // A destroy notification can be spurious — SkyLight fires one

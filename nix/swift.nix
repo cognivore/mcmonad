@@ -8,6 +8,7 @@ let
     fileset = lib.fileset.unions ([
       ../core/Package.swift
       ../core/Sources/MCLog
+      ../core/Sources/MCLocalSocket
       ../core/Sources/MCWindowModel
       ../core/Sources/MCMonadCore
       ../core/Sources/MCMinimal

@@ -2,6 +2,7 @@ import MCWindowModel
 import MCWindowServer
 import Foundation
 import MCLinkWire
+import MCLocalSocket
 import os
 
 private let logger = Logger(subsystem: "com.mcmonad.core", category: "QueryServer")
@@ -90,8 +91,7 @@ package final class QueryServer: Sendable {
         self.send = send
         self.readFrame = readFrame
         self.openLink = openLink
-        let configDir = NSHomeDirectory() + "/.config/mcmonad"
-        self.path = path ?? (configDir + "/query.sock")
+        self.path = path ?? LinkPaths.socket
     }
 
     package var snapshot: OverlaySnapshot? {
@@ -107,73 +107,34 @@ package final class QueryServer: Sendable {
     }
 
     package func start() {
-        let listener: LocalListener
-        do {
-            listener = try LocalListener(path: path, backlog: 8)
-        } catch {
-            logger.error("No query listener was started. \(error)")
-            return
-        }
-        logger.info("Query server listening at \(self.path)")
-
         let clients = DispatchSemaphore(value: 12)
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                while true {
-                    let client = try listener.accept()
-                    guard clients.wait(timeout: .now()) == .success else { continue }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        defer { clients.signal() }
-                        self.serve(client)
-                    }
+        LocalListener.listen(path: path, backlog: 8, name: "Query", logger: logger) { client in
+            if clients.wait(timeout: .now()) == .success {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { clients.signal() }
+                    self.serve(client)
                 }
-            } catch {
-                logger.error("Query listener stopped. \(error)")
             }
+            return true
         }
     }
 
     func serve(_ client: FileHandle) {
         defer { try? client.close() }
-        let fd = client.fileDescriptor
-        var limit = timeval(tv_sec: 1, tv_usec: 0)
-        var on: Int32 = 1
-        guard setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
-        else {
-            logger.error("Could not bound the query response (errno \(errno)). Closing the connection.")
+        let stream: LocalStream
+        do {
+            stream = try LocalStream(client)
+        } catch {
+            logger.error("Could not configure the query stream. \(error) Closing the connection.")
             return
         }
-        guard let line = Self.readRequest(fd), var payload = response(line, fd: fd) else { return }
-        payload.append(0x0A)
         do {
-            try client.write(contentsOf: payload)
+            guard let line = try stream.firstLine(limit: 64 * 1024, by: .now() + .seconds(1)),
+                  var payload = response(line, fd: client.fileDescriptor) else { return }
+            payload.append(0x0A)
+            try stream.write(payload, by: .now() + .seconds(1))
         } catch {
-            let cause = error as NSError
-            logger.debug("Query response undelivered (\(cause.domain), code \(cause.code)). No automatic retry.")
-        }
-    }
-
-    private static func readRequest(_ fd: Int32) -> Data? {
-        // One deadline for the whole line, including a slowly arriving prefix.
-        let deadline = DispatchTime.now() + .seconds(1)
-        var line = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let now = DispatchTime.now()
-            guard now < deadline else { return nil }
-            let millis = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
-            var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ret = poll(&pollFd, 1, Int32(millis))
-            if ret < 0, errno == EINTR { continue }
-            guard ret > 0, pollFd.revents & Int16(POLLIN) != 0 else { return nil }
-            let n = Darwin.read(fd, &buffer, buffer.count)
-            if n < 0, errno == EINTR { continue }
-            guard n > 0 else { return nil }
-            let chunk = buffer.prefix(n).prefix { $0 != 0x0A }
-            guard chunk.count <= 64 * 1024 - line.count else { return nil }
-            line.append(contentsOf: chunk)
-            if chunk.count < n { return line }
+            logger.debug("Closing query connection. \(error) No automatic retry.")
         }
     }
 

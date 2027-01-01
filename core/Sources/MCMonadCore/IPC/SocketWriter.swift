@@ -1,4 +1,5 @@
 import Foundation
+import MCLocalSocket
 import os
 
 /// A serial, bounded outbox belonging to one accepted socket. Only the
@@ -9,7 +10,7 @@ final class SocketWriter: Sendable {
     let identity = Identity()
 
     private static let logger = Logger(subsystem: "com.mcmonad.core", category: "SocketServer")
-    private let handle: FileHandle
+    private let stream: LocalStream
     private let worker = DispatchQueue(label: "com.mcmonad.core.socket-writer", qos: .userInitiated)
 
     // Charge both payload and dispatch overhead, including the in-flight
@@ -23,7 +24,7 @@ final class SocketWriter: Sendable {
     static let maxPending = 1024
     static let maxBytes = 2 * (SocketServer.maxLineBytes + 1)
 
-    init(_ handle: FileHandle) { self.handle = handle }
+    init(_ stream: LocalStream) { self.stream = stream }
 
     var isOpen: Bool { state.withLock { $0.open } }
 
@@ -51,8 +52,12 @@ final class SocketWriter: Sendable {
                 }
             }
             guard isOpen else { return }
-            if let code = write(line, by: deadline), disconnect() {
-                Self.logger.warning("Writing \(line.count) bytes to client failed (errno \(code)); reconnect required")
+            do {
+                try stream.write(line, by: deadline)
+            } catch {
+                if disconnect() {
+                    Self.logger.warning("Writing \(line.count) bytes failed. \(error) Reconnect required.")
+                }
             }
         }
     }
@@ -69,34 +74,7 @@ final class SocketWriter: Sendable {
             defer { state.open = false }
             return state.open
         }
-        if wasOpen { shutdown(handle.fileDescriptor, SHUT_RDWR) }
+        if wasOpen { stream.disconnect() }
         return wasOpen
-    }
-
-    /// A per-syscall timeout would restart on every partial write. Use one
-    /// monotonic deadline for the whole line, including queueing time.
-    private func write(_ line: Data, by deadline: DispatchTime) -> Int32? {
-        let fd = handle.fileDescriptor
-        return line.withUnsafeBytes { bytes -> Int32? in
-            guard let start = bytes.baseAddress else { return nil }
-            var sent = 0
-            while sent < bytes.count {
-                let now = DispatchTime.now()
-                guard now < deadline else { return ETIMEDOUT }
-                let n = Darwin.write(fd, start + sent, bytes.count - sent)
-                if n > 0 { sent += n; continue }
-                if n == 0 { return EPIPE }
-                if errno == EINTR { continue }
-                guard errno == EAGAIN || errno == EWOULDBLOCK else { return errno }
-
-                let nanos = deadline.uptimeNanoseconds - now.uptimeNanoseconds
-                let millis = Int32((nanos + 999_999) / 1_000_000)
-                var pollFD = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&pollFD, 1, millis)
-                if ready == 0 { return ETIMEDOUT }
-                if ready < 0 && errno != EINTR { return errno }
-            }
-            return nil
-        }
     }
 }

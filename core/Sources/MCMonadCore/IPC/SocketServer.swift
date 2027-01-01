@@ -1,5 +1,6 @@
 import MCWindowModel
 import Foundation
+import MCLocalSocket
 import os
 
 private let logger = Logger(subsystem: "com.mcmonad.core", category: "SocketServer")
@@ -24,25 +25,10 @@ final class SocketServer {
     }
 
     func start() {
-        let listener: LocalListener
-        do {
-            listener = try LocalListener(path: path, backlog: 1)
-        } catch {
-            logger.error("No brain listener was started. \(error)")
-            return
-        }
-        logger.info("Socket server listening at \(self.path)")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                while true {
-                    let handle = try listener.accept()
-                    guard let self else { return }
-                    self.serve(handle)
-                }
-            } catch {
-                logger.error("Brain listener stopped. \(error)")
-            }
+        LocalListener.listen(path: path, backlog: 1, name: "Socket", logger: logger) { [weak self] handle in
+            guard let self else { return false }
+            self.serve(handle)
+            return true
         }
     }
 
@@ -51,32 +37,36 @@ final class SocketServer {
     /// applies backpressure to the reader instead of accumulating Tasks.
     nonisolated func serve(_ handle: FileHandle) {
         dispatchPrecondition(condition: .notOnQueue(.main))
-        // Darwin can block inside send even with MSG_DONTWAIT on a UNIX
-        // stream. The descriptor itself must be nonblocking so each worker
-        // waits only in its own poll.
-        let fd = handle.fileDescriptor
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
-            let code = errno
-            logger.error("Could not configure nonblocking IPC (errno \(code)); rejecting the connection")
-            return
-        }
-        let connection = SocketWriter(handle)
-        logger.info("Client connected")
-        DispatchQueue.main.sync {
-            client = connection
-            Self.$origin.withValue(connection.identity) { onClientConnected?() }
-        }
-        Self.readLoop(handle: handle) { command in
+        do {
+            let stream = try LocalStream(handle)
+            let connection = SocketWriter(stream)
+            logger.info("Client connected")
             DispatchQueue.main.sync {
-                guard connection.isOpen else { return false }
-                Self.$origin.withValue(connection.identity) { onCommand?(command) }
-                return connection.isOpen
+                client = connection
+                Self.$origin.withValue(connection.identity) { onClientConnected?() }
             }
+            defer {
+                DispatchQueue.main.sync { client = nil }
+                connection.finish()
+                logger.info("Client disconnected, waiting for reconnection")
+            }
+            let decoder = JSONDecoder()
+            try stream.readLines(limit: Self.maxLineBytes) { line in
+                guard !line.isEmpty else { return true }
+                // A decoder error can include raw window titles.
+                guard let command = try? decoder.decode(IPCCommand.self, from: line) else {
+                    logger.error("Failed to decode command (\(line.count) bytes; payload and parser details withheld for privacy)")
+                    return true
+                }
+                return DispatchQueue.main.sync {
+                    guard connection.isOpen else { return false }
+                    Self.$origin.withValue(connection.identity) { onCommand?(command) }
+                    return connection.isOpen
+                }
+            }
+        } catch {
+            logger.error("Stopping command input. \(error)")
         }
-        DispatchQueue.main.sync { client = nil }
-        connection.finish()
-        logger.info("Client disconnected, waiting for reconnection")
     }
 
     func send(_ event: IPCEvent) {
@@ -104,58 +94,4 @@ final class SocketServer {
     /// magnitude above that and exists so a peer that never sends a
     /// newline cannot grow the buffer without limit.
     nonisolated static let maxLineBytes = 8 * 1024 * 1024
-
-    private nonisolated static func readLoop(
-        handle: FileHandle, onCommand: (IPCCommand) -> Bool
-    ) {
-        let decoder = JSONDecoder()
-        let fd = handle.fileDescriptor
-        var line = Data()
-        var buf = [UInt8](repeating: 0, count: 8192)
-
-        while true {
-            var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ret = poll(&pollFd, 1, -1)
-            if ret < 0 {
-                if errno == EINTR { continue }
-                logger.warning("Poll error: \(String(cString: strerror(errno)))")
-                break
-            }
-            // POLLHUP can accompany the last complete commands. Drain any
-            // readable bytes before retiring this connection.
-            guard pollFd.revents & Int16(POLLIN) != 0 else { break }
-            let n = Darwin.read(fd, &buf, buf.count)
-            if n < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                logger.warning("Read error: \(String(cString: strerror(errno)))")
-                break
-            }
-            if n == 0 { break }
-
-            // Search each new chunk once. Check the limit before appending,
-            // including when the last byte and newline arrived together.
-            var chunk = buf.prefix(n)
-            while !chunk.isEmpty {
-                let end = chunk.firstIndex(of: 0x0a) ?? chunk.endIndex
-                let next = chunk[..<end]
-                guard next.count <= maxLineBytes - line.count else {
-                    logger.error("Command line exceeds \(maxLineBytes) bytes; disconnecting the client")
-                    return
-                }
-                line.append(contentsOf: next)
-                guard end < chunk.endIndex else { break }
-                chunk = chunk[(end + 1)...]
-                guard !line.isEmpty else { continue }
-                do {
-                    let command = try decoder.decode(IPCCommand.self, from: line)
-                    guard onCommand(command) else { return }
-                } catch {
-                    // Commands include overlay snapshots with raw window
-                    // titles; decoder descriptions can quote them as well.
-                    logger.error("Failed to decode command (\(line.count) bytes; payload and parser details withheld for privacy)")
-                }
-                line.removeAll(keepingCapacity: false)
-            }
-        }
-    }
 }

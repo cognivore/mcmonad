@@ -1,5 +1,6 @@
 import AppKit
 import MCLinkWire
+import MCLocalSocket
 
 /// mcmonad's default browser: it takes the links other programs open, finds
 /// out who opened them, and passes both to mcmonad-core. It is a process of
@@ -13,39 +14,20 @@ import MCLinkWire
 
 /// Hand a link to mcmonad-core. False when it is not there, or not routing.
 func route(_ link: WebLink, senderPids: [Int32]) -> Bool {
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return false }
-    defer { close(fd) }
-    // The core answers at once or gives the link up; never wait for long.
-    var limit = timeval(tv_sec: 3, tv_usec: 0)
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
-    var on: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-    var address = sockaddr_un()
-    address.sun_family = sa_family_t(AF_UNIX)
-    let path = Array(LinkPaths.socket.utf8)
-    guard path.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
-    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path) }
-    let connected = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
+    do {
+        let deadline = DispatchTime.now() + .seconds(3)
+        let stream = try LocalStream(connectingTo: LinkPaths.socket, by: deadline)
+        var line = try JSONEncoder().encode(OpenLinkRequest(link: link, senderPids: senderPids))
+        line.append(0x0A)
+        try stream.write(line, by: deadline)
+        // Give the server its full offer interval after the request
+        // is on the wire, even if a large URL took time to send.
+        guard let answer = try stream.firstLine(limit: 4096, by: .now() + .seconds(3)) else { return false }
+        return try JSONDecoder().decode(OpenLinkResponse.self, from: answer).accepted
+    } catch {
+        // The caller falls back to the configured browser. Never log the URL.
+        return false
     }
-    guard connected == 0,
-          var line = try? JSONEncoder().encode(OpenLinkRequest(link: link, senderPids: senderPids))
-    else { return false }
-    line.append(0x0A)
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-    guard (try? handle.write(contentsOf: line)) != nil else { return false }
-    var answer = Data()
-    var buffer = [UInt8](repeating: 0, count: 256)
-    while !answer.contains(0x0A), answer.count < 4096 {
-        let n = read(fd, &buffer, buffer.count)
-        guard n > 0 else { return false }
-        answer.append(contentsOf: buffer[0..<n])
-    }
-    return (try? JSONDecoder().decode(OpenLinkResponse.self, from: answer))?.accepted ?? false
 }
 
 /// Without mcmonad-core a link opens as it would without mcmonad.

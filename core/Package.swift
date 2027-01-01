@@ -4,10 +4,11 @@ import PackageDescription
 
 let windowServer: [Target] = [
     .target(name: "MCLog"),
+    .target(name: "MCLocalSocket"),
     .target(name: "MCWindowModel"),
     .target(
         name: "MCWindowServer",
-        dependencies: ["MCWindowModel", "MCLog"],
+        dependencies: ["MCWindowModel", "MCLog", "MCLocalSocket"],
         path: "Sources/MCMonadCore",
         exclude: ["Resources"],
         linkerSettings: [
@@ -17,7 +18,7 @@ let windowServer: [Target] = [
         ]
     ),
     .executableTarget(name: "mcmonad-minimal", dependencies: ["MCWindowServer"], path: "Sources/MCMinimal"),
-    .testTarget(name: "ServerChecks", dependencies: ["MCWindowModel", "MCWindowServer"], path: "Tests/Server"),
+    .testTarget(name: "ServerChecks", dependencies: ["MCWindowModel", "MCWindowServer", "MCLocalSocket"], path: "Tests/Server"),
 ]
 
 func contrib(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {
@@ -38,13 +39,13 @@ let desktop: [Target] = [
     contrib("Timer", ["MCWindowModel", "MCNotice"]),
     contrib("Overlay", ["MCWindowModel", "MCLog"]),
     contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
-    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCWindowServer"]),
+    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCLocalSocket"]),
     contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"]),
     contrib("Launcher", [
         "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
         "MCVoice", "MCIndex", "MCAsk", "MCLater", "MCAwake",
     ]),
-    .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire"], path: "Contrib/links/helper"),
+    .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire", "MCLocalSocket"], path: "Contrib/links/helper"),
     .executableTarget(
         name: "mcmonad-core",
         dependencies: [

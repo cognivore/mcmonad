@@ -16,4 +16,5 @@ library
     xmonad >= 0.18,
     containers,
     mcmonad-i3 ^>= 0.1,
+    mcmonad-menu ^>= 0.1,
     mcmonad-system ^>= 0.1

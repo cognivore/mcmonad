@@ -66,7 +66,7 @@ import MCMonad.Core
 import MCMonad.Runtime.Config (MConfig(..), Modifiers, shiftMask)
 import MCMonad.Config.Keys
 import MCMonad.Layout.I3Tree (I3Layout(..), I3Msg(..), SplitDir(..))
-import MCMonad.IPC (sendCommand, Command(..))
+import MCMonad.Menu (pushIndicator)
 import MCMonad.Runtime.Operations (windows, sendMessage, kill, withFocused)
 import MCMonad.System (spawn, restart)
 
@@ -162,21 +162,11 @@ toggleFloat rect = withFocused $ \w -> windows $ \ws ->
 enterMode :: String -> M ()
 enterMode mode = do
     modify $ \s -> s { inputMode = mode }
-    refreshModeIndicator
+    pushIndicator
 
 -- | Return to the default input mode.
 exitMode :: M ()
 exitMode = enterMode "default"
-
--- | Update the workspace indicator to reflect the current input mode.
--- Shows a dagger (†) when in a non-default mode.
-refreshModeIndicator :: M ()
-refreshModeIndicator = do
-    tag <- gets (W.currentTag . windowset)
-    mode <- gets inputMode
-    let indicator = tag ++ if mode == "default" then "" else " \x2020"
-    withConnection $ \conn ->
-        io $ sendCommand conn (SetWorkspaceIndicator indicator)
 
 -- | Run different actions depending on the current input mode.
 -- @modeAction \"resize\" resizeAction defaultAction@ runs @resizeAction@

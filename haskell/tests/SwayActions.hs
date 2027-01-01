@@ -8,6 +8,7 @@ import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.Map.Strict as Map
+import Data.List (isSubsequenceOf)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified MCMonad as M
@@ -25,6 +26,11 @@ main = replayWith config "sway actions" $ \brain -> do
     commands <- through brain ((== Just "passed") . marker)
     unless (mapMaybe marker commands == ["passed"]) $
         fail ("Sway actions violated a checkpoint: " ++ show (mapMaybe marker commands))
+    let tags = [tag | o <- commands
+                    , parseMaybe (.: "cmd") o == Just ("set-workspace-indicator" :: Text)
+                    , Just tag <- [parseMaybe (.: "tag") o]]
+    unless (["1 †", "1"] `isSubsequenceOf` (tags :: [Text])) $
+        fail ("The indicator must enter and leave resize mode on workspace 1. Observed " ++ show tags)
   where
     window :: Int -> Value
     window wid = object ["windowId" .= wid, "pid" .= (42 :: Int), "frame" .= screenFrame]

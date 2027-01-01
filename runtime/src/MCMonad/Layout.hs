@@ -19,6 +19,7 @@ module MCMonad.Layout
     , mirrorRect
     ) where
 
+import Data.Bifunctor (bimap, second)
 import qualified XMonad.StackSet as W
 import Text.Read (Lexeme(Ident), Read(..), lexP, parens, prec, step)
 
@@ -93,14 +94,7 @@ splitVertically n (Rectangle x y w h)
 -- | Split a rectangle into @n@ equal horizontal slices (side by side, left
 -- to right). Each slice gets 1/n of the width.
 splitHorizontally :: Int -> Rectangle -> [Rectangle]
-splitHorizontally n (Rectangle x y w h)
-    | n < 1     = []
-    | otherwise =
-        [ Rectangle (x + fromIntegral i * sliceW) y sliceW h
-        | i <- [0 .. n - 1]
-        ]
-  where
-    sliceW = w / fromIntegral n
+splitHorizontally n = map mirrorRect . splitVertically n . mirrorRect
 
 -- | Split a rectangle vertically at a given fraction, returning the top
 -- and bottom sub-rectangles.
@@ -115,12 +109,7 @@ splitVerticallyBy frac (Rectangle x y w h) =
 -- | Split a rectangle horizontally at a given fraction, returning left and
 -- right sub-rectangles.
 splitHorizontallyBy :: Double -> Rectangle -> (Rectangle, Rectangle)
-splitHorizontallyBy frac (Rectangle x y w h) =
-    ( Rectangle x y leftW h
-    , Rectangle (x + leftW) y (w - leftW) h
-    )
-  where
-    leftW = w * frac
+splitHorizontallyBy frac = bimap mirrorRect mirrorRect . splitVerticallyBy frac . mirrorRect
 
 -- ---------------------------------------------------------------------------
 -- Full layout
@@ -148,7 +137,7 @@ instance (LayoutClass l WindowRef, Read (l WindowRef)) => LayoutClass (Mirror l)
 
     runLayout (W.Workspace tag (Mirror l) s) rect = do
         (arranged, ml') <- runLayout (W.Workspace tag l s) (mirrorRect rect)
-        return (map (\(w, r) -> (w, mirrorRect r)) arranged, Mirror <$> ml')
+        pure (map (second mirrorRect) arranged, Mirror <$> ml')
 
     handleMessage (Mirror l) msg = fmap (fmap Mirror) (handleMessage l msg)
 
@@ -176,24 +165,17 @@ instance (LayoutClass l WindowRef, Read (l WindowRef), LayoutClass r WindowRef, 
         Ident "Choose" <- lexP
         Choose <$> step readPrec <*> step (layoutReadPrec l) <*> step (layoutReadPrec r)
 
-    runLayout (W.Workspace tag (Choose side l r) s) rect =
-        case side of
-            CL -> do
-                (arranged, ml') <- runLayout (W.Workspace tag l s) rect
-                return (arranged, (\l' -> Choose CL l' r) <$> ml')
-            CR -> do
-                (arranged, mr') <- runLayout (W.Workspace tag r s) rect
-                return (arranged, (\r' -> Choose CR l r') <$> mr')
+    runLayout (W.Workspace tag (Choose side l r) s) rect = case side of
+        CL -> run (\l' -> Choose CL l' r) l
+        CR -> run (Choose CR l) r
+      where
+        run wrap active = second (fmap wrap) <$> runLayout (W.Workspace tag active s) rect
 
     handleMessage (Choose side l r) msg
         | Just XMonad.NextLayout <- fromMessage msg =
-            case side of
-                CL -> return $ Just $ Choose CR l r
-                CR -> return $ Just $ Choose CL l r
-        | otherwise =
-            case side of
-                CL -> fmap (fmap (\l' -> Choose CL l' r)) (handleMessage l msg)
-                CR -> fmap (fmap (\r' -> Choose CR l r')) (handleMessage r msg)
+            pure (Just (Choose (if side == CL then CR else CL) l r))
+    handleMessage (Choose CL l r) msg = fmap (\l' -> Choose CL l' r) <$> handleMessage l msg
+    handleMessage (Choose CR l r) msg = fmap (Choose CR l) <$> handleMessage r msg
 
     description (Choose CL l _) = description l
     description (Choose CR _ r) = description r

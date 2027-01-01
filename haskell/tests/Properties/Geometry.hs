@@ -6,6 +6,7 @@ import qualified Data.Set as Set
 import Data.Time.Clock (addUTCTime, diffUTCTime)
 import MCMonad.Core
     ( WindowRef(..), ScreenId, ScreenDetail(..), Rectangle(..), ParkRetries(..) )
+import MCMonad.Layout (splitHorizontally, splitHorizontallyBy, tile)
 import MCMonad.Operations
     ( frameIsParked, parkRetry, maxParkRetries, windowsToPark, raiseOrder, stillNative
     , screenAt, rectOverlapArea, crossedScreenTag, nativeFrameOn
@@ -258,9 +259,24 @@ prop_repairStep_resends_until_cap (SD w) =
     in all (\n -> repairStep w off n == RepairResend) [0 .. maxRepairAttempts - 1]
         && repairStep w off maxRepairAttempts == RepairDone
 
+-- Compare the public horizontal operations with direct X coordinates.
+-- Negative origins and noninteger screen points occur across displays.
+prop_horizontalSlices :: Property
+prop_horizontalSlices = forAll genScreenDetail $ \(SD r@(Rectangle x y w h)) ->
+    forAll (chooseInt (-1, 32)) $ \n ->
+    forAll (elements [0, 0.1, 1/3, 0.5, 0.75, 1]) $ \fraction ->
+    let width = w / fromIntegral n
+        columns = [Rectangle (x + fromIntegral i * width) y width h | i <- [0 .. n - 1]]
+        left = w * fraction
+        pair = (Rectangle x y left h, Rectangle (x + left) y (w - left) h)
+    in conjoin [ splitHorizontally n r === columns
+               , splitHorizontallyBy fraction r === pair
+               , tile fraction r 1 2 === [fst pair, snd pair] ]
+
 properties :: [(String, Property)]
 properties =
-    [ ("park: off the left edge is parked", prop_parkCorner_parked_off_left_edge)
+    [ ("Horizontal slices preserve display origins, heights and fractional widths", prop_horizontalSlices)
+    , ("park: off the left edge is parked", prop_parkCorner_parked_off_left_edge)
     , ("park: three screens in a row", prop_parkCorner_three_in_a_row)
     , ("park: second-screen tile is not parked", prop_parkCorner_tiled_on_second_screen)
     , ("park: second-screen half tile is not parked", prop_parkCorner_half_tile_on_second_screen)

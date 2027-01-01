@@ -251,7 +251,8 @@ impl Guest {
         run(
             "Setting the VM display",
             "30",
-            &["tart", "set", &self.0, "--display", "1920x1080pt", "--no-display-refit"],
+            // A point hint can restore the base image's 1024x768 HiDPI mode.
+            &["tart", "set", &self.0, "--display", "1920x1080px", "--no-display-refit"],
             None,
         )?;
         let mut tart = Command::new("tart");
@@ -273,6 +274,19 @@ impl Guest {
         wait("the guest desktop", 90, || {
             self.exec("Looking for Finder", &["pgrep", "-x", "Finder"])?;
             Ok(None)
+        })?;
+        // Tart reports the requested resolution. Check what AppKit will
+        // actually give the tiler before attributing any mismatch to it.
+        wait("a 1920x1080 point guest desktop", 10, || {
+            let frame = self.exec("Reading the guest display size", &[
+                "/usr/bin/osascript", "-l", "JavaScript", "-e",
+                r#"ObjC.import("AppKit"); const size = $.NSScreen.mainScreen.frame.size; size.width + "x" + size.height"#,
+            ])?;
+            let dimension = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0);
+            let (width, height) = frame.split_once('x')
+                .and_then(|(w, h)| Some((dimension(w)?, dimension(h)?)))
+                .ok_or(Failure::Setup("AppKit did not report two positive guest display dimensions."))?;
+            Ok(((width, height) != (1920, 1080)).then(|| format!("AppKit reported {width}x{height}")))
         })?;
         self.push(apps, "/Applications")?;
         self.verify()

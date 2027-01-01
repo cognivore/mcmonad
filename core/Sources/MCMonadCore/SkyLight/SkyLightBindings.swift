@@ -26,273 +26,148 @@ struct WindowSnapshot: Equatable, Sendable {
     let parentId: UInt32
 }
 
+// Read the entire required surface before publishing any function pointers.
+// Both spellings of the removal APIs have shipped.
+enum SkyLightSymbol: String, CaseIterable {
+    case SLSMainConnectionID, SLSDisableUpdate, SLSReenableUpdate, SLSGetWindowBounds
+    case SLSWindowQueryWindows, SLSWindowQueryResultCopyWindows
+    case SLSWindowIteratorAdvance, SLSWindowIteratorGetBounds
+    case SLSWindowIteratorGetWindowID, SLSWindowIteratorGetPID, SLSWindowIteratorGetLevel
+    case SLSWindowIteratorGetTags, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetParentID
+    case SLSRegisterConnectionNotifyProc, SLSUnregisterConnectionNotifyProc
+    case SLSRequestNotificationsForWindows, SLSRegisterNotifyProc, SLSUnregisterNotifyProc
+    case SLSCopySpacesForWindows, SLSCopyManagedDisplaySpaces, SLSSpaceGetType
+
+    private var names: [String] {
+        switch self {
+        case .SLSUnregisterConnectionNotifyProc: [rawValue, "SLSRemoveConnectionNotifyProc"]
+        case .SLSUnregisterNotifyProc: [rawValue, "SLSRemoveNotifyProc"]
+        default: [rawValue]
+        }
+    }
+
+    struct Missing: Error {
+        let names: [String]
+    }
+
+    static func resolve<Address>(_ lookup: (String) -> Address?) throws(Missing) -> [Self: Address] {
+        var addresses = [Self: Address]()
+        var missing = [String]()
+        for symbol in allCases {
+            for name in symbol.names {
+                if let address = lookup(name) {
+                    addresses[symbol] = address
+                    break
+                }
+            }
+            if addresses[symbol] == nil { missing.append(symbol.names.joined(separator: " or ")) }
+        }
+        guard missing.isEmpty else { throw Missing(names: missing) }
+        return addresses
+    }
+}
+
 // MARK: - SkyLight private framework bindings
 
 /// Loads SkyLight private framework symbols via dlopen/dlsym.
 /// Fatal error if symbols cannot be resolved — SkyLight is required on Tahoe+.
 /// All function pointers are `@convention(c)`.
-final class SkyLight: @unchecked Sendable {
+final class SkyLight: Sendable {
     static let shared = SkyLight()
 
-    // MARK: - Function pointer typedefs
-
-    private typealias MainConnectionIDFunc = @convention(c) () -> Int32
-    private typealias WindowQueryWindowsFunc = @convention(c) (Int32, CFArray, UInt32) -> CFTypeRef?
-    private typealias WindowQueryResultCopyWindowsFunc = @convention(c) (CFTypeRef) -> CFTypeRef?
-    private typealias WindowIteratorAdvanceFunc = @convention(c) (CFTypeRef) -> Bool
-    private typealias WindowIteratorGetBoundsFunc = @convention(c) (CFTypeRef) -> CGRect
-    private typealias WindowIteratorGetWindowIDFunc = @convention(c) (CFTypeRef) -> UInt32
-    private typealias WindowIteratorGetPIDFunc = @convention(c) (CFTypeRef) -> Int32
-    private typealias WindowIteratorGetLevelFunc = @convention(c) (CFTypeRef) -> Int32
-    private typealias WindowIteratorGetTagsFunc = @convention(c) (CFTypeRef) -> UInt64
-    private typealias WindowIteratorGetAttributesFunc = @convention(c) (CFTypeRef) -> UInt32
-    private typealias WindowIteratorGetParentIDFunc = @convention(c) (CFTypeRef) -> UInt32
-    private typealias DisableUpdateFunc = @convention(c) (Int32) -> Void
-    private typealias ReenableUpdateFunc = @convention(c) (Int32) -> Void
-    private typealias GetWindowBoundsFunc = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> CGError
-    private typealias CopyManagedDisplaySpacesFunc = @convention(c) (Int32) -> Unmanaged<CFArray>?
-    private typealias SpaceGetTypeFunc = @convention(c) (Int32, UInt64) -> Int32
-    private typealias CopySpacesForWindowsFunc = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
-
     typealias ConnectionNotifyCallback = @convention(c) (
-        UInt32,
-        UnsafeMutableRawPointer?,
-        Int,
-        UnsafeMutableRawPointer?,
-        Int32
+        UInt32, UnsafeMutableRawPointer?, Int, UnsafeMutableRawPointer?, Int32
     ) -> Void
-
-    private typealias RegisterConnectionNotifyProcFunc = @convention(c) (
-        Int32,
-        ConnectionNotifyCallback,
-        UInt32,
-        UnsafeMutableRawPointer?
-    ) -> Int32
-
-    private typealias UnregisterConnectionNotifyProcFunc = @convention(c) (
-        Int32,
-        ConnectionNotifyCallback,
-        UInt32
-    ) -> Int32
-
-    private typealias RequestNotificationsForWindowsFunc = @convention(c) (
-        Int32,
-        UnsafePointer<UInt32>,
-        Int32
-    ) -> Int32
 
     typealias NotifyCallback = @convention(c) (
-        UInt32,
-        UnsafeMutableRawPointer?,
-        Int,
-        Int32
+        UInt32, UnsafeMutableRawPointer?, Int, Int32
     ) -> Void
 
-    private typealias RegisterNotifyProcFunc = @convention(c) (
-        NotifyCallback,
-        UInt32,
-        UnsafeMutableRawPointer?
+    // MARK: - Direct C bindings
+
+    let getMainConnectionID: @Sendable @convention(c) () -> Int32
+    let queryWindows: @Sendable @convention(c) (Int32, CFArray, UInt32) -> Unmanaged<CFTypeRef>?
+    let queryResultCopyWindows: @Sendable @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
+    let iteratorAdvance: @Sendable @convention(c) (CFTypeRef) -> Bool
+    let iteratorGetWindowID: @Sendable @convention(c) (CFTypeRef) -> UInt32
+    let iteratorGetPID: @Sendable @convention(c) (CFTypeRef) -> Int32
+    let iteratorGetBounds: @Sendable @convention(c) (CFTypeRef) -> CGRect
+    let iteratorGetLevel: @Sendable @convention(c) (CFTypeRef) -> Int32
+    let iteratorGetTags: @Sendable @convention(c) (CFTypeRef) -> UInt64
+    let iteratorGetAttributes: @Sendable @convention(c) (CFTypeRef) -> UInt32
+    let iteratorGetParentID: @Sendable @convention(c) (CFTypeRef) -> UInt32
+
+    // MARK: - Private C bindings (wrapped below)
+
+    private let _disableUpdate: @Sendable @convention(c) (Int32) -> Void
+    private let _reenableUpdate: @Sendable @convention(c) (Int32) -> Void
+    private let _getWindowBounds: @Sendable @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> CGError
+    private let _copySpacesForWindows: @Sendable @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private let _copyManagedDisplaySpaces: @Sendable @convention(c) (Int32) -> Unmanaged<CFArray>?
+    private let _spaceGetType: @Sendable @convention(c) (Int32, UInt64) -> Int32
+    private let _registerConnectionNotifyProc: @Sendable @convention(c) (
+        Int32, ConnectionNotifyCallback, UInt32, UnsafeMutableRawPointer?
     ) -> Int32
-
-    private typealias UnregisterNotifyProcFunc = @convention(c) (
-        NotifyCallback,
-        UInt32,
-        UnsafeMutableRawPointer?
+    private let _unregisterConnectionNotifyProc: @Sendable @convention(c) (
+        Int32, ConnectionNotifyCallback, UInt32
     ) -> Int32
-
-    // MARK: - Stored function pointers
-
-    // Required
-    private let _mainConnectionID: MainConnectionIDFunc
-    private let _windowQueryWindows: WindowQueryWindowsFunc
-    private let _windowQueryResultCopyWindows: WindowQueryResultCopyWindowsFunc
-    private let _windowIteratorAdvance: WindowIteratorAdvanceFunc
-    private let _disableUpdate: DisableUpdateFunc
-    private let _reenableUpdate: ReenableUpdateFunc
-
-    // Iterator accessors — all required (can't enumerate windows without them)
-    private let _windowIteratorGetBounds: WindowIteratorGetBoundsFunc
-    private let _windowIteratorGetWindowID: WindowIteratorGetWindowIDFunc
-    private let _windowIteratorGetPID: WindowIteratorGetPIDFunc
-    private let _windowIteratorGetLevel: WindowIteratorGetLevelFunc
-    private let _windowIteratorGetTags: WindowIteratorGetTagsFunc
-    private let _windowIteratorGetAttributes: WindowIteratorGetAttributesFunc
-    private let _windowIteratorGetParentID: WindowIteratorGetParentIDFunc
-
-    // Window bounds
-    private let _getWindowBounds: GetWindowBoundsFunc
-
-    // Spaces — required (can't tell a window that moved from one that died)
-    private let _copySpacesForWindows: CopySpacesForWindowsFunc
-    // ... nor tell whether a window is on a Space that is showing.
-    private let _copyManagedDisplaySpaces: CopyManagedDisplaySpacesFunc
-    private let _spaceGetType: SpaceGetTypeFunc
-
-    // Notifications — required (can't observe events without them)
-    private let _registerConnectionNotifyProc: RegisterConnectionNotifyProcFunc
-    private let _unregisterConnectionNotifyProc: UnregisterConnectionNotifyProcFunc
-    private let _requestNotificationsForWindows: RequestNotificationsForWindowsFunc
-    private let _registerNotifyProc: RegisterNotifyProcFunc
-    private let _unregisterNotifyProc: UnregisterNotifyProcFunc
-
-    // CFRelease for SkyLight-returned CFTypeRefs
-    private let _cfRelease: (@convention(c) (CFTypeRef) -> Void)
-
-    // MARK: - Init (fatal on failure — SkyLight is required)
+    private let _requestNotificationsForWindows: @Sendable @convention(c) (
+        Int32, UnsafePointer<UInt32>, Int32
+    ) -> Int32
+    private let _registerNotifyProc: @Sendable @convention(c) (
+        NotifyCallback, UInt32, UnsafeMutableRawPointer?
+    ) -> Int32
+    private let _unregisterNotifyProc: @Sendable @convention(c) (
+        NotifyCallback, UInt32, UnsafeMutableRawPointer?
+    ) -> Int32
 
     private init() {
-        guard let lib = dlopen(
-            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
-            RTLD_LAZY
-        ) else {
-            fatalError("Failed to dlopen SkyLight.framework — macOS Tahoe+ required")
+        // Keep the handle open for the process lifetime, as long as these
+        // C functions and their registered callbacks can still be called.
+        guard let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
+            fatalError("Cannot observe windows. McMonad requires SkyLight on macOS Tahoe or later.")
+        }
+        let addresses: [SkyLightSymbol: UnsafeMutableRawPointer]
+        do {
+            addresses = try SkyLightSymbol.resolve { dlsym(library, $0) }
+        } catch {
+            fatalError("SkyLight missing required symbols: \(error.names.joined(separator: ", "))")
         }
 
-        guard let cfLib = dlopen(
-            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
-            RTLD_LAZY
-        ) else {
-            fatalError("Failed to dlopen CoreFoundation.framework")
+        // Swift cannot verify a private C ABI. Keep one declaration per
+        // signature and restrict the cast to resolved, non-null addresses.
+        func load<T>(_ symbol: SkyLightSymbol) -> T {
+            guard let pointer = addresses[symbol] else {
+                fatalError("SkyLight lost required symbol \(symbol.rawValue) before startup")
+            }
+            return unsafeBitCast(pointer, to: T.self)
         }
 
-        guard let cfReleasePtr = dlsym(cfLib, "CFRelease") else {
-            fatalError("Failed to resolve CFRelease")
-        }
-        _cfRelease = unsafeBitCast(cfReleasePtr, to: (@convention(c) (CFTypeRef) -> Void).self)
-
-        func resolve<T>(_ symbol: String, as _: T.Type) -> T? {
-            guard let ptr = dlsym(lib, symbol) else { return nil }
-            return unsafeBitCast(ptr, to: T.self)
-        }
-
-        // Resolve required symbols
-        var missing: [String] = []
-
-        func required<T>(_ symbol: String, as type: T.Type) -> T? {
-            let result: T? = resolve(symbol, as: type)
-            if result == nil { missing.append(symbol) }
-            return result
-        }
-
-        // Core required symbols
-        let r01 = required("SLSMainConnectionID", as: MainConnectionIDFunc.self)
-        let r02 = required("SLSWindowQueryWindows", as: WindowQueryWindowsFunc.self)
-        let r03 = required("SLSWindowQueryResultCopyWindows", as: WindowQueryResultCopyWindowsFunc.self)
-        let r05 = required("SLSWindowIteratorAdvance", as: WindowIteratorAdvanceFunc.self)
-        let r09 = required("SLSDisableUpdate", as: DisableUpdateFunc.self)
-        let r10 = required("SLSReenableUpdate", as: ReenableUpdateFunc.self)
-
-        // Iterator — all required
-        let r11 = required("SLSWindowIteratorGetBounds", as: WindowIteratorGetBoundsFunc.self)
-        let r12 = required("SLSWindowIteratorGetWindowID", as: WindowIteratorGetWindowIDFunc.self)
-        let r13 = required("SLSWindowIteratorGetPID", as: WindowIteratorGetPIDFunc.self)
-        let r14 = required("SLSWindowIteratorGetLevel", as: WindowIteratorGetLevelFunc.self)
-        let r15 = required("SLSWindowIteratorGetTags", as: WindowIteratorGetTagsFunc.self)
-        let r16 = required("SLSWindowIteratorGetAttributes", as: WindowIteratorGetAttributesFunc.self)
-        let r17 = required("SLSWindowIteratorGetParentID", as: WindowIteratorGetParentIDFunc.self)
-
-        // Window bounds
-        let r20 = required("SLSGetWindowBounds", as: GetWindowBoundsFunc.self)
-
-        // Notifications — all required (unregister has alternate names on some macOS versions)
-        let r21 = required("SLSRegisterConnectionNotifyProc", as: RegisterConnectionNotifyProcFunc.self)
-        let r22: UnregisterConnectionNotifyProcFunc? =
-            resolve("SLSUnregisterConnectionNotifyProc", as: UnregisterConnectionNotifyProcFunc.self)
-            ?? resolve("SLSRemoveConnectionNotifyProc", as: UnregisterConnectionNotifyProcFunc.self)
-        if r22 == nil { missing.append("SLS{Unregister,Remove}ConnectionNotifyProc") }
-        let r23 = required("SLSRequestNotificationsForWindows", as: RequestNotificationsForWindowsFunc.self)
-        let r24 = required("SLSRegisterNotifyProc", as: RegisterNotifyProcFunc.self)
-        let r25: UnregisterNotifyProcFunc? =
-            resolve("SLSUnregisterNotifyProc", as: UnregisterNotifyProcFunc.self)
-            ?? resolve("SLSRemoveNotifyProc", as: UnregisterNotifyProcFunc.self)
-        if r25 == nil { missing.append("SLS{Unregister,Remove}NotifyProc") }
-
-        // Spaces — required
-        let r26 = required("SLSCopySpacesForWindows", as: CopySpacesForWindowsFunc.self)
-        let r27 = required("SLSCopyManagedDisplaySpaces", as: CopyManagedDisplaySpacesFunc.self)
-        let r28 = required("SLSSpaceGetType", as: SpaceGetTypeFunc.self)
-
-        if !missing.isEmpty {
-            fatalError("SkyLight missing required symbols: \(missing.joined(separator: ", "))")
-        }
-
-        guard let r01, let r02, let r03, let r05, let r09, let r10,
-              let r11, let r12, let r13, let r14, let r15, let r16, let r17, let r20,
-              let r21, let r22, let r23, let r24, let r25, let r26, let r27, let r28
-        else { fatalError("SkyLight symbol resolution failed") }
-
-        _mainConnectionID = r01;  _windowQueryWindows = r02
-        _windowQueryResultCopyWindows = r03
-        _windowIteratorAdvance = r05
-        _disableUpdate = r09;  _reenableUpdate = r10
-        _windowIteratorGetBounds = r11;  _windowIteratorGetWindowID = r12
-        _windowIteratorGetPID = r13;  _windowIteratorGetLevel = r14
-        _windowIteratorGetTags = r15;  _windowIteratorGetAttributes = r16
-        _windowIteratorGetParentID = r17
-        _getWindowBounds = r20
-        _registerConnectionNotifyProc = r21
-        _unregisterConnectionNotifyProc = r22
-        _requestNotificationsForWindows = r23
-        _registerNotifyProc = r24;  _unregisterNotifyProc = r25
-        _copySpacesForWindows = r26
-        _copyManagedDisplaySpaces = r27;  _spaceGetType = r28
+        getMainConnectionID = load(.SLSMainConnectionID)
+        queryWindows = load(.SLSWindowQueryWindows)
+        queryResultCopyWindows = load(.SLSWindowQueryResultCopyWindows)
+        iteratorAdvance = load(.SLSWindowIteratorAdvance)
+        _disableUpdate = load(.SLSDisableUpdate)
+        _reenableUpdate = load(.SLSReenableUpdate)
+        iteratorGetBounds = load(.SLSWindowIteratorGetBounds)
+        iteratorGetWindowID = load(.SLSWindowIteratorGetWindowID)
+        iteratorGetPID = load(.SLSWindowIteratorGetPID)
+        iteratorGetLevel = load(.SLSWindowIteratorGetLevel)
+        iteratorGetTags = load(.SLSWindowIteratorGetTags)
+        iteratorGetAttributes = load(.SLSWindowIteratorGetAttributes)
+        iteratorGetParentID = load(.SLSWindowIteratorGetParentID)
+        _getWindowBounds = load(.SLSGetWindowBounds)
+        _registerConnectionNotifyProc = load(.SLSRegisterConnectionNotifyProc)
+        _unregisterConnectionNotifyProc = load(.SLSUnregisterConnectionNotifyProc)
+        _requestNotificationsForWindows = load(.SLSRequestNotificationsForWindows)
+        _registerNotifyProc = load(.SLSRegisterNotifyProc)
+        _unregisterNotifyProc = load(.SLSUnregisterNotifyProc)
+        _copySpacesForWindows = load(.SLSCopySpacesForWindows)
+        _copyManagedDisplaySpaces = load(.SLSCopyManagedDisplaySpaces)
+        _spaceGetType = load(.SLSSpaceGetType)
     }
 
-    // MARK: - Public API
-
-    func getMainConnectionID() -> Int32 {
-        _mainConnectionID()
-    }
-
-    // MARK: Query
-
-    func queryWindows(
-        connectionId cid: Int32,
-        windowArray: CFArray,
-        flags: UInt32
-    ) -> CFTypeRef? {
-        _windowQueryWindows(cid, windowArray, flags)
-    }
-
-    func queryResultCopyWindows(_ query: CFTypeRef) -> CFTypeRef? {
-        _windowQueryResultCopyWindows(query)
-    }
-
-    // MARK: Iterator
-
-    func iteratorAdvance(_ iterator: CFTypeRef) -> Bool {
-        _windowIteratorAdvance(iterator)
-    }
-
-    func iteratorGetWindowID(_ iterator: CFTypeRef) -> UInt32 {
-        _windowIteratorGetWindowID(iterator)
-    }
-
-    func iteratorGetPID(_ iterator: CFTypeRef) -> Int32 {
-        _windowIteratorGetPID(iterator)
-    }
-
-    func iteratorGetBounds(_ iterator: CFTypeRef) -> CGRect {
-        _windowIteratorGetBounds(iterator)
-    }
-
-    func iteratorGetLevel(_ iterator: CFTypeRef) -> Int32 {
-        _windowIteratorGetLevel(iterator)
-    }
-
-    func iteratorGetTags(_ iterator: CFTypeRef) -> UInt64 {
-        _windowIteratorGetTags(iterator)
-    }
-
-    func iteratorGetAttributes(_ iterator: CFTypeRef) -> UInt32 {
-        _windowIteratorGetAttributes(iterator)
-    }
-
-    func iteratorGetParentID(_ iterator: CFTypeRef) -> UInt32 {
-        _windowIteratorGetParentID(iterator)
-    }
-
-    // MARK: Window bounds
+    // MARK: - Window bounds
 
     func getWindowBounds(_ wid: UInt32) -> CGRect? {
         let cid = getMainConnectionID()
@@ -302,7 +177,7 @@ final class SkyLight: @unchecked Sendable {
         return rect
     }
 
-    // MARK: Spaces
+    // MARK: - Spaces
 
     /// The Spaces a window is on now. A window ordered out keeps the Space
     /// it was last on; one never ordered in, or gone, is on none.
@@ -338,7 +213,7 @@ final class SkyLight: @unchecked Sendable {
         return SpaceInfo(id: id, isFullscreen: _spaceGetType(getMainConnectionID(), id) == fullscreen)
     }
 
-    // MARK: Display updates
+    // MARK: - Display updates
 
     func disableUpdate() {
         _disableUpdate(getMainConnectionID())
@@ -348,18 +223,19 @@ final class SkyLight: @unchecked Sendable {
         _reenableUpdate(getMainConnectionID())
     }
 
-    // MARK: Window title (via CGWindowListCopyWindowInfo)
+    // MARK: - Window title (via CGWindowListCopyWindowInfo)
 
     func getWindowTitle(_ windowId: UInt32) -> String? {
-        let options: CGWindowListOption = [.optionIncludingWindow]
-        guard let windowList = CGWindowListCopyWindowInfo(options, CGWindowID(windowId)) as? [[String: Any]],
-              let windowInfo = windowList.first,
-              let title = windowInfo[kCGWindowName as String] as? String
+        guard let windowList = CGWindowListCopyWindowInfo(
+            .optionIncludingWindow,
+            CGWindowID(windowId)
+        ) as? [[String: Any]],
+              let title = windowList.first?[kCGWindowName as String] as? String
         else { return nil }
         return title
     }
 
-    // MARK: Notifications
+    // MARK: - Notifications
 
     func registerForNotification(
         event: CGSEventType,
@@ -385,7 +261,7 @@ final class SkyLight: @unchecked Sendable {
         callback: @escaping NotifyCallback,
         context: UnsafeMutableRawPointer? = nil
     ) -> Bool {
-        return _registerNotifyProc(callback, event.rawValue, context) == 0
+        _registerNotifyProc(callback, event.rawValue, context) == 0
     }
 
     func unregisterNotifyProc(
@@ -393,7 +269,7 @@ final class SkyLight: @unchecked Sendable {
         callback: @escaping NotifyCallback,
         context: UnsafeMutableRawPointer? = nil
     ) -> Bool {
-        return _unregisterNotifyProc(callback, event.rawValue, context) == 0
+        _unregisterNotifyProc(callback, event.rawValue, context) == 0
     }
 
     func subscribeToWindowNotifications(_ windowIds: [UInt32]) -> Bool {
@@ -403,11 +279,5 @@ final class SkyLight: @unchecked Sendable {
         return windowIds.withUnsafeBufferPointer { buffer in
             _requestNotificationsForWindows(cid, buffer.baseAddress!, Int32(windowIds.count))
         } == 0
-    }
-
-    // MARK: - Internal helpers
-
-    func releaseCF(_ ref: CFTypeRef) {
-        _cfRelease(ref)
     }
 }

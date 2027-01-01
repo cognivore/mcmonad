@@ -79,13 +79,13 @@ enum SkyLightQuery {
         let cid = sky.getMainConnectionID()
         guard cid != 0 else { throw .disconnected }
         let windows = id.map { [windowNumber($0)] } ?? []
-        guard let query = sky.queryWindows(
-            connectionId: cid, windowArray: windows as CFArray, flags: id == nil ? 0 : 1
-        ) else { throw .query }
-        defer { sky.releaseCF(query) }
-        guard let iterator = sky.queryResultCopyWindows(query) else { throw .iterator }
-        defer { sky.releaseCF(iterator) }
-        return read(sky, iterator)
+        // Both private APIs return owned references. Keep the query alive
+        // for the whole traversal and release the iterator first.
+        guard let query = sky.queryWindows(cid, windows as CFArray, id == nil ? 0 : 1) else { throw .query }
+        defer { query.release() }
+        guard let iterator = sky.queryResultCopyWindows(query.takeUnretainedValue()) else { throw .iterator }
+        defer { iterator.release() }
+        return read(sky, iterator.takeUnretainedValue())
     }
 
     private static func snapshot(_ sky: SkyLight, _ iterator: CFTypeRef) -> WindowSnapshot {

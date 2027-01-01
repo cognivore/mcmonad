@@ -2,6 +2,34 @@
 import Testing
 
 enum SkyLightEventChecks {
+    @Test static func requiredSymbolsUseTheFirstAvailableSpelling() throws {
+        var lookups = [String]()
+        let direct = try SkyLightSymbol.resolve { name in
+            lookups.append(name)
+            return name
+        }
+        #expect(direct.count == 22)
+        #expect(lookups.count == direct.count)
+        #expect(direct[.SLSUnregisterConnectionNotifyProc] == "SLSUnregisterConnectionNotifyProc")
+        #expect(direct[.SLSUnregisterNotifyProc] == "SLSUnregisterNotifyProc")
+
+        let legacy = try SkyLightSymbol.resolve { $0.hasPrefix("SLSUnregister") ? nil : $0 }
+        #expect(legacy[.SLSUnregisterConnectionNotifyProc] == "SLSRemoveConnectionNotifyProc")
+        #expect(legacy[.SLSUnregisterNotifyProc] == "SLSRemoveNotifyProc")
+    }
+
+    @Test static func anIncompleteFrameworkReportsAllMissingFunctions() {
+        let missing: Set = ["SLSMainConnectionID", "SLSUnregisterNotifyProc", "SLSRemoveNotifyProc", "SLSSpaceGetType"]
+        do {
+            _ = try SkyLightSymbol.resolve { missing.contains($0) ? nil : $0 }
+            Issue.record("An incomplete SkyLight table reached the binding step")
+        } catch {
+            #expect(error.names == [
+                "SLSMainConnectionID", "SLSUnregisterNotifyProc or SLSRemoveNotifyProc", "SLSSpaceGetType",
+            ])
+        }
+    }
+
     @Test static func unalignedCallbacksRequireEveryFieldAndAllowTrailingBytes() throws {
         let space: UInt64 = 0x8877_6655_4433_2211
         let window: UInt32 = 0xFFFF_FFFE

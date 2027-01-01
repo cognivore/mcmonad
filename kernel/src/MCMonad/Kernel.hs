@@ -7,7 +7,7 @@ module MCMonad.Kernel
     , Problem(..), explainProblem
     , LayoutResult, Plan(..), Frames, assignments, project, projectWithMoves
     , LayoutFault(..), explainLayoutFault
-    , hiddenWindows, visibleFocus, raiseOrder, windowsToPark, stillNative
+    , stackWindows, hiddenWindows, visibleFocus, raiseOrder, windowsToPark, stillNative
     , canReplace, replaceWindowIdentity, placeManaged
     ) where
 
@@ -89,7 +89,7 @@ transition :: (Desktop l -> Desktop l) -> Snapshot l -> Either Problem (Transiti
 transition edit old = do
     unique (const DuplicateWorkspace) (map W.tag (W.workspaces edited))
     unique DuplicateScreen (map W.screen (W.screens edited))
-    unique DuplicateWindow [ wrWindowId w | wsp <- W.workspaces edited, w <- members wsp ]
+    unique DuplicateWindow (map wrWindowId (stackWindows edited))
     mapM_ checkScreen (W.screens edited)
     mapM_ checkFrame floating
     mapM_ checkFrame (M.toList kept)
@@ -126,6 +126,11 @@ unique problem = go S.empty
     go seen (x:xs)
         | S.member x seen = Left (problem x)
         | otherwise = go (S.insert x seen) xs
+
+-- | Stack positions in workspace order. Keep duplicates visible to the
+-- transition check. Callers that need a set can build one directly.
+stackWindows :: W.StackSet i l a sid sd -> [a]
+stackWindows = concatMap members . W.workspaces
 
 members :: W.Workspace i l a -> [a]
 members = W.integrate' . W.stack

@@ -22,7 +22,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.IPC (WindowInfo(..), metadataFromInfo)
-import MCMonad.Kernel (canReplace, placeManaged, replaceWindowIdentity)
+import MCMonad.Kernel (stackWindows, canReplace, placeManaged, replaceWindowIdentity)
 import MCMonad.ManageHook (ManageHook, runManageHook)
 import MCMonad.Persistence (placementOf, placePending)
 import MCMonad.Runtime.Display (windows)
@@ -207,7 +207,7 @@ unmanage w = do
         when (W.peek ws == Just w) $
             modify $ \s -> s { suppressFrontAppUntil = Just (armKillChurnSuppression now) }
         let lastOfPid = not (any (\o -> o /= w && wrPid o == wrPid w)
-                                 (W.allWindows ws))
+                                 (stackWindows ws))
         natives <- gets nativeFloats
         forM_ (placementOf w ws) $ \place -> do
             -- Reclaiming the exact ID also restores native geometry.

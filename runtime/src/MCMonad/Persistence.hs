@@ -1,4 +1,3 @@
-{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -79,6 +78,7 @@ module MCMonad.Persistence
     , pruneExtras
     ) where
 
+import Control.Monad (join)
 import Data.Aeson ((.=), (.:), (.:?))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
@@ -92,6 +92,7 @@ import qualified Data.Text as Text
 import Text.Read (readPrec_to_S)
 import qualified XMonad.StackSet as W
 
+import MCMonad.Kernel (stackWindows)
 import MCMonad.Core
     ( WindowRef(..), ScreenId(..), ScreenDetail(..), Timer(..)
     , PendingWindow(..), Rectangle, Layout, LayoutClass(layoutReadPrec), WindowSet
@@ -132,7 +133,7 @@ data SerialState a = SerialState
       -- ^ Per-workspace zipper, keyed by workspace tag.
     , ssCurrentTag :: !String
       -- ^ Tag of the workspace that held focus.
-    , ssFloating   :: ![(a, (Rational, Rational, Rational, Rational))]
+    , ssFloating   :: ![(a, RawRect)]
       -- ^ Floating window positions as (x, y, w, h) rationals.
     , ssAffinity   :: ![(String, Int)]
       -- ^ Serialised workspace -> screen-id affinity map.
@@ -148,6 +149,20 @@ data SerialState a = SerialState
 -- generic fmap; substitution lives at the call sites.
 
 -- ---------------------------------------------------------------------------
+type RawRect = (Rational, Rational, Rational, Rational)
+
+fromRect :: W.RationalRect -> RawRect
+fromRect (W.RationalRect x y w h) = (x, y, w, h)
+
+toRect :: RawRect -> W.RationalRect
+toRect (x, y, w, h) = W.RationalRect x y w h
+
+-- | Older snapshots can contain orphaned floats. Filter on both save
+-- and restore, indexing the stacks once for the whole floating map.
+pruneToMembers :: Ord a => W.StackSet i l a sid sd -> Map.Map a v -> Map.Map a v
+pruneToMembers ws m = Map.restrictKeys m (Set.fromList (stackWindows ws))
+
+-- ---------------------------------------------------------------------------
 -- Snapshot
 
 -- | Take a 'WindowSet' (plus its affinity map and the running timer
@@ -160,26 +175,15 @@ windowSetToSerial
     -> Int                                 -- ^ from @MState.nextTimerId@
     -> SerialState WindowRef
 windowSetToSerial ws aff timers' nextTimerId' = SerialState
-    { ssVersion    = persistenceVersion
-    , ssStacks     = map serWsp allWsps
-    , ssCurrentTag = W.tag (W.workspace (W.current ws))
-    , ssFloating   =
-        [ (w, (rx, ry, rw, rh))
-        | (w, W.RationalRect rx ry rw rh) <- Map.toList (W.floating ws)
-        -- Never persist a floating entry for a window that isn't in
-        -- some stack. Float-only entries are leaks ('W.float' inserts
-        -- unconditionally; historical 'W.delete'' call sites skipped
-        -- the floating map) and grew mcmonad.state by hundreds of dead
-        -- windows before this guard existed.
-        , W.member w ws
-        ]
-    , ssAffinity   = [(tag, n) | (tag, S n) <- Map.toList aff]
-    , ssTimers     = timers'
+    { ssVersion     = persistenceVersion
+    , ssStacks      = [(W.tag wsp, serStack <$> W.stack wsp) | wsp <- W.workspaces ws]
+    , ssCurrentTag  = W.currentTag ws
+    , ssFloating    = Map.toList (fromRect <$> pruneToMembers ws (W.floating ws))
+    , ssAffinity    = [(tag, n) | (tag, S n) <- Map.toList aff]
+    , ssTimers      = timers'
     , ssNextTimerId = nextTimerId'
     }
   where
-    allWsps = map W.workspace (W.current ws : W.visible ws) ++ W.hidden ws
-    serWsp wsp = (W.tag wsp, fmap serStack (W.stack wsp))
     serStack (W.Stack f u d) = SerStack f u d
 
 -- ---------------------------------------------------------------------------
@@ -206,31 +210,20 @@ serialToWindowSet
     -> [(ScreenId, ScreenDetail)]          -- ^ live screen geometry
     -> SerialState WindowRef
     -> W.StackSet String l WindowRef ScreenId ScreenDetail
-serialToWindowSet layout allTags screens saved = pruneFloating built
+serialToWindowSet layout allTags screens saved =
+    built { W.floating = pruneToMembers built floats }
   where
     built = W.StackSet
         { W.current  = currentSc
         , W.visible  = visibleScs
-        , W.hidden   = hiddenWSs
-        , W.floating = Map.fromList
-            [ (w, W.RationalRect rx ry rw rh)
-            | (w, (rx, ry, rw, rh)) <- ssFloating saved
-            ]
+        , W.hidden   = map mkWorkspace leftover
+        , W.floating = Map.empty
         }
-
-    -- Mirror of the save-side guard in 'windowSetToSerial': a snapshot
-    -- written by an older binary (or one whose stacks were filtered to
-    -- the current config's tags) may carry floating entries for windows
-    -- that appear in no stack. Restoring them would resurrect the leak,
-    -- so keep only entries whose window is a member of the rebuilt set.
-    pruneFloating ws = ws
-        { W.floating = Map.filterWithKey (\w _ -> W.member w ws)
-                                         (W.floating ws)
-        }
+    floats = Map.fromList [(w, toRect r) | (w, r) <- ssFloating saved]
     savedMap = Map.fromList (ssStacks saved)
-    mkWorkspace tag = W.Workspace tag layout $ case Map.lookup tag savedMap of
-        Just (Just s) -> Just (W.Stack (ssFocus s) (ssUp s) (ssDown s))
-        _             -> Nothing
+    mkWorkspace tag = W.Workspace tag layout
+        (toStack <$> join (Map.lookup tag savedMap))
+    toStack (SerStack f u d) = W.Stack f u d
 
     -- Pre-built affinity lookup: ScreenId index → tag at save time.
     -- Drop entries whose tag is no longer in the config or whose screen is
@@ -278,18 +271,26 @@ serialToWindowSet layout allTags screens saved = pruneFloating built
                 []        -> error
                     "MCMonad.Persistence.serialToWindowSet: no screens"
 
-    hiddenWSs = map mkWorkspace leftover
-
 -- ---------------------------------------------------------------------------
 -- Lazy restore
 
--- | Split a rebuilt 'WindowSet' into the part the daemon confirmed and
--- the windows it did not. Confirmed windows stay; every other saved
--- window is deleted from the set (the full 'W.delete', so its floating
--- entry goes too) and recorded as a 'PendingWindow' carrying its
--- workspace, its saved predecessors, whether it held the focus, and
--- its floating rectangle — everything 'placePending' needs to put it
--- back.
+-- | Share each saved prefix with the next placement. A single lookup is
+-- lazy in the rest of the desktop. Bulk restore uses the same traversal.
+placements :: Ord a => W.StackSet String l a sid sd -> [(a, PendingWindow a)]
+placements ws = concatMap workspace (W.workspaces ws)
+  where
+    workspace wsp = case W.stack wsp of
+        Nothing -> []
+        Just st -> go [] (W.integrate st)
+          where
+            go _ [] = []
+            go seen (w:rest) =
+                (w, PendingWindow (W.tag wsp) seen (W.focus st == w)
+                    (fromRect <$> Map.lookup w (W.floating ws))) : go (w:seen) rest
+
+-- | Filter each stack once. As with repeated 'W.delete', focus moves
+-- down to the next surviving window, then up if none remain below.
+-- Drop the floating frames of absent members along with their stacks.
 partitionPending
     :: Ord a
     => Set.Set a
@@ -297,29 +298,16 @@ partitionPending
     -> W.StackSet String l a sid sd
        -- ^ rebuilt from the snapshot, before any reconciliation
     -> (W.StackSet String l a sid sd, Map.Map a (PendingWindow a))
-partitionPending live ws0 = (foldr W.delete ws0 absent, Map.fromList entries)
+partitionPending live ws = (kept { W.floating = Map.difference (W.floating ws) pending }, pending)
   where
-    absent  = filter (`Set.notMember` live) (W.allWindows ws0)
-    entries = [ (w, pendingFor w) | w <- absent ]
-    pendingFor w = case placementOf w ws0 of
-        Just pw -> pw
-        Nothing -> error
-            "MCMonad.Persistence.partitionPending: \
-            \window is in allWindows but on no workspace"
+    kept = W.mapWorkspace retain ws
+    retain wsp = wsp { W.stack = W.stack wsp >>= W.filter (`Set.member` live) }
+    pending = Map.fromListWith (flip const)
+        [ entry | entry@(w, _) <- placements ws, Set.notMember w live ]
 
--- | Where a window is: everything 'placePending' needs to put it back.
--- 'Nothing' when it is on no workspace.
+-- | A window on no workspace has no placement.
 placementOf :: Ord a => a -> W.StackSet String l a sid sd -> Maybe (PendingWindow a)
-placementOf w ws = do
-    tag <- W.findTag w ws
-    wsp <- find ((== tag) . W.tag) (W.workspaces ws)
-    return PendingWindow
-        { pwTag     = tag
-        , pwBefore  = reverse (takeWhile (/= w) (W.integrate' (W.stack wsp)))
-        , pwFocused = fmap W.focus (W.stack wsp) == Just w
-        , pwFloat   = rational <$> Map.lookup w (W.floating ws)
-        }
-  where rational (W.RationalRect x y rw rh) = (x, y, rw, rh)
+placementOf w = lookup w . placements
 
 -- | Put a pending window back on its workspace.
 --
@@ -350,24 +338,14 @@ placePending w pw ws
     insertBack Nothing   = W.Stack w [] []
     insertBack (Just st) =
         let order  = W.integrate st
-            anchor = find (`elem` order) (pwBefore pw)
-            order' = case anchor of
+            order' = case find (`elem` order) (pwBefore pw) of
                 Nothing -> w : order
                 Just a  -> let (before, rest) = break (== a) order
                            in before ++ a : w : drop 1 rest
             focus' = if pwFocused pw then w else W.focus st
-        in stackAt focus' order'
-    withFloat ws' = case pwFloat pw of
-        Nothing           -> ws'
-        Just (x, y, r, h) -> ws'
-            { W.floating = Map.insert w (W.RationalRect x y r h) (W.floating ws') }
-
--- | Rebuild a zipper from a display-order list and the element to
--- focus, which must be in the list.
-stackAt :: Eq a => a -> [a] -> W.Stack a
-stackAt f xs =
-    let (before, rest) = break (== f) xs
-    in W.Stack f (reverse before) (drop 1 rest)
+            (up', rest') = break (== focus') order'
+        in W.Stack focus' (reverse up') (drop 1 rest')
+    withFloat = maybe id (W.float w . toRect) (pwFloat pw)
 
 -- | Fold every pending window back onto its workspace. Used by the save
 -- path so the persisted snapshot carries pending windows where they

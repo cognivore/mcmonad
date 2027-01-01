@@ -7,10 +7,10 @@ import Data.List (partition)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
-import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.IPC (ScreenInfo(..), WindowInfo(..), metadataFromInfo)
+import MCMonad.Kernel (stackWindows)
 import MCMonad.Kernel.Affinity (placeForRoles)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, serialToWindowSet, partitionPending
@@ -66,7 +66,7 @@ prepare profile cfg = case tags of
             ref wi = WindowRef (wiWindowId wi) (wiPid wi)
             metadata = Map.fromList [(ref wi, metadataFromInfo wi) | wi <- live]
             (confirmed, absent) = partitionPending (Map.keysSet metadata) desktop
-            restored = Set.fromList (W.allWindows confirmed)
+            restored = Set.fromList (stackWindows confirmed)
             unmatched = filter ((`Set.notMember` restored) . ref) live
         -- An empty enumeration can mean display sleep. Keep every missing
         -- placement until its process is gone, probing each PID only once.

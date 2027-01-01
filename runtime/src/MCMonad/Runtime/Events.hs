@@ -15,7 +15,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.IPC
-import MCMonad.Kernel (Desktop, canReplace)
+import MCMonad.Kernel (Desktop, stackWindows, canReplace)
 import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Runtime.Config (MConfig(..))
 import qualified MCMonad.Runtime.Focus as Focus
@@ -43,7 +43,7 @@ findByWindowId wid = find ((== wid) . wrWindowId)
 
 eventPid :: Desktop l -> Event -> Maybe Int32
 eventPid _  (WindowCreated wi)  = Just (wiPid wi)
-eventPid ws (WindowDestroyed w) = wrPid <$> findByWindowId w (W.allWindows ws)
+eventPid ws (WindowDestroyed w) = wrPid <$> findByWindowId w (stackWindows ws)
 eventPid _  _                   = Nothing
 
 -- Some apps swap a window's native identity over a few milliseconds.
@@ -81,7 +81,7 @@ pairBurst ws pid events =
     sameOwner = (== Just pid) . eventPid ws
     pair wid info rest = do
         guard (wiPid info == pid && not (any sameOwner rest))
-        old <- findByWindowId wid (W.allWindows ws)
+        old <- findByWindowId wid (stackWindows ws)
         guard (canReplace ws old (WindowRef (wiWindowId info) pid))
         pure (old, info, filter (not . sameOwner) events)
 
@@ -137,7 +137,7 @@ destroyed wid = do
     modify $ \s -> s { frameRepairs = Map.delete wid (frameRepairs s) }
     ws <- gets windowset
     ignored <- gets ignoredWindows
-    forM_ (findByWindowId wid (W.allWindows ws ++ Set.toList ignored)) unmanage
+    forM_ (findByWindowId wid (stackWindows ws ++ Set.toList ignored)) unmanage
 
 frameChanged :: Word32 -> Rectangle -> M ()
 frameChanged wid rect = do
@@ -146,7 +146,7 @@ frameChanged wid rect = do
     ws <- gets windowset
     let screens = map (screenRect . W.screenDetail) (W.screens ws)
     unless (frameIsParked screens rect) $
-        forM_ (findByWindowId wid (W.allWindows ws)) $ \w -> do
+        forM_ (findByWindowId wid (stackWindows ws)) $ \w -> do
             shown <- gets (Set.member w . mapped)
             if shown then observeNative w rect ws else retryParking w
 

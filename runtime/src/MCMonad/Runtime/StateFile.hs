@@ -35,6 +35,7 @@ import Text.Read (readMaybe)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
+import MCMonad.Kernel (stackWindows)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, windowSetToSerial, mergePending
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
@@ -134,7 +135,7 @@ writeStateFiles profile snap = do
                                      (snTimers snap) (snNextTimerId snap)
         extras = pruneExtras
             (S.fromList (map W.tag (W.workspaces ws)))
-            (S.fromList (W.allWindows ws))
+            (S.fromList (stackWindows ws))
             (StateExtras (snLearned snap) (snNativeFloats snap)
                          (Just (snapshotLayouts (snLayoutDefault snap) ws)))
     sf <- stateFile profile

@@ -14,7 +14,7 @@ import MCMonad.IPC (WindowInfo(..))
 import MCMonad.Layout (Full(..), Tall(..), Mirror(..), Choose(..), CL(..))
 import MCMonad.Persistence
     ( SerialState(..), SerStack(..), persistenceVersion, serialToWindowSet
-    , windowSetToSerial, partitionPending, placePending, mergePending
+    , windowSetToSerial, partitionPending, placementOf, placePending, mergePending
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras
     , SavedLayouts(..), snapshotLayouts, restoreLayouts
     )
@@ -244,6 +244,28 @@ prop_serialToWindowSet_keeps_workspace_from_absent_screen =
         restoredTags = L.sort (map W.tag (W.workspaces ws))
     in counterexample (show ws) $ restoredTags === L.sort allTags
 
+-- Surplus displays before a saved affinity stay unassigned without losing
+-- the later display's workspace.
+prop_serialToWindowSet_surplus_screens_keep_later_affinity :: Property
+prop_serialToWindowSet_surplus_screens_keep_later_affinity =
+    let saved = SerialState
+            { ssVersion    = persistenceVersion
+            , ssStacks     = [("solo", Just (SerStack leftFocus [] []))]
+            , ssCurrentTag = "solo"
+            , ssFloating   = []
+            , ssAffinity   = [("solo", 2)]
+            , ssTimers     = []
+            , ssNextTimerId = 1
+            }
+        ws :: TestStackSet
+        ws = serialToWindowSet 0 ["solo"] threeScreens saved
+    in conjoin
+        [ W.screen (W.current ws) === S 2
+        , W.currentTag ws === "solo"
+        , null (W.visible ws) === True
+        , null (W.hidden ws) === True
+        ]
+
 -- === LAZY RESTORE: pending windows ===
 --
 -- On 2026-08-28 a daemon restart while the display was asleep answered
@@ -256,13 +278,38 @@ prop_serialToWindowSet_keeps_workspace_from_absent_screen =
 -- placement and put back exactly where it was when it is reported —
 -- whatever subset returns, in whatever order.
 
--- | A StackSet plus a random subset of its windows playing "what the
--- daemon enumerated"; everything else is pending.
+-- | A StackSet (with a random floating subset) plus a random subset of its
+-- windows playing "what the daemon enumerated"; everything else is pending.
 genPendingCase :: Gen (TestStackSet, Set.Set WindowRef)
 genPendingCase = do
-    ws <- genStackSet
-    live <- sublistOf (W.allWindows ws)
+    ws0 <- genStackSet
+    let wins = W.allWindows ws0
+        coord = (/ 10) . fromIntegral <$> choose (1, 9 :: Int)
+        genRect = W.RationalRect <$> coord <*> coord <*> coord <*> coord
+    floated <- sublistOf wins
+    rects <- mapM (\w -> (w,) <$> genRect) floated
+    let ws = ws0 { W.floating = Map.fromList rects }
+    live <- sublistOf wins
     return (ws, Set.fromList live)
+
+-- Record each placement independently of the bulk traversal. On surviving
+-- windows StackSet deletion defines the focused neighbour and float set.
+prop_saved_placements :: Property
+prop_saved_placements = forAll genPendingCase $ \(ws, live) ->
+    let (kept, pend) = partitionPending live ws
+        rect (W.RationalRect x y width height) = (x, y, width, height)
+        saved = Map.fromList
+            [ (w, PendingWindow (W.tag wsp) (reverse (takeWhile (/= w) order))
+                        (W.focus st == w) (rect <$> Map.lookup w (W.floating ws)))
+            | wsp <- W.workspaces ws, Just st <- [W.stack wsp]
+            , let order = W.integrate st, w <- order ]
+        missing = filter (`Set.notMember` live) (W.allWindows ws)
+    in conjoin
+        [ kept === foldr W.delete ws missing
+        , pend === Map.withoutKeys saved live
+        , conjoin [ placementOf w ws === Just pw | (w, pw) <- Map.toList saved ]
+        , placementOf (WindowRef 999999 999) ws === Nothing
+        ]
 
 -- The split is exact: confirmed windows stay, every other saved window
 -- is pending, nothing is in both places and nothing is lost.
@@ -385,6 +432,8 @@ prop_workspace_layouts_survive_restart = forAll (choose (1, 95 :: Int)) $ \perce
         newDefault = layout CL 0.6
         reconfigured = W.mapLayout (const newDefault) rebuilt
         oldJson = "{\"version\":1,\"learnedAffinity\":[],\"nativeFloats\":[]}"
+        badLayoutsJson = "{\"version\":1,\"learnedAffinity\":[],\"nativeFloats\":[],\"layouts\":123}"
+        badNativeFrameJson = "{\"version\":1,\"learnedAffinity\":[],\"nativeFloats\":[{\"windowId\":1,\"pid\":2,\"frame\":{\"x\":0,\"y\":0,\"w\":-1,\"h\":10}}]}"
         mixedJson = "{\"version\":1,\"learnedAffinity\":[{\"tag\":\"b\",\"screen\":1}],\"nativeFloats\":[],\"layouts\":{\"default\":\"Full\",\"workspaces\":{\"n\":false,\"b\":\"Full\"}}}"
     in conjoin
         [ fmap (\e -> states (restoreLayouts def (seLayouts e) rebuilt))
@@ -392,6 +441,10 @@ prop_workspace_layouts_survive_restart = forAll (choose (1, 95 :: Int)) $ \perce
         , states (restoreLayouts def (Just damaged) rebuilt) === Map.insert "n" (show def) (states changed)
         , states (restoreLayouts newDefault (Just saved) reconfigured) === states reconfigured
         , decodeExtras oldJson === Right noExtras
+        , decodeExtras badLayoutsJson === Right noExtras
+        , case decodeExtras badNativeFrameJson of
+            Left reason -> counterexample reason ("nonnegative dimensions" `L.isInfixOf` reason)
+            Right _ -> counterexample "accepted a negative native width" False
         , decodeExtras mixedJson === Right (StateExtras (Map.singleton "b" (S 1)) Map.empty
                                                (Just (SavedLayouts "Full" (Map.singleton "b" "Full"))))
         ]
@@ -411,7 +464,10 @@ properties =
     , ("serialToWindowSet no affinity falls back", prop_serialToWindowSet_no_affinity_falls_back)
     , ("serialToWindowSet keeps absent-screen workspace",
        prop_serialToWindowSet_keeps_workspace_from_absent_screen)
+    , ("serialToWindowSet surplus screens keep later affinity",
+       prop_serialToWindowSet_surplus_screens_keep_later_affinity)
     , ("pending: partition is exact", prop_pending_partition_is_exact)
+    , ("pending: order, focus and floating frames", prop_saved_placements)
     , ("pending: merge back is identity", prop_pending_merge_is_identity)
     , ("pending: return order is irrelevant", prop_pending_place_order_independent)
     , ("pending: placing a member is identity", prop_pending_place_member_is_identity)

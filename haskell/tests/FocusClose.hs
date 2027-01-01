@@ -8,17 +8,21 @@ import Data.Aeson
 import Data.Text (Text)
 import Data.Word (Word64)
 
+import MCMonad (WindowRef(..))
 import Replay
 
 main :: IO ()
 main = replayMain "focus/close" replay
 
-data Effect = Query Word64 | Focus Int | Reveal (Maybe Int) | Workspace Text | Cmd Text deriving (Show, Eq)
+data Effect = Query Word64 | Focus WindowRef | Hide [WindowRef]
+            | Reveal (Maybe Int) | Workspace Text | Cmd Text
+            deriving (Show, Eq)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> o .: "cmd" >>= \case
         "query-focused-window" -> Query <$> o .: "id"
-        "focus-window" -> Focus <$> o .: "windowId"
+        "focus-window" -> Focus <$> (WindowRef <$> o .: "windowId" <*> o .: "pid")
+        "hide-windows" -> Hide <$> o .: "windows"
         "reveal" -> Reveal <$> o .:? "windowId"
         "set-workspace-indicator" -> Workspace <$> o .: "tag"
         cmd -> pure (Cmd cmd)
@@ -44,7 +48,7 @@ replay brain = do
         quiet = do
             ev "menu-toggle-debug" []
             effects <- before (Cmd "set-debug-overlays")
-            unless (all (\case Cmd "hide-windows" -> True; _ -> False) effects) $
+            unless (all (\case Hide _ -> True; _ -> False) effects) $
                 fail ("An unsolicited focus change produced " ++ show effects)
     void $ startEmpty brain
     create 11 101 >> wait overlay
@@ -52,7 +56,7 @@ replay brain = do
     ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
     wait (Workspace "r1") >> wait overlay >> wait (Reveal Nothing)
     create 12 101 >> wait overlay
-    create 13 102 >> wait (Focus 13) >> wait overlay
+    create 13 102 >> wait (Focus (WindowRef 13 102)) >> wait overlay
     threadDelay 750000
 
     -- macOS has already handed focus to 11, on workspace 1. Window 12
@@ -65,8 +69,8 @@ replay brain = do
     -- The user closed nothing here, so no Space is left for it.
     unless (null [() | Reveal _ <- effects]) $
         fail ("A window that closed by itself revealed another: " ++ show effects)
-    unless (Focus 12 `elem` effects && Workspace "r1" `elem` effects &&
-            Focus 11 `notElem` effects && Workspace "1" `notElem` effects) $
+    unless (Focus (WindowRef 12 101) `elem` effects && Workspace "r1" `elem` effects &&
+            Focus (WindowRef 11 101) `notElem` effects && Workspace "1" `notElem` effects) $
         fail ("Closing 13 should focus survivor 12 on r1. Observed " ++ show effects)
     threadDelay 300000
     quiet
@@ -106,9 +110,9 @@ replay brain = do
     ev "front-app-changed" ["pid" .= (101::Int)]
     answer
     answer
-    wait (Focus 11) >> wait (Workspace "1") >> wait overlay
+    wait (Focus (WindowRef 11 101)) >> wait (Workspace "1") >> wait overlay
     ev "menu-view-workspace" ["tag" .= ("r1"::Text)]
-    wait (Focus 12) >> wait (Workspace "r1") >> wait overlay >> wait (Reveal (Just 12))
+    wait (Focus (WindowRef 12 101)) >> wait (Workspace "r1") >> wait overlay >> wait (Reveal (Just 12))
 
     destroy 12
     wait (Workspace "r1") >> wait overlay
@@ -126,5 +130,55 @@ replay brain = do
     ev "front-app-changed" ["pid" .= (101::Int)]
     answer
     answer
-    wait (Focus 11) >> wait (Workspace "1") >> wait overlay
+    wait (Focus (WindowRef 11 101)) >> wait (Workspace "1") >> wait overlay
     putStrLn "Focus replay passed: local survivor, empty workspace, and deliberate activation."
+
+    -- One other screen, one hidden workspace. Only the hidden one needs
+    -- re-parking. Neither may steal focus without native confirmation.
+    let secondary = object
+            [ "screenId" .= (1 :: Int), "role" .= ("secondary" :: Text)
+            , "frame" .= object ["x" .= (1200 :: Int), "y" .= (0 :: Int),
+                                 "w" .= (1200 :: Int), "h" .= (800 :: Int)] ]
+        view tag wid = do
+            ev "menu-view-workspace" ["tag" .= (tag :: Text)]
+            wait overlay >> wait (Reveal wid)
+        point name (WindowRef w p) = ev name ["windowId" .= w, "pid" .= p]
+        click target = ev "user-mouse-down" [] >> point "focused-window-changed" target
+        confirm expected target@(WindowRef w p) tag = do
+            batch <- through brain (\case Query _ -> True; _ -> False)
+            case reverse batch of
+                Query n : prior | reverse prior == expected ->
+                    ev "focused-window-query-response" ["id" .= n, "windowId" .= w, "pid" .= p]
+                _ -> fail ("Expected " ++ show expected ++ " then one confirmation, saw " ++ show batch)
+            moves <- before overlay
+            unless (elem (Focus target) moves && elem (Workspace tag) moves) $
+                fail ("Unexpected focus after confirmation: " ++ show moves)
+            pure (concat [ws | Hide ws <- moves])
+        other = WindowRef 20 200
+        hidden = WindowRef 30 300
+        sibling = WindowRef 10 100
+        replacement = WindowRef 11 109
+    ev "screens-changed" ["screens" .= [screenInfo, secondary]]
+    wait overlay
+    view "o" Nothing >> create 20 200 >> wait overlay
+    view "r1" Nothing >> create 30 300 >> wait overlay
+    view "1" (Just 11) >> create 10 100 >> wait overlay
+    destroy 11 >> wait overlay
+    create 11 109 >> wait (Focus replacement) >> wait overlay
+
+    -- An unmanaged owner's event must leave the new owner's intent armed.
+    focusEvent "focused-window-changed"
+    ev "front-app-changed" ["pid" .= (109 :: Int)]
+    quiet
+    click sibling
+    moves <- before overlay
+    unless (elem (Focus sibling) moves && null [() | Query _ <- moves]) $
+        fail ("Expected immediate local focus, saw " ++ show moves)
+    click other
+    parked <- confirm [] other "o"
+    unless (null parked) $ fail ("Switching screens parked " ++ show parked)
+    click hidden
+    offscreen <- confirm [Hide [hidden]] hidden "r1"
+    unless (elem sibling offscreen && elem replacement offscreen && notElem other offscreen) $
+        fail ("Expected only the displaced primary workspace to be parked, saw " ++ show offscreen)
+    putStrLn "Focus replay passed across displays, hidden workspaces and recycled window IDs."

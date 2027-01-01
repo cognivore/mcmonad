@@ -22,4 +22,4 @@ pushIndicator = do
     tag <- gets (W.currentTag . windowset)
     mode <- gets inputMode
     let indicator = tag ++ if mode == "default" then "" else " \x2020"
-    withConnection $ \conn -> io $ sendCommand conn (SetWorkspaceIndicator indicator)
+    sendToCore (SetWorkspaceIndicator indicator)

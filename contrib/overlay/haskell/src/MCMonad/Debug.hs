@@ -22,8 +22,8 @@ module MCMonad.Debug
     ) where
 
 import MCMonad.Core
-    (M, MState(..), gets, modify, io, withConnection)
-import MCMonad.IPC (Command(..), sendCommand)
+    (M, MState(..), gets, modify)
+import MCMonad.IPC (Command(..), sendToCore)
 
 -- | Set the debug overlay state. Sends a 'SetDebugOverlays' command
 -- to mcmonad-core immediately; also stashes the new value in 'MState'
@@ -34,7 +34,7 @@ import MCMonad.IPC (Command(..), sendCommand)
 setDebugOverlays :: Bool -> M ()
 setDebugOverlays on = do
     modify $ \s -> s { debugOverlays = on }
-    withConnection $ \conn -> io $ sendCommand conn (SetDebugOverlays on)
+    sendToCore (SetDebugOverlays on)
 
 -- | Toggle the debug overlay. Reads the current flag from 'MState'
 -- and inverts it. The menubar's "Debug frame overlays" item fires

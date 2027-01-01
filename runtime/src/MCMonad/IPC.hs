@@ -4,7 +4,7 @@ module MCMonad.IPC
       Connection(..)
     , connectToCore
       -- * Sending and receiving
-    , sendCommand
+    , sendCommand, sendToCore
     , EventReader, newEventReader
     , readEvent, readEventBefore
     , awaitReady, awaitScreens, awaitWindows
@@ -48,7 +48,7 @@ import System.IO.Error (ioeGetErrorType)
 import System.Posix.User (getEffectiveUserID)
 
 
-import MCMonad.Core (Connection(..), logTS)
+import MCMonad.Core (Connection(..), M, io, logTS, withConnection)
 import qualified MCMonad.Runtime.Lines as Lines
 import qualified MCMonad.Runtime.Startup as Startup
 import MCMonad.Wire.Command
@@ -83,6 +83,11 @@ connectToCore = do
                     ++ show (delay `div` 1000) ++ "ms"
                 threadDelay delay
                 go acquire (min (delay * 2) maxDelay)
+
+-- | Actions use the connection of the session interpreting them.
+-- Startup can still use 'sendCommand' before the session exists.
+sendToCore :: Command -> M ()
+sendToCore command = withConnection $ \conn -> io (sendCommand conn command)
 
 -- | Send a command to the Swift daemon as a JSON line.
 sendCommand :: Connection -> Command -> IO ()

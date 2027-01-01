@@ -23,7 +23,7 @@ import System.FilePath ((</>), takeDirectory)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (Command(SetTimers), Event(..), sendCommand)
+import MCMonad.IPC (Command(SetTimers), Event(..), sendToCore)
 import MCMonad.Runtime.Operations (revealing, saveNow, viewWorkspace, whenJust)
 
 timerEvent :: Event -> Maybe (M ())
@@ -78,10 +78,7 @@ nowEpoch = realToFrac <$> getPOSIXTime
 -- Called on startup (to resume restored timers) and after every timer
 -- mutation. Sends the full list — the daemon treats it as authoritative.
 pushTimers :: M ()
-pushTimers = do
-    conn <- asks connection
-    ts   <- gets timers
-    io $ sendCommand conn (SetTimers ts)
+pushTimers = gets timers >>= sendToCore . SetTimers
 
 -- | Resync after a timer mutation: push the new list to the daemon and
 -- persist it. The single funnel every timer event handler calls.

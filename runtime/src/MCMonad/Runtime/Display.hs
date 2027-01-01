@@ -17,7 +17,7 @@ import System.Environment (lookupEnv)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (Command(..), FrameAssignment(..), sendCommand)
+import MCMonad.IPC (Command(..), FrameAssignment(..), sendToCore)
 import qualified MCMonad.Kernel as K
 import MCMonad.Kernel.Affinity (visibleRoles)
 import MCMonad.Kernel.Geometry (RepairStep(..), repairStep, retainRepairs, exhaustRepair)
@@ -92,9 +92,8 @@ tryLayout workspace area = userCode $ do
 -- | Cover the destination, then park the windows that left. Raising can
 -- change an application's key window, so focus must always come last.
 applyPlan :: K.Plan (Layout WindowRef) -> M ()
-applyPlan plan = withConnection $ \conn -> do
-    let send = io . sendCommand conn
-        frames = K.assignments (K.frames plan)
+applyPlan plan = do
+    let frames = K.assignments (K.frames plan)
         ws = K.result plan
         target = K.visibleFocus ws (K.visible plan)
     debug <- io (isJust <$> lookupEnv "MCMONAD_DEBUG")
@@ -104,12 +103,12 @@ applyPlan plan = withConnection $ \conn -> do
             ++ " park=" ++ show (map wrWindowId (K.park plan))
         logTS $ "FRAMES: " ++ show [(wrWindowId w, r) | (w,r) <- frames]
     unless (null frames) $
-        send (SetFrames (map toFrameAssignment frames))
+        sendToCore (SetFrames (map toFrameAssignment frames))
     unless (null (K.raise plan)) $
-        send (ShowWindows (K.raise plan))
+        sendToCore (ShowWindows (K.raise plan))
     unless (null (K.park plan)) $
-        send (HideWindows (K.park plan))
-    forM_ (K.focus plan) $ \w -> send (FocusWindow (wrWindowId w) (wrPid w))
+        sendToCore (HideWindows (K.park plan))
+    forM_ (K.focus plan) $ \w -> sendToCore (FocusWindow (wrWindowId w) (wrPid w))
 
     now <- io getCurrentTime
     when (K.movedFocus plan) (modify supersedeFocus)
@@ -125,7 +124,7 @@ applyPlan plan = withConnection $ \conn -> do
 
     notifySnapshot Indicator
     warp <- gets warpOnSwitch
-    when warp $ forM_ (K.warp plan) (send . uncurry WarpMouse)
+    when warp $ forM_ (K.warp plan) (sendToCore . uncurry WarpMouse)
 
 -- | Cancel both a scheduled workspace check and any check already sent.
 -- Explicit user queries (such as close) keep their own tickets.
@@ -141,9 +140,7 @@ reassertHiddenWindows = do
     stickySet <- gets sticky
     shown <- gets mapped
     let toHide = K.hiddenWindows stickySet ws ++ filter (`S.notMember` shown) (visibleScreenWindows ws)
-    unless (null toHide) $ do
-        conn <- asks connection
-        io $ sendCommand conn (HideWindows toHide)
+    unless (null toHide) $ sendToCore (HideWindows toHide)
 
 -- | Ignore stale readbacks and retry a refused move through a full
 -- layout pass. A lone frame command can fail while an app changes screens.

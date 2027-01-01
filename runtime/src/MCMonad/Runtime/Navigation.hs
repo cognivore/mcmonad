@@ -11,14 +11,11 @@ import Data.Time.Clock (getCurrentTime)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (Command(..), ScreenInfo(..), sendCommand)
+import MCMonad.IPC (Command(..), ScreenInfo(..), sendToCore)
 import MCMonad.Kernel (visibleFocus)
 import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
 import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
 import qualified MCMonad.Runtime.Queries as Queries
-
-send :: Command -> M ()
-send command = withConnection $ \conn -> io $ sendCommand conn command
 
 -- | Close the actual macOS focus, including ignored windows. For a managed
 -- window, first assert the next local focus so macOS cannot pull focus to
@@ -32,7 +29,7 @@ kill = queryFocusedWindow $ \w -> do
             modify $ \s -> s { suppressFrontAppUntil = Just (armKillChurnSuppression now) }
         shown <- gets mapped
         forM_ (visibleFocus (W.delete w ws) shown) setFocus
-    send (CloseWindow (wrWindowId w) (wrPid w))
+    sendToCore (CloseWindow (wrWindowId w) (wrPid w))
 
 -- | Ask for native focus, including windows outside the managed set.
 -- An empty answer retires the request without running the action.
@@ -44,17 +41,17 @@ queryFocusedWindow action = do
         Left reason -> io $ logTS (show reason)
         Right (ticket, next) -> do
             modify $ \s -> s { pendingFocusQueries = next }
-            send (QueryFocusedWindow ticket)
+            sendToCore (QueryFocusedWindow ticket)
 
 -- | Act on the current managed focus without an asynchronous query.
 withFocused :: (WindowRef -> M ()) -> M ()
 withFocused f = withWindowSet $ \ws -> forM_ (W.peek ws) f
 
 reveal :: WindowRef -> M ()
-reveal w = send (ShowWindows [w])
+reveal w = sendToCore (ShowWindows [w])
 
 setFocus :: WindowRef -> M ()
-setFocus w = send (FocusWindow (wrWindowId w) (wrPid w))
+setFocus w = sendToCore (FocusWindow (wrWindowId w) (wrPid w))
 
 -- | Follow a Dock activation even when its window is on a hidden workspace.
 jumpToActiveWindow :: M ()
@@ -71,7 +68,7 @@ revealing action = do
     after <- gets windowset
     when (place after /= before) $ do
         target <- gets (visibleFocus after . mapped)
-        send (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> target))
+        sendToCore (Reveal ((\w -> (wrWindowId w, wrPid w)) <$> target))
 
 screenWorkspace :: ScreenId -> M (Maybe String)
 screenWorkspace sc = gets (W.lookupWorkspace sc . windowset)
@@ -146,4 +143,4 @@ warpToFocus = do
         (x, y) = case W.peek ws >>= (`M.lookup` rects) of
             Just (Rectangle rx ry rw rh) -> (rx + rw / 2, ry + rh / 2)
             Nothing                      -> (sx + sw / 2, sy + sh / 2)
-    send (WarpMouse x y)
+    sendToCore (WarpMouse x y)

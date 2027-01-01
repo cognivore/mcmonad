@@ -9,7 +9,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import qualified MCMonad.Control as Control
-import MCMonad.IPC (Command(WorkspaceReply), Event(WorkspaceRequest), LinkNotice(..), sendCommand)
+import MCMonad.IPC (Command(WorkspaceReply), Event(WorkspaceRequest), LinkNotice(..), sendToCore)
 import MCMonad.Links (senderWorkspace)
 import MCMonad.Runtime.Operations (revealing, viewWorkspace, windows)
 
@@ -57,5 +57,5 @@ controlEvent session@(Session enabled ref) (WorkspaceRequest ident issued sender
             pure $ if Control.observed change after
                 then confirmed notice after
                 else failed Control.Unconfirmed
-    withConnection $ \conn -> io $ sendCommand conn reply
+    sendToCore reply
 controlEvent _ _ = Nothing

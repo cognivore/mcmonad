@@ -1,15 +1,13 @@
 module MCMonad.Launcher (showWindowPicker, showSpotlight) where
 
 import MCMonad.Core
-import MCMonad.IPC (Command(..), sendCommand)
+import MCMonad.IPC (Command(..), sendToCore)
 
 -- | Open the fuzzy window-search dropdown. The daemon owns the picker
 -- UI; a selection returns as a 'MCMonad.IPC.MenuFocusWindow' event,
 -- which reuses the menubar dropdown's focus-and-jump path.
 showWindowPicker :: M ()
-showWindowPicker = do
-    conn <- asks connection
-    io $ sendCommand conn ShowWindowPicker
+showWindowPicker = sendToCore ShowWindowPicker
 
 -- | Open the Spotlight launcher in a given mode: @"command"@ (the command
 -- runner + app launcher + voice), @"window"@ (fuzzy window search) or
@@ -20,6 +18,4 @@ showWindowPicker = do
 -- as 'showWindowPicker'), while app launch and timers are handled entirely
 -- daemon-side.
 showSpotlight :: String -> M ()
-showSpotlight mode = do
-    conn <- asks connection
-    io $ sendCommand conn (ShowSpotlight mode)
+showSpotlight = sendToCore . ShowSpotlight

@@ -24,7 +24,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Affinity (screenForRole)
 import MCMonad.Core
-import MCMonad.IPC (Command(OpenLink), Event(LinkOpened), LinkNotice(..), LinkPlan(..), sendCommand)
+import MCMonad.IPC (Command(OpenLink), Event(LinkOpened), LinkNotice(..), LinkPlan(..), sendToCore)
 import MCMonad.Runtime.Operations (focusWindowAnywhere, revealing)
 
 -- | Where a link was opened from.
@@ -133,5 +133,5 @@ linkEvent browsers (LinkOpened ident senders lastUsed retarget) = Just $ do
     case plan of
         ShowIn (Just w) -> revealing $ focusWindowAnywhere w
         _               -> return ()
-    withConnection $ \conn -> io $ sendCommand conn (OpenLink ident plan)
+    sendToCore (OpenLink ident plan)
 linkEvent _ _ = Nothing

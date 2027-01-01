@@ -21,7 +21,7 @@ overlayEvent (IgnoredAttributionQuery frame facts) = Just $ do
     ws <- gets windowset
     ignored <- gets ignoredWindows
     let wids = attributeIgnoredWindows ignored ws frame facts
-    withConnection $ \conn -> io $ sendCommand conn (IgnoredAttributionReply frame wids)
+    sendToCore (IgnoredAttributionReply frame wids)
 overlayEvent _ = Nothing
 
 -- | Build a fresh 'OverlaySnapshot' from the current 'MState'. Pure
@@ -73,8 +73,7 @@ buildOverlaySnapshot = do
 pushOverlaySnapshot :: M ()
 pushOverlaySnapshot = do
     snap <- buildOverlaySnapshot
-    conn <- asks connection
-    io $ sendCommand conn (SetOverlayState snap)
+    sendToCore (SetOverlayState snap)
 
 -- | Build the per-window entries for one workspace.
 workspaceWindows

@@ -20,7 +20,9 @@ main = replayWith config "sway actions" $ \brain -> do
     _ <- startWith brain [window 1, window 2, window 3]
     let marker :: Object -> Maybe Text
         marker = parseMaybe (.: "mode")
-    commands <- through brain ((/= Nothing) . marker)
+    -- Drain the complete hook even on failure. Stopping while it is
+    -- still writing frames can mask the failed checkpoint with EPIPE.
+    commands <- through brain ((== Just "passed") . marker)
     unless (mapMaybe marker commands == ["passed"]) $
         fail ("Sway actions violated a checkpoint: " ++ show (mapMaybe marker commands))
   where

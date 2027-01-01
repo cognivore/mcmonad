@@ -19,21 +19,27 @@ struct TextHistory: Sendable {
     /// (a prompt sign, a line number, a lone icon read as a glyph).
     static let minAlphanumerics = 3
 
-    enum Kind: Equatable, Sendable {
+    enum Kind: Hashable, Sendable {
         case screen
         case title
     }
 
+    fileprivate struct Slot: Hashable, Sendable {
+        let kind: Kind
+        let key: String
+    }
+
     struct Sighting: Equatable, Sendable {
         let kind: Kind
-        var text: String
+        let text: String
         /// `TextHistory.key(text)`: what two readings of one line share.
-        var key: String
+        let key: String
         let firstSeen: Date
         var lastSeen: Date
         /// When it was first recorded among all sightings; neighbours in
         /// this order were read together.
         let order: Int
+        fileprivate var slot: Slot { Slot(kind: kind, key: key) }
     }
 
     struct Window: Sendable {
@@ -42,18 +48,34 @@ struct TextHistory: Sendable {
         var title: String
         var tag: String?
         var closedAt: Date?
-        var sightings: [Sighting] = []
+        fileprivate var lines: [Slot: Sighting] = [:]
+        var sightings: [Sighting] { lines.values.sorted { $0.order < $1.order } }
         /// Minutes (since the epoch) in which the user gave intense input
         /// while this window was focused.
         var activeMinutes: Set<Int> = []
         var lastInput: Date?
-        fileprivate var index: [String: Int] = [:]
+
+        fileprivate mutating func see(_ kind: Kind, _ text: String, replacing shorter: [String] = [],
+                                      at date: Date, order: inout Int) {
+            guard meaningful(text) else { return }
+            let slot = Slot(kind: kind, key: key(text))
+            if let seen = lines[slot] {
+                lines[slot]?.lastSeen = max(date, seen.lastSeen)
+                return
+            }
+            // A typed suffix replaces its prefix in the original reading order.
+            let prefix = shorter.first { $0 != slot.key && slot.key.hasPrefix($0) }
+            let old = prefix.flatMap { lines.removeValue(forKey: Slot(kind: kind, key: $0)) }
+            if old == nil { order += 1 }
+            lines[slot] = Sighting(kind: kind, text: text, key: slot.key, firstSeen: old?.firstSeen ?? date,
+                                   lastSeen: max(date, old?.lastSeen ?? date), order: old?.order ?? order)
+        }
     }
 
     private(set) var windows: [UInt32: Window] = [:]
     private var order = 0
 
-    var lineCount: Int { windows.values.reduce(0) { $0 + $1.sightings.count } }
+    var lineCount: Int { windows.values.reduce(0) { $0 + $1.lines.count } }
 
     // MARK: - Keys
 
@@ -96,14 +118,16 @@ struct TextHistory: Sendable {
         var seen = Set<UInt32>()
         for w in present {
             seen.insert(w.id)
-            if windows[w.id]?.pid != w.pid { windows[w.id] = nil }
-            var window = windows[w.id] ?? Window(pid: w.pid, app: w.app, title: w.title, tag: w.tag)
-            window.app = w.app
-            window.title = w.title
-            window.tag = w.tag
-            window.closedAt = nil
-            windows[w.id] = window
-            if Self.meaningful(w.title) { see(w.id, kind: .title, text: w.title, at: date) }
+            if windows[w.id]?.pid != w.pid {
+                windows[w.id] = nil
+                windows[w.id] = Window(pid: w.pid, app: w.app, title: w.title, tag: w.tag)
+            } else {
+                windows[w.id]?.app = w.app
+                windows[w.id]?.title = w.title
+                windows[w.id]?.tag = w.tag
+                windows[w.id]?.closedAt = nil
+            }
+            windows[w.id]?.see(.title, w.title, at: date, order: &order)
         }
         for (id, window) in windows where window.closedAt == nil && !seen.contains(id) {
             windows[id]?.closedAt = date
@@ -116,50 +140,19 @@ struct TextHistory: Sendable {
     mutating func record(_ id: UInt32, rows: [String], replaced: [String], at date: Date) {
         guard windows[id] != nil else { return }
         let shorter = replaced.filter(Self.meaningful).map(Self.key)
-        for row in rows where Self.meaningful(row) {
-            let key = Self.key(row)
-            if let old = shorter.first(where: { $0 != key && key.hasPrefix($0) }),
-               let i = windows[id]?.index[Self.slot(.screen, old)],
-               windows[id]?.index[Self.slot(.screen, key)] == nil {
-                windows[id]?.sightings[i].text = row
-                windows[id]?.sightings[i].key = key
-                windows[id]?.sightings[i].lastSeen = date
-                windows[id]?.index[Self.slot(.screen, old)] = nil
-                windows[id]?.index[Self.slot(.screen, key)] = i
-                continue
-            }
-            see(id, kind: .screen, text: row, at: date)
+        for row in rows {
+            windows[id]?.see(.screen, row, replacing: shorter, at: date, order: &order)
         }
     }
 
     /// Rows still on a window: seen again now.
     mutating func touch(_ id: UInt32, rows: [String], at date: Date) {
-        guard windows[id] != nil else { return }
-        for row in rows where Self.meaningful(row) { see(id, kind: .screen, text: row, at: date) }
+        record(id, rows: rows, replaced: [], at: date)
     }
 
     mutating func noteInput(_ id: UInt32, at date: Date) {
-        guard windows[id] != nil else { return }
         windows[id]?.activeMinutes.insert(Int(date.timeIntervalSince1970 / 60))
         windows[id]?.lastInput = date
-    }
-
-    private static func slot(_ kind: Kind, _ key: String) -> String {
-        (kind == .title ? "t\u{1}" : "s\u{1}") + key
-    }
-
-    private mutating func see(_ id: UInt32, kind: Kind, text: String, at date: Date) {
-        guard var w = windows[id] else { return }
-        let key = Self.key(text)
-        let slot = Self.slot(kind, key)
-        if let i = w.index[slot] {
-            w.sightings[i].lastSeen = max(date, w.sightings[i].lastSeen)
-        } else {
-            order += 1
-            w.index[slot] = w.sightings.count
-            w.sightings.append(Sighting(kind: kind, text: text, key: key, firstSeen: date, lastSeen: date, order: order))
-        }
-        windows[id] = w
     }
 
     // MARK: - Forgetting
@@ -175,41 +168,29 @@ struct TextHistory: Sendable {
                 windows[id] = nil
                 continue
             }
-            var lines = w.sightings.filter { $0.lastSeen >= cutoff }
-            if lines.count > Self.maxLinesPerWindow {
-                let newest = lines.sorted { $0.lastSeen > $1.lastSeen }.prefix(Self.maxLinesPerWindow)
-                let keep = Set(newest.map(\.order))
-                lines = lines.filter { keep.contains($0.order) }
+            w.lines = w.lines.filter { $0.value.lastSeen >= cutoff }
+            if w.lines.count > Self.maxLinesPerWindow {
+                let latest = w.lines.values.sorted {
+                    $0.lastSeen == $1.lastSeen ? $0.order < $1.order : $0.lastSeen > $1.lastSeen
+                }
+                for line in latest.dropFirst(Self.maxLinesPerWindow) { w.lines[line.slot] = nil }
             }
-            if lines.count != w.sightings.count { w.sightings = lines; w.reindex() }
             w.activeMinutes = w.activeMinutes.filter { $0 >= minuteCutoff }
             windows[id] = w
         }
         let total = lineCount
         guard total > Self.maxLines else { return }
-        var all: [(Date, UInt32, Int)] = []
-        all.reserveCapacity(total)
-        for (id, w) in windows { for s in w.sightings { all.append((s.lastSeen, id, s.order)) } }
-        all.sort { $0.0 < $1.0 }
-        var drop: [UInt32: Set<Int>] = [:]
-        for (_, id, order) in all.prefix(total - Self.maxLines) { drop[id, default: []].insert(order) }
-        for (id, orders) in drop {
-            windows[id]?.sightings.removeAll { orders.contains($0.order) }
-            windows[id]?.reindex()
+        // Resolve equal timestamps across windows by arrival, independently
+        // of the order in which the dictionary happens to visit the windows.
+        let all = windows.flatMap { id, w in w.lines.values.map { (id: id, line: $0) } }
+        let oldest = all.sorted { ($0.line.lastSeen, $0.line.order) < ($1.line.lastSeen, $1.line.order) }
+        for (id, line) in oldest.prefix(total - Self.maxLines) {
+            windows[id]?.lines[line.slot] = nil
         }
     }
 
     mutating func removeAll() {
         windows = [:]
-    }
-}
-
-private extension TextHistory.Window {
-    mutating func reindex() {
-        index = [:]
-        for (i, s) in sightings.enumerated() {
-            index[(s.kind == .title ? "t\u{1}" : "s\u{1}") + s.key] = i
-        }
     }
 }
 
@@ -252,101 +233,89 @@ package enum HistoryEvidence {
         budget: Int,
         clock: (Date) -> String
     ) -> (windows: [UInt32: ForWindow], closed: [Closed]) {
-        let needles = terms.flatMap(variants)
-        let open = ids.filter { history.windows[$0] != nil }
-        let closedIds = history.windows
-            .filter { $0.value.closedAt != nil && !ids.contains($0.key) }
-            .sorted { $0.value.closedAt! > $1.value.closedAt! }
-            .map(\.key)
-        var candidates: [(id: UInt32, earlier: [TextHistory.Sighting], hits: [Int: Int], score: Int, need: Int)] = []
-        for id in open + closedIds {
+        let needles = Set(terms).map { variants($0).map(\.needle) }
+        let open = Set(ids)
+        let closedIDs = history.windows
+            .filter { $0.value.closedAt != nil && !open.contains($0.key) }
+            .compactMap { id, w in w.closedAt.map { (id: id, date: $0) } }
+            .sorted { $0.date > $1.date }.map(\.id)
+
+        struct Candidate {
+            let id: UInt32
+            let window: TextHistory.Window
+            let lines: [TextHistory.Sighting]
+            let hits: [Int]
+            let score: Int
+        }
+        var candidates: [Candidate] = []
+        var closedCount = 0
+        for id in ids + closedIDs {
             guard let w = history.windows[id] else { continue }
             let visible = w.closedAt == nil ? onScreen(id) : []
-            let earlier = w.sightings.filter { s in
+            let lines = w.sightings.filter { s in
                 s.kind == .title ? s.text != w.title || w.closedAt != nil : !visible.contains(s.key)
             }
-            var hits: [Int: Int] = [:]
-            for s in earlier {
-                let n = Set(needles.filter { s.key.contains($0.needle) }.map(\.term)).count
-                if n > 0 { hits[s.order] = n }
+            let scores = lines.map { line in
+                needles.count { forms in forms.contains { line.key.contains($0) } }
             }
-            // What its matches and the lines read beside them would take.
-            let byOrder = earlier.sorted { $0.order < $1.order }
-            var wanted = Set<Int>()
-            for (i, s) in byOrder.enumerated() where hits[s.order] != nil {
-                wanted.insert(i)
-                for j in [i - 1, i + 1] where byOrder.indices.contains(j) && byOrder[j].kind == .screen { wanted.insert(j) }
+            let hits = lines.indices.filter { scores[$0] > 0 }.sorted {
+                (scores[$0], lines[$0].lastSeen) > (scores[$1], lines[$1].lastSeen)
             }
-            let need = wanted.reduce(0) { $0 + format(byOrder[$1], clock: clock).count + 1 }
-            candidates.append((id, earlier, hits, hits.values.max() ?? 0, need))
+            let score = hits.first.map { scores[$0] } ?? 0
+            if w.closedAt != nil {
+                guard closedCount < closedShown, closedCount < 4 || score > 0 else { continue }
+                closedCount += 1
+            }
+            candidates.append(Candidate(id: id, window: w, lines: lines, hits: hits, score: score))
         }
-        // Closed windows are shown when they match, or are the most recent.
-        let shownClosed = Set(candidates.filter { history.windows[$0.id]?.closedAt != nil }
-            .enumerated().filter { $0.element.score > 0 || $0.offset < 4 }.prefix(closedShown).map(\.element.id))
-        candidates.removeAll { history.windows[$0.id]?.closedAt != nil && !shownClosed.contains($0.id) }
 
-        let count = max(1, candidates.count)
-        let recent = min(recentPerWindow, budget / (2 * count))
+        let recent = min(recentPerWindow, budget / (2 * max(1, candidates.count)))
         var hitBudget = max(0, budget - recent * candidates.count)
-        var quota: [UInt32: Int] = [:]
-        // Each matching window gets what its matches need (at most
-        // `hitsPerWindow`), best first, until the budget is gone.
-        for c in candidates.sorted(by: { $0.score > $1.score }) where c.score > 0 {
-            let q = min(hitsPerWindow, c.need, hitBudget)
-            quota[c.id] = q
-            hitBudget -= q
+        var selected: [UInt32: [String]] = [:]
+        for c in candidates.sorted(by: { $0.score > $1.score }) {
+            let limit = min(hitsPerWindow, hitBudget)
+            var remaining = limit
+            var clipped = false
+            var chosen: [Int: String] = [:]
+            func take(_ index: Int) -> Bool {
+                if chosen[index] != nil { return true }
+                let line = format(c.lines[index], clock: clock)
+                let cost = line.count + 1
+                guard cost <= remaining else { clipped = true; return false }
+                remaining -= cost
+                chosen[index] = line
+                return true
+            }
+            for i in c.hits {
+                guard take(i) else { break }
+                for j in [i - 1, i + 1] where c.lines.indices.contains(j) && c.lines[j].kind == .screen {
+                    _ = take(j)
+                }
+            }
+            // Even one skipped neighbour means the full matching set needed
+            // more than this quota. Reserve the entire quota in that case.
+            hitBudget -= clipped ? limit : limit - remaining
+            remaining = recent
+            for i in c.lines.indices.sorted(by: { c.lines[$0].lastSeen > c.lines[$1].lastSeen }) {
+                guard take(i) else { break }
+            }
+            selected[c.id] = chosen.keys.sorted().compactMap { chosen[$0] }
         }
 
-        var forWindows: [UInt32: ForWindow] = [:]
+        var windows: [UInt32: ForWindow] = [:]
         var closed: [Closed] = []
         for c in candidates {
-            guard let w = history.windows[c.id] else { continue }
-            let lines = pick(c.earlier, hits: c.hits, hitChars: quota[c.id] ?? 0, recentChars: recent, clock: clock)
-            if w.closedAt == nil {
-                forWindows[c.id] = ForWindow(earlier: lines, lastActive: w.lastInput, activeMinutes: w.activeMinutes.count)
+            let w = c.window
+            let earlier = selected[c.id] ?? []
+            if let date = w.closedAt {
+                closed.append(Closed(id: c.id, app: w.app, title: w.title, tag: w.tag, closedAt: date, earlier: earlier))
             } else {
-                closed.append(Closed(id: c.id, app: w.app, title: w.title, tag: w.tag, closedAt: w.closedAt!, earlier: lines))
+                windows[c.id] = ForWindow(earlier: earlier, lastActive: w.lastInput, activeMinutes: w.activeMinutes.count)
             }
         }
-        return (forWindows, closed)
+        return (windows, closed)
     }
 
-    /// The matching sightings (most terms first, then most recent) with the
-    /// ones read just before and after each, up to `hitChars`; then the most
-    /// recently seen, up to `recentChars`. Returned in the order first seen,
-    /// so they read as a story.
-    static func pick(_ earlier: [TextHistory.Sighting], hits: [Int: Int], hitChars: Int, recentChars: Int,
-                     clock: (Date) -> String) -> [String] {
-        var chosen = Set<Int>()
-        var spent = 0
-        let byOrder = earlier.sorted { $0.order < $1.order }
-        let position = Dictionary(uniqueKeysWithValues: byOrder.enumerated().map { ($0.element.order, $0.offset) })
-        func take(_ s: TextHistory.Sighting, limit: Int) -> Bool {
-            guard !chosen.contains(s.order) else { return true }
-            let cost = format(s, clock: clock).count + 1
-            guard spent + cost <= limit else { return false }
-            chosen.insert(s.order)
-            spent += cost
-            return true
-        }
-        let matching = earlier.filter { hits[$0.order] != nil }
-            .sorted { (hits[$0.order]!, $0.lastSeen) > (hits[$1.order]!, $1.lastSeen) }
-        for s in matching {
-            guard take(s, limit: hitChars) else { break }
-            guard let p = position[s.order] else { continue }
-            for q in [p - 1, p + 1] where byOrder.indices.contains(q) && byOrder[q].kind == .screen {
-                _ = take(byOrder[q], limit: hitChars)
-            }
-        }
-        let base = spent
-        for s in earlier.sorted(by: { $0.lastSeen > $1.lastSeen }) {
-            guard take(s, limit: base + recentChars) else { break }
-        }
-        return byOrder.filter { chosen.contains($0.order) }.map { format($0, clock: clock) }
-    }
-
-    /// "13:02 text", or "13:02–13:40 text" when it stayed on screen a while;
-    /// titles say so.
     static func format(_ s: TextHistory.Sighting, clock: (Date) -> String) -> String {
         let from = clock(s.firstSeen), to = clock(s.lastSeen)
         let when = from == to ? from : "\(from)–\(to)"

@@ -479,6 +479,179 @@ enum TextHistoryChecks {
         precondition(HistoryEvidence.variants("invoices").map(\.needle) == ["lnvolces", "lnvolc", "lnvolce"])
     }
 
+    @Test static func checkSlotIsolationAndPrefixEdgeCases() throws {
+        var h = TextHistory()
+        h.noteWindows([(7, 42, "Ghostty", "deploy notes", "3")], at: t0)
+        // Same normalized key as title and screen stay distinct typed slots.
+        h.record(7, rows: ["DEPLOY  NOTES"], replaced: [], at: t0.addingTimeInterval(60))
+        #expect(h.windows[7]?.sightings.count == 2)
+        #expect(h.lineCount == 2)
+        h.touch(7, rows: ["deploy notes"], at: t0.addingTimeInterval(120))
+        let sightings = try #require(h.windows[7]?.sightings)
+        try #require(sightings.count == 2)
+        #expect(sightings[0].kind == .title && sightings[0].lastSeen == t0)
+        #expect(sightings[1].kind == .screen && sightings[1].lastSeen == t0.addingTimeInterval(120))
+
+        // Prefix extension replaces the old slot, preserves order/firstSeen, and
+        // never moves lastSeen backwards.
+        h.record(7, rows: ["$ git com"], replaced: [], at: t0.addingTimeInterval(200))
+        let beforeOrder = try #require(h.windows[7]?.sightings.last?.order)
+        h.record(7, rows: ["$ git commit"], replaced: ["$ git com"], at: t0.addingTimeInterval(150))
+        let extended = h.windows[7]?.sightings.first { $0.text == "$ git commit" }
+        #expect(extended?.order == beforeOrder)
+        #expect(extended?.firstSeen == t0.addingTimeInterval(200))
+        #expect(extended?.lastSeen == t0.addingTimeInterval(200))
+        // Old shorter text seen later becomes a fresh sighting with higher order.
+        h.record(7, rows: ["$ git com"], replaced: [], at: t0.addingTimeInterval(260))
+        let readded = h.windows[7]?.sightings.first { $0.text == "$ git com" }
+        let newOrder = try #require(readded?.order)
+        #expect(newOrder > beforeOrder)
+        // Extending when the target slot already exists updates target without removing old.
+        h.record(7, rows: ["$ git commit"], replaced: ["$ git com"], at: t0.addingTimeInterval(320))
+        #expect(h.windows[7]?.sightings.contains { $0.text == "$ git com" } == true)
+        #expect(h.windows[7]?.sightings.first { $0.text == "$ git commit" }?.lastSeen == t0.addingTimeInterval(320))
+
+        h.removeAll()
+        #expect(h.lineCount == 0 && h.windows.isEmpty)
+    }
+
+    @Test static func checkPruneTiesActiveMinutesAndGlobalCap() throws {
+        var h = TextHistory()
+        h.noteWindows([(1, 42, "Term", "", nil)], at: t0)
+        h.noteInput(1, at: t0)
+        let recent = t0.addingTimeInterval(TextHistory.keep - 120)
+        h.noteInput(1, at: recent)
+        h.prune(now: t0.addingTimeInterval(TextHistory.keep + 60))
+        #expect(h.windows[1]?.activeMinutes == Set([Int(recent.timeIntervalSince1970 / 60)]))
+
+        // Equal-lastSeen ties at per-window cap preserve earliest order (matching stable sort),
+        // while a touched line with a newer lastSeen survives in its original sighting order.
+        var tied = TextHistory()
+        tied.noteWindows([(6, 42, "Log", "", nil)], at: t0)
+        for i in 0..<(TextHistory.maxLinesPerWindow + 5) {
+            tied.record(6, rows: ["tie line \(i)"], replaced: [], at: t0)
+        }
+        let promoted = "tie line \(TextHistory.maxLinesPerWindow + 4)"
+        tied.touch(6, rows: [promoted], at: t0.addingTimeInterval(5))
+        tied.prune(now: t0.addingTimeInterval(10))
+        let kept = try #require(tied.windows[6]?.sightings)
+        try #require(kept.count == TextHistory.maxLinesPerWindow)
+        #expect(kept.first?.text == "tie line 0")
+        #expect(kept[TextHistory.maxLinesPerWindow - 2].text == "tie line \(TextHistory.maxLinesPerWindow - 2)")
+        #expect(kept.last?.text == promoted)
+        tied.touch(6, rows: [promoted], at: t0.addingTimeInterval(20))
+        #expect(tied.windows[6]?.sightings.count == TextHistory.maxLinesPerWindow)
+
+        // Global maxLines cap evicts oldest lastSeen first, breaking equal-lastSeen ties by order asc.
+        var global = TextHistory()
+        let winIds: [UInt32] = Array(1...20)
+        global.noteWindows(winIds.map { ($0, 42, "App", "", nil) }, at: t0)
+        global.record(1, rows: (0..<10).map { "w1 old \($0)" }, replaced: [], at: t0)
+        global.record(1, rows: (0..<2_491).map { "w1 new \($0)" }, replaced: [], at: t0.addingTimeInterval(60))
+        global.record(2, rows: (0..<15).map { "w2 old \($0)" }, replaced: [], at: t0)
+        global.record(2, rows: (0..<2_486).map { "w2 new \($0)" }, replaced: [], at: t0.addingTimeInterval(60))
+        for id in UInt32(3)...20 {
+            global.record(id, rows: (0..<2_501).map { "w\(id) line \($0)" }, replaced: [], at: t0.addingTimeInterval(60))
+        }
+        #expect(global.lineCount == TextHistory.maxLines + 20)
+        global.prune(now: t0.addingTimeInterval(120))
+        #expect(global.lineCount == TextHistory.maxLines)
+        #expect(global.windows[1]?.sightings.count == 2_491)
+        #expect(global.windows[1]?.sightings.first?.text == "w1 new 0")
+        #expect(global.windows[2]?.sightings.count == 2_491)
+        #expect(global.windows[2]?.sightings.prefix(5).map(\.text) == (10..<15).map { "w2 old \($0)" })
+        global.touch(2, rows: ["w2 old 10"], at: t0.addingTimeInterval(180))
+        #expect(global.lineCount == TextHistory.maxLines)
+    }
+
+    @Test static func checkEvidenceDuplicatesNeighborsClosedCapAndLazyFormat() {
+        let clock: (Date) -> String = { d in
+            let m = Int(d.timeIntervalSince(t0) / 60)
+            return String(format: "%02d:%02d", 9 + m / 60, m % 60)
+        }
+
+        // Duplicate terms and multi-variant matches each count once per distinct term.
+        var dup = TextHistory()
+        dup.noteWindows([(1, 42, "A", "", nil), (2, 42, "B", "", nil)], at: t0)
+        dup.record(1, rows: ["only invoice line"], replaced: [], at: t0)
+        dup.record(2, rows: ["tax return filing"], replaced: [], at: t0)
+        let dupPick = HistoryEvidence.select(
+            dup, windows: [1, 1, 2], onScreen: { _ in [] },
+            terms: ["invoice", "invoice", "invoice", "tax", "return"], budget: 56, clock: clock
+        )
+        #expect(dupPick.windows.count == 2)
+        #expect(dupPick.windows[2]?.earlier == ["09:00 tax return filing"])
+        #expect(dupPick.windows[1]?.earlier.isEmpty == true)
+
+        var variants = TextHistory()
+        variants.noteWindows([(1, 42, "A", "", nil), (2, 42, "B", "", nil)], at: t0)
+        variants.record(1, rows: ["my invoices list"], replaced: [], at: t0)
+        variants.record(2, rows: ["tax return filing"], replaced: [], at: t0)
+        let variantPick = HistoryEvidence.select(
+            variants, windows: [1, 2], onScreen: { _ in [] },
+            terms: ["invoices", "tax", "return"], budget: 56, clock: clock
+        )
+        #expect(variantPick.windows[2]?.earlier == ["09:00 tax return filing"])
+        #expect(variantPick.windows[1]?.earlier.isEmpty == true)
+
+        // Neighbors include only adjacent .screen sightings, never adjacent .title sightings.
+        var nb = TextHistory()
+        nb.noteWindows([(1, 42, "App", "Earlier title", nil), (2, 42, "App", "", nil)], at: t0)
+        nb.record(1, rows: ["match needle"], replaced: [], at: t0.addingTimeInterval(60))
+        nb.record(1, rows: ["longer screen after next"], replaced: [], at: t0.addingTimeInterval(120))
+        nb.noteWindows([(1, 42, "App", "Current", nil), (2, 42, "App", "", nil)], at: t0.addingTimeInterval(300))
+        let screenHit = HistoryEvidence.select(nb, windows: [1, 2], onScreen: { _ in [] },
+                                               terms: ["needle"], budget: 100, clock: clock)
+        #expect(screenHit.windows[1]?.earlier == ["09:01 match needle", "09:02 longer screen after next"])
+        let titleHit = HistoryEvidence.select(nb, windows: [1, 2], onScreen: { _ in [] },
+                                              terms: ["earlier"], budget: 96, clock: clock)
+        #expect(titleHit.windows[1]?.earlier == ["09:00 title: Earlier title", "09:01 match needle"])
+
+        // Closed windows keep the 4 most recent plus matching older ones, capped at closedShown.
+        var closedHist = TextHistory()
+        let closedIds: [UInt32] = Array(101...115)
+        closedHist.noteWindows(closedIds.map { ($0, 42, "App", "", nil) }, at: t0)
+        for id in UInt32(101)...110 {
+            closedHist.record(id, rows: ["invoice closed \(id)"], replaced: [], at: t0)
+        }
+        for id in UInt32(111)...115 {
+            closedHist.record(id, rows: ["plain closed \(id)"], replaced: [], at: t0)
+        }
+        for c in closedIds {
+            closedHist.noteWindows(closedIds.filter { $0 > c }.map { ($0, 42, "App", "", nil) },
+                                   at: t0.addingTimeInterval(Double(c)))
+        }
+        let closedPick = HistoryEvidence.select(closedHist, windows: [], onScreen: { _ in [] },
+                                                terms: ["invoice"], budget: 10_000, clock: clock)
+        #expect(closedPick.closed.map(\.id) == [115, 114, 113, 112, 110, 109, 108, 107, 106, 105, 104, 103])
+
+        // A selected match and its neighbours need no second formatting pass.
+        var lazy = TextHistory()
+        lazy.noteWindows([(1, 42, "App", "", nil)], at: t0)
+        lazy.record(1, rows: (0..<20).map { String(format: "old line number %02d", $0) }, replaced: [], at: t0)
+        lazy.record(1, rows: ["before line"], replaced: [], at: t0.addingTimeInterval(60))
+        lazy.record(1, rows: ["found needle"], replaced: [], at: t0.addingTimeInterval(120))
+        lazy.record(1, rows: ["after line"], replaced: [], at: t0.addingTimeInterval(180))
+        lazy.record(1, rows: ["newest line"], replaced: [], at: t0.addingTimeInterval(240))
+        var clockCalls = 0
+        let countingClock: (Date) -> String = { d in
+            clockCalls += 1
+            return clock(d)
+        }
+        let lazyPick = HistoryEvidence.select(lazy, windows: [1], onScreen: { _ in [] },
+                                              terms: ["needle"], budget: 200, clock: countingClock)
+        #expect(lazyPick.windows[1]?.earlier == [
+            "09:00 old line number 00",
+            "09:00 old line number 01",
+            "09:00 old line number 02",
+            "09:01 before line",
+            "09:02 found needle",
+            "09:03 after line",
+            "09:04 newest line",
+        ])
+        #expect(clockCalls <= 16)
+    }
+
     // MARK: - When to look
 
     @Test static func checkPulseAndPolicy() {

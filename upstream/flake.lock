@@ -138,11 +138,11 @@
     "links": {
       "flake": false,
       "locked": {
-        "lastModified": 1798837028,
-        "narHash": "sha256-gCEg6a8z0304EoigO6zMYrpeuiUT7PBUvbYFFluOpwE=",
+        "lastModified": 1798844215,
+        "narHash": "sha256-Q2M+VvYHUuA9DJNQoCRIlCLyl74ejisYlHCm/kHxuj0=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-links",
-        "rev": "7aae831316b745d98fca667b81d62114a929591a",
+        "rev": "b8a2c531abae6b2efca64d07dc2dbe8ab887c04a",
         "type": "github"
       },
       "original": {
@@ -306,11 +306,11 @@
     "query": {
       "flake": false,
       "locked": {
-        "lastModified": 1798837028,
-        "narHash": "sha256-EQotjCxcyqSmXsAaXrvyk8Yt0zTnsBeJehvkiYp2Ft8=",
+        "lastModified": 1798844331,
+        "narHash": "sha256-QQs8/eQMTFoWQ5e0UXfrQT8ZbdA/2LFdtQjEP6yxxm8=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-query",
-        "rev": "01a54e5afd32451f8977d6b22f0bfeeaf48c8893",
+        "rev": "698cbf4bc64ee5b63cbfb85a63977c184e3977d4",
         "type": "github"
       },
       "original": {
@@ -425,11 +425,11 @@
     "voice": {
       "flake": false,
       "locked": {
-        "lastModified": 1798839812,
-        "narHash": "sha256-Z+iMOwtPpYlhEBi7hTmCSWtZoY6Xt5dDV7iTGoISHSQ=",
+        "lastModified": 1798843086,
+        "narHash": "sha256-ejj0dZKrd7x7fBZr0eaDIQvCOnKSABhrAFsulUiZfqQ=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-voice",
-        "rev": "6c65f769f20594d60029e30549da31412f180649",
+        "rev": "79cb0e65c291cd033f25814d5cc38e5bab00cfcd",
         "type": "github"
       },
       "original": {

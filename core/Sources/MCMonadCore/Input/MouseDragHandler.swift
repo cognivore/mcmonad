@@ -40,59 +40,9 @@ final class MouseDragHandler {
     }
 
     private var active: Drag?
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
     var onDragCompleted: ((_ windowId: UInt32, _ pid: Int32, _ frame: CGRect) -> Void)?
 
-    func start() {
-        guard eventTap == nil else { return }
-        let mask: CGEventMask =
-            (1 << CGEventType.leftMouseDown.rawValue)
-            | (1 << CGEventType.leftMouseDragged.rawValue)
-            | (1 << CGEventType.leftMouseUp.rawValue)
-            | (1 << CGEventType.rightMouseDown.rawValue)
-            | (1 << CGEventType.rightMouseDragged.rawValue)
-            | (1 << CGEventType.rightMouseUp.rawValue)
-
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: mouseDragCallback,
-            userInfo: selfPtr
-        ) else {
-            Self.logger.error("Failed to create CGEventTap for mouse drag")
-            return
-        }
-
-        eventTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        Self.logger.info("Mouse drag handler started")
-    }
-
-    func stop() {
-        active = nil
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
-    }
-
-    // The tap may have missed mouse-up while disabled.
-    func resume() {
-        active = nil
-        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
-    }
+    func cancel() { active = nil }
 
     /// Return true only for events owned by this gesture. Option is
     /// sampled at mouse-down, so releasing it mid-drag is harmless.
@@ -157,24 +107,4 @@ final class MouseDragHandler {
         }
         return nil
     }
-}
-
-// This active tap runs synchronously on the main run loop. A dispatch
-// hop would deliver the event to the application before we could consume it.
-private func mouseDragCallback(
-    proxy _: CGEventTapProxy,
-    type: CGEventType,
-    event: CGEvent,
-    userInfo: UnsafeMutableRawPointer?
-) -> Unmanaged<CGEvent>? {
-    guard let userInfo else { return .passUnretained(event) }
-    let handler = Unmanaged<MouseDragHandler>.fromOpaque(userInfo).takeUnretainedValue()
-    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        MainActor.assumeIsolated { handler.resume() }
-        return .passUnretained(event)
-    }
-    let point = event.location
-    let option = event.flags.contains(.maskAlternate)
-    let consumed = MainActor.assumeIsolated { handler.consume(type, at: point, option: option) }
-    return consumed ? nil : .passUnretained(event)
 }

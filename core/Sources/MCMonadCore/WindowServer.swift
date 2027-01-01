@@ -145,17 +145,8 @@ package enum WindowServer {
                 windowId: windowId, pid: pid, frame: frame
             ))
         }
-        dragHandler.start()
-
-        // Global mouse-down monitor: surfaces a 'user has just clicked'
-        // signal to the Haskell side so it can disarm 'focusIntent' and
-        // honour the AX/NSWorkspace event that follows the click. See
-        // 'MouseDownMonitor.swift' for the full rationale.
-        let mouseDownMonitor = MouseDownMonitor()
-        mouseDownMonitor.onUserMouseDown = { [weak socketServer] in
-            socketServer?.send(.userMouseDown)
-        }
-        mouseDownMonitor.start()
+        let dragTap = MouseTap(.drag(dragHandler))
+        let clicks = MouseTap(.clicks { [weak socketServer] in socketServer?.send(.userMouseDown) })
 
         // Periodic reconcile — retires windows that vanished without
         // firing SkyLight 804/1326 (e.g. quickly closed system dialogs),
@@ -177,8 +168,10 @@ package enum WindowServer {
 
         // AppKit's event loop owns the lifetime of every registration.
         // In particular, Carbon callbacks and event taps borrow their owner.
-        withExtendedLifetime((executor, eventBridge, dragHandler, mouseDownMonitor, terminationWatch)) {
-            NSApplication.shared.run()
+        withExtendedLifetime((executor, eventBridge, terminationWatch)) {
+            dragTap.withInstalled {
+                clicks.withInstalled { NSApplication.shared.run() }
+            }
         }
     }
 }

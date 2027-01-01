@@ -96,16 +96,48 @@ final class MouseDragChecks {
 
     @Test func interruptionAndMissedHitPassThrough() {
         #expect(send(.leftMouseDown, initial.origin, option: true))
-        handler.resume()
+        handler.cancel()
         #expect(!send(.leftMouseDragged))
         #expect(!send(.leftMouseUp))
         #expect(send(.rightMouseDown, initial.origin, option: true))
-        handler.stop()
+        handler.cancel()
         #expect(!send(.rightMouseDragged))
         #expect(!send(.rightMouseUp))
         underPointer = nil
         #expect(!send(.rightMouseDown, option: true))
         #expect(!send(.rightMouseUp))
         #expect(writes.isEmpty && reads == 2)
+    }
+
+    @Test func clickRegistrationPreservesEventOrderAndNeverConsumes() async {
+        var signals = 0
+        let clicks = MouseTap(.clicks { signals += 1 })
+        let drags = MouseTap(.drag(handler))
+        #expect(clicks.options == .listenOnly && drags.options == .defaultTap)
+        let downs: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let gestures: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp,
+                                       .rightMouseDown, .rightMouseDragged, .rightMouseUp]
+        #expect(clicks.mask == downs.reduce(0) { $0 | (CGEventMask(1) << $1.rawValue) })
+        #expect(drags.mask == gestures.reduce(0) { $0 | (CGEventMask(1) << $1.rawValue) })
+        for type: CGEventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                  .tapDisabledByUserInput, .tapDisabledByTimeout] {
+            #expect(!clicks.handle(type, at: .zero, option: true))
+        }
+        #expect(signals == 0)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(signals == 3)
+    }
+
+    @Test func disabledTapCancelsAnInProgressGesture() {
+        let tap = MouseTap(.drag(handler))
+        for reason: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            #expect(send(.rightMouseDown, initial.origin, option: true))
+            #expect(!tap.handle(reason, at: .zero, option: false))
+            #expect(!send(.rightMouseDragged))
+            #expect(!send(.rightMouseUp))
+        }
+        #expect(writes.isEmpty)
     }
 }

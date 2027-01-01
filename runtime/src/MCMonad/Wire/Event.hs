@@ -55,7 +55,7 @@ data Event
       -- ^ The daemon assigns the id, issue time and peer's process ancestry.
     | UserMouseDown
       -- ^ A global mouse-down event fired somewhere on the system.
-      -- Surfaced by 'MouseDownMonitor' in mcmonad-core. Used by the
+      -- Surfaced by the click listener in mcmonad-core. Used by the
       -- focus-event dispatch as a "user intent has just happened"
       -- signal: any 'focusIntent' in flight is cleared so the AX /
       -- NSWorkspace notification that follows the click is treated as

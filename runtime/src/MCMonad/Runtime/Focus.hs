@@ -7,35 +7,30 @@ module MCMonad.Runtime.Focus
 import Control.Monad (forM_, unless, when)
 import Data.Int (Int32)
 import qualified Data.Set as Set
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.Kernel.Focus
-    ( confirmedFocusTarget, onHiddenWorkspace, settlingWindow, suppressFocusEcho, suppressAppEcho )
+import MCMonad.Kernel.Focus (settlingWindow, suppressFocusEcho, suppressAppEcho)
 import MCMonad.Runtime.Display (reassertHiddenWindows, supersedeFocus, windows)
 import MCMonad.Runtime.Navigation (focusWindowAnywhere, queryFocusedWindow)
 import qualified MCMonad.Runtime.Queries as Queries
 
 changed :: WindowRef -> M ()
-changed target@(WindowRef wid pid) = do
-    ws <- gets windowset
+changed target = withWindowSet $ \ws ->
     -- A retired owner cannot cancel the current layout's focus guard.
-    when (W.member target ws) $ do
-        unlessGuarded $ do
+    forM_ (W.findTag target ws) $ \tag -> do
+        unlessGuarded $ \now -> do
             intent <- gets focusIntent
-            now <- io getCurrentTime
-            if onHiddenWorkspace ws target
-                then unless (settlingWindow now target intent) (consider target)
-                else unless (suppressFocusEcho now target intent) $ do
+            let hidden = tag `notElem` map (W.tag . W.workspace) (W.screens ws)
+                suppressed = if hidden then settlingWindow else suppressFocusEcho
+            unless (suppressed now target intent) $ do
+                unless hidden $ do
                     when (W.peek ws == Just target) (modify supersedeFocus)
                     modify $ \s -> s { focusIntent = Nothing }
-                    forM_ (resolveFocusedWindow wid pid ws) $ \focused ->
-                        if W.currentTag focused == W.currentTag ws
-                            then windows (const focused)
-                            else consider target
+                consider ws target tag
         -- Clicking a window that drifted on screen after a Space change
         -- can report focus without activating a different application.
         shown <- gets mapped
@@ -44,14 +39,13 @@ changed target@(WindowRef wid pid) = do
 -- The frontmost app need not have an AX focus yet. A confirmed
 -- activation is also a chance to undo a silent macOS un-park sweep.
 frontApp :: Int32 -> M ()
-frontApp pid = unlessGuarded $ do
+frontApp pid = unlessGuarded $ \now -> do
     intent <- gets focusIntent
-    now <- io getCurrentTime
     unless (suppressAppEcho now pid intent) $ do
         modify $ \s -> s { focusIntent = Nothing }
         askNative $ \actual -> when (wrPid actual == pid) $ do
             ws <- gets windowset
-            forM_ (confirmedFocusTarget actual ws) consider
+            forM_ (W.findTag actual ws) (consider ws actual)
             reassertHiddenWindows
 
 mouseEntered :: WindowRef -> M ()
@@ -70,34 +64,31 @@ mouseDown = modify $ \s -> (supersedeFocus s)
 -- macOS can hand focus to a different workspace about 100 ms before
 -- reporting the close. Give the local survivor priority. Repeated
 -- notifications of the same target share the original deadline.
-consider :: WindowRef -> M ()
-consider target = do
-    ws <- gets windowset
-    forM_ (W.findTag target ws) $ \tag ->
-        if tag == W.currentTag ws
-            then when (W.peek ws /= Just target) (focusWindowAnywhere target)
-            else do
-                pending <- gets pendingWorkspaceFocus
-                unless (fmap checkTarget pending == Just target) $ do
-                    now <- io getMonotonicTimeNSec
-                    modify $ \s -> s { pendingWorkspaceFocus =
-                        Just (WorkspaceFocusCheck target (now + 250_000_000)) }
+consider :: WindowSet -> WindowRef -> String -> M ()
+consider ws target tag
+    | tag == W.currentTag ws = when (W.peek ws /= Just target) (windows (W.focusWindow target))
+    | otherwise = do
+        pending <- gets pendingWorkspaceFocus
+        unless (fmap checkTarget pending == Just target) $ do
+            now <- io getMonotonicTimeNSec
+            modify $ \s -> s { pendingWorkspaceFocus =
+                Just (WorkspaceFocusCheck target (now + 250_000_000)) }
 
 -- The event loop calls this when the monotonic deadline expires.
 confirm :: WorkspaceFocusCheck -> M ()
 confirm check = do
     modify $ \s -> s { pendingWorkspaceFocus = Nothing }
-    unlessGuarded $ askNative $ \actual -> do
+    unlessGuarded $ \_ -> askNative $ \actual -> do
         ws <- gets windowset
         when (actual == checkTarget check && W.member actual ws) $
             focusWindowAnywhere actual
 
-unlessGuarded :: M () -> M ()
+unlessGuarded :: (UTCTime -> M ()) -> M ()
 unlessGuarded action = do
     now <- io getCurrentTime
     suppress <- gets suppressFrontAppUntil
     empty <- gets emptyWorkspaceGuardUntil
-    unless (any (shouldSuppressFrontApp now) [suppress, empty]) action
+    unless (any (shouldSuppressFrontApp now) [suppress, empty]) (action now)
 
 -- Capture the origin without retaining the entire desktop in a callback.
 -- A newer activation supersedes older reads even when the stack stays
@@ -107,7 +98,7 @@ askNative follow = do
     modify supersedeFocus
     let origin s = (focusEpoch s, W.currentTag (windowset s), W.peek (windowset s))
     (!epoch, !tag, !focused) <- gets origin
-    queryFocusedWindow $ \actual -> unlessGuarded $ do
+    queryFocusedWindow $ \actual -> unlessGuarded $ \_ -> do
         after <- gets origin
         pending <- gets pendingWorkspaceFocus
         when (after == (epoch, tag, focused) && maybe True ((== actual) . checkTarget) pending)

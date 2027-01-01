@@ -110,6 +110,18 @@ package struct OverlaySnapshot: Codable, Sendable {
     /// Required even when empty. A default would silently drop ignored windows from queries.
     package let ignoredWindows: [OverlayIgnoredWindow]
 
+    /// Use the enclosing workspace's tag, even for an entry without a tag.
+    /// Preserve wire order and duplicates so consumers can detect ambiguity.
+    package var occupied: [(tag: String, onScreen: Bool, windows: [OverlayWindowEntry])] {
+        screens.compactMap { $0.windows.isEmpty ? nil : ($0.workspaceTag, true, $0.windows) }
+            + hiddenWorkspaces.compactMap { $0.windows.isEmpty ? nil : ($0.tag, false, $0.windows) }
+    }
+
+    package var windows: some Sequence<(window: OverlayWindowEntry, tag: String)> {
+        occupied.lazy.flatMap { space in space.windows.lazy.map { (window: $0, tag: space.tag) } }
+    }
+
+
     package init(
         debugOverlays: Bool, screens: [OverlayScreenEntry],
         hiddenWorkspaces: [OverlayHiddenWorkspace], ignoredWindows: [OverlayIgnoredWindow]

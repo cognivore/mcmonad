@@ -210,11 +210,9 @@ package final class ScreenIndex {
         visible = snapshot.screens.flatMap { $0.windows.map(\.windowId) }
         hidden = snapshot.hiddenWorkspaces.flatMap { $0.windows.map(\.windowId) }
         focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused }?.windowId
-        pids = Dictionary((snapshot.screens.flatMap(\.windows) + snapshot.hiddenWorkspaces.flatMap(\.windows))
-            .map { ($0.windowId, $0.pid) }, uniquingKeysWith: { a, _ in a })
-        var present: [(id: UInt32, app: String, title: String, tag: String?)] = []
-        for s in snapshot.screens { for w in s.windows { present.append((w.windowId, w.appName ?? "?", w.title ?? "", s.workspaceTag)) } }
-        for ws in snapshot.hiddenWorkspaces { for w in ws.windows { present.append((w.windowId, w.appName ?? "?", w.title ?? "", ws.tag)) } }
+        let windows = snapshot.windows
+        pids = Dictionary(windows.map { ($0.window.windowId, $0.window.pid) }, uniquingKeysWith: { first, _ in first })
+        let present = windows.map { ($0.window.windowId, $0.window.appName ?? "?", $0.window.title ?? "", $0.tag) }
         history.noteWindows(present, at: Date())
         let all = Set(visible).union(hidden)
         for id in pages.keys where !all.contains(id) { pages.removeValue(forKey: id) }

@@ -58,7 +58,7 @@ struct WindowQuestion: Equatable {
         func record(_ owner: Owner, for id: UInt32) {
             owners[id] = owners[id] == nil ? owner : .ambiguous
         }
-        snapshot?.visitWindows { window, _ in record(.live(window.pid), for: window.windowId) }
+        snapshot?.windows.forEach { record(.live($0.window.pid), for: $0.window.windowId) }
         for gone in closedWindows {
             let body = gone.title.isEmpty ? gone.app : "\(gone.app) — \(gone.title)"
             let title = "\(body)   ·  closed \(gone.closedAt)" + (gone.workspace.map { " (was on \($0))" } ?? "")
@@ -75,8 +75,7 @@ struct WindowQuestion: Equatable {
         var history: [UInt32: Ask.WindowHistory] = [:]
         var closed: [Ask.ManifoldClosedWindow] = []
         if let index, index.isEnabled {
-            var ids: [UInt32] = []
-            snap.visitWindows { window, _ in ids.append(window.windowId) }
+            let ids = snap.windows.map(\.window.windowId)
             let found = index.evidence(windows: ids, terms: query.terms, budget: 40_000)
             for (id, e) in found.windows {
                 history[id] = Ask.WindowHistory(earlier: e.earlier, lastActive: e.lastActive.map(ScreenIndex.hhmm),
@@ -102,7 +101,7 @@ struct WindowQuestion: Equatable {
     func results(_ matches: [WhereIs.Match], snapshot: OverlaySnapshot?, coverage: String) -> [LauncherRow] {
         var live: [UInt32: LauncherRow] = [:]
         var seen: Set<UInt32> = []
-        snapshot?.visitWindows { window, tag in
+        snapshot?.windows.forEach { window, tag in
             let id = window.windowId
             // A repeated number in either snapshot has no unique target.
             if seen.insert(id).inserted, owners[id] == .live(window.pid) {

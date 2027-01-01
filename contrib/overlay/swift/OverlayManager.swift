@@ -48,8 +48,7 @@ package final class OverlayManager {
 
     package func apply(_ snapshot: OverlaySnapshot) {
         lastSnapshot = snapshot
-        let wc = snapshot.screens.reduce(0) { $0 + $1.windows.count }
-            + snapshot.hiddenWorkspaces.reduce(0) { $0 + $1.windows.count }
+        let wc = snapshot.occupied.reduce(0) { $0 + $1.windows.count }
         logStderr("OVERLAY: apply screens=\(snapshot.screens.count) "
             + "hidden=\(snapshot.hiddenWorkspaces.count) windows=\(wc)\n")
         guard enabled else { return }

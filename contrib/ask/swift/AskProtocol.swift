@@ -331,14 +331,9 @@ package enum Ask {
         budget: Int = 80_000,
         perWindow: Int = 1_500
     ) -> Manifold {
-        var pending: [(String, Bool, [OverlayWindowEntry])] = []
-        for screen in snapshot.screens where !screen.windows.isEmpty && only?.contains(screen.workspaceTag) ?? true {
-            pending.append((screen.workspaceTag, true, screen.windows))
-        }
-        for ws in snapshot.hiddenWorkspaces where !ws.windows.isEmpty && only?.contains(ws.tag) ?? true {
-            pending.append((ws.tag, false, ws.windows))
-        }
-        let count = pending.reduce(0) { $0 + $1.2.count }
+        let pending = snapshot.occupied.filter { only?.contains($0.tag) ?? true }
+        let count = pending.reduce(0) { $0 + $1.windows.count }
+        let terms = TextSearch.terms(question)
         let cap = count == 0 ? perWindow : min(perWindow, budget / count)
         let workspaces = pending.map { tag, onScreen, entries in
             ManifoldWorkspace(tag: tag, onScreen: onScreen, windows: entries.map { w in
@@ -348,7 +343,7 @@ package enum Ask {
                     app: w.appName ?? "?",
                     title: w.title ?? "",
                     focused: w.isFocused,
-                    text: text(w.windowId).map { TextSearch.excerpt($0, limit: cap, terms: TextSearch.terms(question)) },
+                    text: text(w.windowId).map { TextSearch.excerpt($0, limit: cap, terms: terms) },
                     earlier: past.flatMap { $0.earlier.isEmpty ? nil : $0.earlier },
                     lastActive: past?.lastActive,
                     activeMinutes: past.flatMap { $0.activeMinutes > 0 ? $0.activeMinutes : nil }

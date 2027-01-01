@@ -38,20 +38,7 @@ struct LauncherCatalog {
     }
 
     static func windowRows(_ snapshot: OverlaySnapshot?) -> [LauncherRow] {
-        var rows: [LauncherRow] = []
-        snapshot?.visitWindows { rows.append(.window($0, tag: $1)) }
-        return rows
-    }
-}
-
-extension OverlaySnapshot {
-    func visitWindows(_ visit: (OverlayWindowEntry, String) -> Void) {
-        for screen in screens {
-            for window in screen.windows { visit(window, screen.workspaceTag) }
-        }
-        for workspace in hiddenWorkspaces {
-            for window in workspace.windows { visit(window, workspace.tag) }
-        }
+        snapshot?.windows.map { .window($0.window, tag: $0.tag) } ?? []
     }
 }
 

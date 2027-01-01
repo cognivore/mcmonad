@@ -238,12 +238,10 @@ package final class WhatsUpCache {
 
     private func refingerprint() {
         guard let snap = snapshot else { return }
-        var present: [(String, [OverlayWindowEntry])] = []
-        for s in snap.screens where !s.windows.isEmpty { present.append((s.workspaceTag, s.windows)) }
-        for w in snap.hiddenWorkspaces where !w.windows.isEmpty { present.append((w.tag, w.windows)) }
-        order = present.map(\.0)
+        let present = snap.occupied
+        order = present.map(\.tag)
         var next: [String: Entry] = [:]
-        for (tag, windows) in present {
+        for (tag, _, windows) in present {
             let fp = Self.fingerprint(windows, textHash: textHash)
             if var e = entries[tag] {
                 if e.fingerprint.structure != fp.structure {

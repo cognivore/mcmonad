@@ -3,6 +3,30 @@ import MCWindowModel
 import Testing
 
 enum WindowCommandChecks {
+    @Test static func snapshotKeepsOrderingAndAmbiguousWindowOwners() throws {
+        func window(_ id: UInt32, _ pid: Int32) -> OverlayWindowEntry {
+            OverlayWindowEntry(windowId: id, pid: pid, appName: nil, title: "", bundleId: nil,
+                               workspaceTag: nil, frame: .zero, isFocused: false, isFloating: false)
+        }
+        let hidden = try JSONDecoder().decode(OverlayHiddenWorkspace.self, from: Data(
+            #"{"tag":"away","windows":[{"windowId":7,"pid":99,"frame":{"x":0,"y":0,"w":1,"h":1}}]}"#.utf8))
+        let snap = OverlaySnapshot(debugOverlays: false, screens: [
+            OverlayScreenEntry(screenId: 0, frame: .zero, workspaceTag: "empty", isActive: true, windows: []),
+            OverlayScreenEntry(screenId: 1, frame: .zero, workspaceTag: "desk", isActive: false,
+                               windows: [window(7, 42), window(9, 43)]),
+        ], hiddenWorkspaces: [hidden], ignoredWindows: [])
+        let roundTrip = try JSONDecoder().decode(OverlaySnapshot.self, from: JSONEncoder().encode(snap))
+        #expect(roundTrip.screens.first?.workspaceTag == "empty")
+        #expect(roundTrip.occupied.map(\.tag) == ["desk", "away"])
+        #expect(roundTrip.occupied.map(\.onScreen) == [true, false])
+        #expect(roundTrip.windows.map(\.window.windowId) == [7, 9, 7])
+        #expect(roundTrip.windows.map(\.window.pid) == [42, 43, 99])
+        #expect(roundTrip.windows.map(\.tag) == ["desk", "desk", "away"])
+        let empty = OverlaySnapshot(debugOverlays: false, screens: [], hiddenWorkspaces: [], ignoredWindows: [])
+        #expect(empty.occupied.isEmpty)
+        #expect(empty.windows.first(where: { _ in true }) == nil)
+    }
+
     static func decode(_ line: String) throws -> IPCCommand {
         try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8))
     }

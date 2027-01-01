@@ -97,9 +97,8 @@ package final class LaterController: NSObject, NSMenuDelegate {
     /// The window `windowId` as the window manager knows it.
     func source(windowId: UInt32, pid: Int32) -> LaterSource? {
         guard let snap = snapshotProvider?() else { return nil }
-        let all = snap.screens.flatMap { s in s.windows.map { ($0, s.workspaceTag) } }
-            + snap.hiddenWorkspaces.flatMap { ws in ws.windows.map { ($0, ws.tag) } }
-        guard let (w, tag) = all.first(where: { $0.0.windowId == windowId && $0.0.pid == pid }) else { return nil }
+        guard let (w, tag) = snap.windows.first(where: { $0.window.windowId == windowId && $0.window.pid == pid })
+        else { return nil }
         return LaterSource(window: .mac(windowId: w.windowId, pid: w.pid), app: w.appName ?? "?",
                            title: w.title ?? "", workspace: w.workspaceTag ?? tag)
     }

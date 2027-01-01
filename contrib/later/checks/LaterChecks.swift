@@ -5,6 +5,7 @@
 // The protocol fixtures are what beads-mcmonad's
 // `later` (1decc55) printed; the inbox checks run a stand-in `later` (a shell
 // script) through the same process code the daemon uses.
+import AppKit
 import Foundation
 import Testing
 
@@ -195,5 +196,51 @@ enum LaterChecks {
         if case .failure(.missing(let path)) = await LaterInbox(cli: "/nonexistent/later").snapshot() {
             expect(path == "/nonexistent/later", "a missing later says which path")
         } else { expect(false, "a missing later is a fault") }
+    }
+
+    @MainActor
+    @Test static func checkMenu() throws {
+        // Detached menu with cli: nil — never installs a status item or starts a timer.
+        let controller = LaterController(cli: nil)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func titles(_ menu: NSMenu) -> [String] { menu.items.map { $0.isSeparatorItem ? "|" : $0.title } }
+
+        controller.menuWillOpen(menu)
+        #expect(titles(menu) == [
+            "Later — reading the inbox…", "|",
+            "Open the graph, with screenshots…", "Browse in the launcher", "Save the focused window for later…",
+        ])
+        #expect(!menu.items[0].isEnabled && menu.items[0].action == nil)
+
+        var opened: [BeadID?] = []
+        var typed: [String] = []
+        controller.onOpenLauncher = { opened.append($0) }
+        controller.onOpenLauncherWithText = { typed.append($0) }
+
+        let now = try #require(Date.iso("2026-11-15T23:00:00Z"))
+        let fault = LaterFault.missing(cli: "/no/later")
+        controller.rebuild(menu, snapshot: snapshot(), fault: fault, now: now)
+        let rows = menu.items
+        try #require(rows.count == 9)
+        #expect(rows[0].title == "Later — 1 ready · 0 started · 1 waiting" && !rows[0].isEnabled)
+        #expect(rows[1].title.hasPrefix("◆ check pangram API") && rows[1].representedObject as? String == "later-u3r")
+        #expect(rows[2].isSeparatorItem)
+        #expect(rows[3].title.hasPrefix("⚠ ") && !rows[3].isEnabled)
+        #expect(rows[4].title == "Copy the error" && rows[4].target === controller
+            && rows[4].action == NSSelectorFromString("copyFaultClicked:"))
+        #expect(rows[5].isSeparatorItem)
+        #expect(rows[6].title == "Open the graph, with screenshots…" && rows[6].target === controller
+            && rows[6].action == NSSelectorFromString("viewClicked:"))
+
+        for (row, name) in [(rows[1], "openBeadClicked:"),
+                            (rows[7], "browseClicked:"),
+                            (rows[8], "saveClicked:")] {
+            let selector = NSSelectorFromString(name)
+            try #require(row.target === controller && row.action == selector)
+            _ = controller.perform(selector, with: row)
+        }
+        #expect(opened == [BeadID(raw: "later-u3r"), nil])
+        #expect(typed == ["later "])
     }
 }

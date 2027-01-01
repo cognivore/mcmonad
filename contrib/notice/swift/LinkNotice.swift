@@ -26,26 +26,7 @@ package final class LinkNotice {
         label.frame = NSRect(x: Self.margin, y: (size.height - fits.height) / 2,
                              width: size.width - 2 * Self.margin, height: fits.height)
 
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
-        panel.level = .popUpMenu
-        panel.isReleasedWhenClosed = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.appearance = NSAppearance(named: .vibrantDark)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-        let card = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        card.material = .hudWindow
-        card.state = .active
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 12
-        card.layer?.masksToBounds = true
-        panel.contentView = card
+        let (panel, card) = HUDPanel.make(size: size, cornerRadius: 12)
         card.addSubview(label)
 
         while cards.count >= Self.most { cards.removeFirst().close() }
@@ -62,11 +43,6 @@ package final class LinkNotice {
     }
 
     private func arrange() {
-        guard let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
-        for (i, card) in cards.enumerated() {
-            card.setFrameOrigin(NSPoint(
-                x: area.maxX - card.frame.width - 16,
-                y: area.maxY - 16 - CGFloat(i + 1) * Self.height - CGFloat(i) * Self.gap))
-        }
+        HUDPanel.stack(cards, anchor: .topRight(margin: Self.margin), gap: Self.gap)
     }
 }

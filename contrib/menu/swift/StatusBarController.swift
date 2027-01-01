@@ -1,6 +1,7 @@
 import MCWindowModel
 import MCAsk
 import MCAwake
+import MCNotice
 import AppKit
 
 // AI-assisted update (the "Questions to Claude" submenu, addAsks; Codex
@@ -27,8 +28,7 @@ import AppKit
 package final class StatusBarController: NSObject, NSMenuDelegate {
     package override init() { super.init() }
 
-    private var statusItem: NSStatusItem?
-    private let menu = NSMenu()
+    private lazy var statusBar = StatusBarSlot(delegate: self)
 
     /// Snapshot read at menu-open time, supplied by the OverlayManager.
     /// `() -> OverlaySnapshot?` so we always get the freshest value.
@@ -60,11 +60,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     package var onSearchWindows: (() -> Void)?
 
     package func setup() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        menu.delegate = self
-        menu.autoenablesItems = false
-        item.menu = menu
-        self.statusItem = item
+        statusBar.show()
         refreshIcon()
     }
 
@@ -72,7 +68,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     /// Call after every overlay-snapshot push and every screen-count
     /// change (see StatusBarController wiring in Main.swift).
     package func refreshIcon() {
-        guard let button = statusItem?.button else { return }
+        guard let button = statusBar.button else { return }
         let screens = snapshotProvider?()?.screens ?? []
         guard !screens.isEmpty else {
             button.image = Self.fallbackIcon()
@@ -86,17 +82,10 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     /// The old static icon, used only before Haskell's first snapshot
     /// arrives (no per-screen data to draw yet).
     private static func fallbackIcon() -> NSImage {
-        let bundle = Bundle.main
-        if let iconPath = bundle.path(forResource: "MenuBarIcon", ofType: "png"),
-           let icon = NSImage(contentsOfFile: iconPath) {
-            icon.isTemplate = true
-            icon.size = NSSize(width: 18, height: 18)
-            return icon
-        }
-        let execDir = ProcessInfo.processInfo.arguments[0]
-        let resourceDir = (execDir as NSString)
-            .deletingLastPathComponent + "/../Resources"
-        if let icon = NSImage(contentsOfFile: resourceDir + "/MenuBarIcon.png") {
+        let execIcon = (ProcessInfo.processInfo.arguments[0] as NSString)
+            .deletingLastPathComponent + "/../Resources/MenuBarIcon.png"
+        let paths = [Bundle.main.path(forResource: "MenuBarIcon", ofType: "png"), execIcon].compactMap { $0 }
+        if let icon = paths.lazy.compactMap(NSImage.init(contentsOfFile:)).first {
             icon.isTemplate = true
             icon.size = NSSize(width: 18, height: 18)
             return icon
@@ -197,12 +186,6 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Menu construction
 
-    private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-        item.target = self
-        return item
-    }
-
     func rebuild(menu: NSMenu, audit: () -> [PermissionAudit.Line]) {
         menu.removeAllItems()
         let snapshot = snapshotProvider?()
@@ -210,9 +193,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addNote("mcmonad")
         let minutes = monitoringMinutes?()
         let title = minutes.map { "Turn off What's up · \($0) min left" } ?? "Turn on What's up for 1 hour…"
-        let monitoring = action(title, #selector(toggleWhatsUpMonitoring(_:)))
-        monitoring.state = minutes == nil ? .off : .on
-        menu.addItem(monitoring)
+        menu.addAction(title, target: self, action: #selector(toggleWhatsUpMonitoring(_:)), checked: minutes != nil)
         if let status = screenIndexStatus?() {
             menu.addNote("Screen index: \(status)")
         }
@@ -221,7 +202,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         }
         if let awake { addAwake(awake, to: menu) }
         menu.addItem(.separator())
-        menu.addItem(action("Search windows…", #selector(searchWindowsClicked(_:))))
+        menu.addAction("Search windows…", target: self, action: #selector(searchWindowsClicked(_:)))
         menu.addItem(.separator())
 
         if let snapshot {
@@ -243,9 +224,8 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        let debug = action("Debug frame overlays", #selector(toggleDebugClicked(_:)))
-        debug.state = snapshot?.debugOverlays == true ? .on : .off
-        menu.addItem(debug)
+        menu.addAction("Debug frame overlays", target: self, action: #selector(toggleDebugClicked(_:)),
+                       checked: snapshot?.debugOverlays == true)
         menu.addItem(.separator())
         // Quit follows the application responder chain.
         menu.addItem(withTitle: "Quit mcmonad-core", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -260,7 +240,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         let title = receipts.isEmpty
             ? "Questions to models: none in \(retention.hours) h"
             : "Questions to models: \(receipts.count) in \(retention.hours) h · \(tokens) tokens"
-        let sub = NSMenu()
+        let sub = menu.addSubmenu(title)
         let clock = DateFormatter()
         clock.dateFormat = "HH:mm"
         for receipt in receipts.prefix(40) {
@@ -273,32 +253,29 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         sub.addNote(retention.receipts == .log
             ? "Kept in memory and in mcmonad-core.log (ASK: lines)"
             : "Kept in memory only")
-        menu.addSubmenu(sub, titled: title)
     }
 
     /// "Keep awake": the running session's line and Stop, or the lengths
     /// to start one with. Everything shown is awake's own words.
     private func addAwake(_ awake: AwakeController, to menu: NSMenu) {
-        let sub = NSMenu()
-        let title: String
+        let report = awake.isRunning ? awake.report : nil
+        let title = awake.isRunning
+            ? "Keep awake: \(report?.line ?? "starting…")\(report?.warning == nil ? "" : " ⚠")"
+            : "Keep awake"
+        let sub = menu.addSubmenu(title)
         if awake.isRunning {
-            let report = awake.report
-            title = "Keep awake: \(report?.line ?? "starting…")\(report?.warning == nil ? "" : " ⚠")"
             if let warning = report?.warning { sub.addNote("⚠ \(warning)") }
             if let holders = report?.holders, !holders.isEmpty {
                 sub.addNote("Also keeping the Mac awake:")
                 for h in holders { sub.addNote("   \(h.process) (pid \(h.pid)): \(h.what)") }
             }
             sub.addItem(.separator())
-            sub.addItem(action("Stop (normal sleep comes back)", #selector(stopAwakeClicked(_:))))
+            sub.addAction("Stop (normal sleep comes back)", target: self, action: #selector(stopAwakeClicked(_:)))
         } else {
-            title = "Keep awake"
             sub.addNote("Locked and dark with the lid closed; then the Mac sleeps")
             sub.addNote("Or type “awake 2h” in the launcher")
             for choice in AwakeController.choices {
-                let item = action(choice.title, #selector(startAwakeClicked(_:)))
-                item.representedObject = choice.length
-                sub.addItem(item)
+                sub.addAction(choice.title, target: self, action: #selector(startAwakeClicked(_:)), representedObject: choice.length)
             }
             if let outcome = awake.outcome {
                 sub.addItem(.separator())
@@ -310,30 +287,27 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         if AwakeController.guardStatus != .enabled {
             sub.addItem(.separator())
             sub.addNote("⚠ Guard \(AwakeController.guardLine)")
-            sub.addItem(action("Open Login Items…", #selector(openLoginItemsClicked(_:))))
+            sub.addAction("Open Login Items…", target: self, action: #selector(openLoginItemsClicked(_:)))
         }
-        menu.addSubmenu(sub, titled: title)
     }
 
     private func addPermissions(_ lines: [PermissionAudit.Line], to menu: NSMenu) {
         let missing = lines.contains { $0.ok == false }
-        let submenu = NSMenu()
+        let submenu = menu.addSubmenu(missing ? "Permissions ⚠" : "Permissions")
         for line in lines {
-            let mark: String
-            switch line.ok {
-            case .some(true): mark = "✓ "
-            case .some(false): mark = "✗ "
-            case .none: mark = "   "
+            let mark = switch line.ok {
+            case true?:  "✓ "
+            case false?: "✗ "
+            case nil:    "   "
             }
             submenu.addNote("\(mark)\(line.label): \(line.value)")
         }
         submenu.addItem(.separator())
-        submenu.addItem(action("Open Privacy & Security…", #selector(openPrivacyClicked(_:))))
+        submenu.addAction("Open Privacy & Security…", target: self, action: #selector(openPrivacyClicked(_:)))
         if awake != nil {
-            submenu.addItem(action("Open Login Items…", #selector(openLoginItemsClicked(_:))))
+            submenu.addAction("Open Login Items…", target: self, action: #selector(openLoginItemsClicked(_:)))
         }
-        submenu.addItem(action("Copy audit", #selector(copyAuditClicked(_:))))
-        menu.addSubmenu(submenu, titled: missing ? "Permissions ⚠" : "Permissions")
+        submenu.addAction("Copy audit", target: self, action: #selector(copyAuditClicked(_:)))
     }
 
     private enum Workspace {
@@ -361,45 +335,28 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             title = "Workspace \"\(tag)\"  (hidden)  · \(windows.count) win"
         }
 
-        let item = action(title, #selector(viewWorkspaceClicked(_:)))
-        item.representedObject = tag
-        let submenu = NSMenu()
-        item.submenu = submenu
-        menu.addItem(item)
-
+        let submenu = menu.addSubmenu(title, target: self, action: #selector(viewWorkspaceClicked(_:)), representedObject: tag)
         if windows.isEmpty { submenu.addNote("(no windows)") }
         // Each window appears both in the submenu and directly below its workspace.
         for window in windows {
-            submenu.addItem(makeWindowItem(window))
-            let row = makeWindowItem(window)
-            row.indentationLevel = 1
-            menu.addItem(row)
+            // Encode (windowId, pid) in representedObject as an NSArray
+            let ref = [NSNumber(value: window.windowId), NSNumber(value: window.pid)]
+            let rowTitle = titleForWindow(window)
+            submenu.addAction(rowTitle, target: self, action: #selector(focusWindowClicked(_:)),
+                              representedObject: ref, checked: window.isFocused)
+            menu.addAction(rowTitle, target: self, action: #selector(focusWindowClicked(_:)),
+                           representedObject: ref, checked: window.isFocused, indentation: 1)
         }
-    }
-
-    private func makeWindowItem(_ w: OverlayWindowEntry) -> NSMenuItem {
-        let item = action(titleForWindow(w), #selector(focusWindowClicked(_:)))
-        // Encode (windowId, pid) in representedObject as an NSArray
-        item.representedObject = [NSNumber(value: w.windowId),
-                                  NSNumber(value: w.pid)]
-        if w.isFocused {
-            item.state = .on
-        }
-        return item
     }
 
     private func titleForWindow(_ w: OverlayWindowEntry) -> String {
         let app   = w.appName ?? "?"
         let title = w.title.map { String($0.prefix(80)) } ?? ""
-        let marker: String
-        if w.isFocused && w.isFloating {
-            marker = "● ⊕ "
-        } else if w.isFocused {
-            marker = "● "
-        } else if w.isFloating {
-            marker = "⊕ "
-        } else {
-            marker = "  "
+        let marker = switch (w.isFocused, w.isFloating) {
+        case (true, true):   "● ⊕ "
+        case (true, false):  "● "
+        case (false, true):  "⊕ "
+        case (false, false): "  "
         }
         let body = title.isEmpty ? app : "\(app) — \(title)"
         return "\(marker)\(body)  [wid=\(w.windowId) pid=\(w.pid)]"
@@ -473,15 +430,5 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         guard let item = sender as? NSMenuItem,
               let tag = item.representedObject as? String else { return }
         onViewWorkspace?(tag)
-    }
-}
-
-private extension NSMenu {
-    func addNote(_ title: String) {
-        addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
-    }
-
-    func addSubmenu(_ submenu: NSMenu, titled title: String) {
-        addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
     }
 }

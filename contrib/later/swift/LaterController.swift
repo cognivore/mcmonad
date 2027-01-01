@@ -1,4 +1,5 @@
 import MCCapture
+import MCNotice
 import MCWindowModel
 import AppKit
 import os
@@ -45,8 +46,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
     private var refreshing = false
     private var refreshAgain = false
     private var tick: Timer?
-    private var statusItem: NSStatusItem?
-    private let menu = NSMenu()
+    private lazy var statusBar = StatusBarSlot(delegate: self)
 
     static let refreshEvery: TimeInterval = 60
 
@@ -57,8 +57,6 @@ package final class LaterController: NSObject, NSMenuDelegate {
     init(cli: String?) {
         inbox = cli.map { LaterInbox(cli: $0) }
         super.init()
-        menu.delegate = self
-        menu.autoenablesItems = false
         Self.logger.info("later: \(cli == nil ? "not in this build" : "on", privacy: .public)")
         guard isOn else { return }
         tick = Timer.scheduledTimer(withTimeInterval: Self.refreshEvery, repeats: true) { [weak self] _ in
@@ -246,68 +244,45 @@ package final class LaterController: NSObject, NSMenuDelegate {
     private func updateStatusItem() {
         let ready = snapshot?.readyCount ?? 0
         guard isOn, ready > 0 || saving > 0 || fault != nil else {
-            if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
-            statusItem = nil
+            statusBar.hide()
             return
-        }
-        if statusItem == nil {
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            item.menu = menu
-            statusItem = item
         }
         var title = "◆ \(ready)"
         if saving > 0 { title += " +\(saving)…" }
         if fault != nil { title += " ⚠" }
-        statusItem?.button?.title = title
-        statusItem?.button?.toolTip = "Saved for later: \(ready) ready to start"
+        statusBar.show(title: title, toolTip: "Saved for later: \(ready) ready to start")
     }
 
     package func menuWillOpen(_ menu: NSMenu) {
-        rebuild(menu)
+        rebuild(menu, snapshot: snapshot, fault: fault)
         refresh()
     }
 
-    private func rebuild(_ menu: NSMenu) {
+    func rebuild(_ menu: NSMenu, snapshot: LaterSnapshot?, fault: LaterFault?, now: Date = Date()) {
         menu.removeAllItems()
-        let now = Date()
         if let s = snapshot {
             let waiting = s.beads.count - s.readyCount - s.startedCount
-            menu.addItem(disabled("Later — \(s.readyCount) ready · \(s.startedCount) started · \(waiting) waiting"))
+            menu.addNote("Later — \(s.readyCount) ready · \(s.startedCount) started · \(waiting) waiting")
             for bead in s.beads.filter({ $0.standing != .waiting }).prefix(20) {
                 let mark = bead.standing == .started ? "▸" : "◆"
-                let item = NSMenuItem(title: "\(mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))",
-                                      action: #selector(openBeadClicked(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = bead.id.raw
-                menu.addItem(item)
+                menu.addAction("\(mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))",
+                               target: self, action: #selector(openBeadClicked(_:)), representedObject: bead.id.raw)
             }
             if !s.unreadable.isEmpty {
-                menu.addItem(disabled("\(s.unreadable.count) bead(s) could not be read; see `\(Later.cliName) list`"))
+                menu.addNote("\(s.unreadable.count) bead(s) could not be read; see `\(Later.cliName) list`")
             }
         } else {
-            menu.addItem(disabled("Later — reading the inbox…"))
+            menu.addNote("Later — reading the inbox…")
         }
         if let fault {
             menu.addItem(.separator())
-            menu.addItem(disabled("⚠ " + Later.clip(fault.description, 160)))
-            menu.addItem(action("Copy the error", #selector(copyFaultClicked(_:))))
+            menu.addNote("⚠ " + Later.clip(fault.description, 160))
+            menu.addAction("Copy the error", target: self, action: #selector(copyFaultClicked(_:)))
         }
         menu.addItem(.separator())
-        menu.addItem(action("Open the graph, with screenshots…", #selector(viewClicked(_:))))
-        menu.addItem(action("Browse in the launcher", #selector(browseClicked(_:))))
-        menu.addItem(action("Save the focused window for later…", #selector(saveClicked(_:))))
-    }
-
-    private func disabled(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        return item
-    }
-
-    private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-        item.target = self
-        return item
+        menu.addAction("Open the graph, with screenshots…", target: self, action: #selector(viewClicked(_:)))
+        menu.addAction("Browse in the launcher", target: self, action: #selector(browseClicked(_:)))
+        menu.addAction("Save the focused window for later…", target: self, action: #selector(saveClicked(_:)))
     }
 
     @objc private func openBeadClicked(_ sender: NSMenuItem) {

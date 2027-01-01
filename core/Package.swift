@@ -31,15 +31,15 @@ let desktop: [Target] = [
     contrib("Notice"),
     contrib("Capture", ["MCSearch"]),
     contrib("Index", ["MCWindowModel", "MCCapture"]),
-    contrib("Later", ["MCWindowModel", "MCCapture"]),
+    contrib("Later", ["MCWindowModel", "MCCapture", "MCNotice"]),
     contrib("Ask", ["MCWindowModel", "MCSearch", "MCLog"]),
     contrib("Awake"),
     contrib("Voice", ["MCObjCGuard"]),
-    contrib("Timer", ["MCWindowModel"]),
+    contrib("Timer", ["MCWindowModel", "MCNotice"]),
     contrib("Overlay", ["MCWindowModel", "MCLog"]),
     contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
     contrib("Query", ["MCLinkWire", "MCWindowModel", "MCWindowServer"]),
-    contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake"]),
+    contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"]),
     contrib("Launcher", [
         "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
         "MCVoice", "MCIndex", "MCAsk", "MCLater", "MCAwake",
@@ -75,6 +75,7 @@ let desktop: [Target] = [
     checks("Menu", ["MCWindowModel"]),
     checks("Query", ["MCWindowModel"]),
     checks("Search"),
+    checks("Timer", ["MCWindowModel"]),
 ]
 
 func checks(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {

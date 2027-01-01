@@ -66,4 +66,61 @@ enum StatusBarChecks {
         }
         #expect(focused == [.max, .max])
     }
+
+    @Test static func menuRoutesActionsPermissionsWithoutWarningAndModeMarker() throws {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let bar = StatusBarController()
+        func titles(_ menu: NSMenu) -> [String] { menu.items.map { $0.isSeparatorItem ? "|" : $0.title } }
+
+        let wire = #"""
+        {"debugOverlays":false,"ignoredWindows":[],"hiddenWorkspaces":[],
+         "screens":[{"screenId":1,"workspaceTag":"1","isActive":true,"frame":{"x":0,"y":0,"w":800,"h":600},"windows":[]}]}
+        """#
+        let snapshot = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(wire.utf8))
+        bar.snapshotProvider = { snapshot }
+        bar.monitoringMinutes = { 12 }
+        bar.rebuild(menu: menu) {
+            [.init(label: "Accessibility", value: "granted", ok: true),
+             .init(label: "Bundle", value: "/app", ok: nil)]
+        }
+
+        let rows = menu.items
+        #expect(titles(menu) == [
+            "mcmonad", "Turn off What's up · 12 min left", "|", "Search windows…", "|",
+            "DISPLAYED", "Workspace \"1\"  Screen 1  [800×600 @ (0,0)]  · 0 win", "|",
+            "Permissions", "Debug frame overlays", "|", "Quit mcmonad-core",
+        ])
+        #expect(rows[1].state == .on)
+        #expect(rows[9].state == .off)
+
+        let permissions = try #require(rows[8].submenu)
+        #expect(titles(permissions) == [
+            "✓ Accessibility: granted", "   Bundle: /app", "|", "Open Privacy & Security…", "Copy audit",
+        ])
+        #expect(permissions.items[3].target === bar
+            && permissions.items[3].action == NSSelectorFromString("openPrivacyClicked:"))
+        #expect(permissions.items[4].target === bar
+            && permissions.items[4].action == NSSelectorFromString("copyAuditClicked:"))
+
+        var monitoring: [Bool] = []
+        var searched = 0
+        var debugToggled = 0
+        bar.onSetWhatsUpMonitoring = { monitoring.append($0) }
+        bar.onSearchWindows = { searched += 1 }
+        bar.onToggleDebugOverlays = { debugToggled += 1 }
+
+        for (row, name) in [(rows[1], "toggleWhatsUpMonitoring:"),
+                            (rows[3], "searchWindowsClicked:"),
+                            (rows[9], "toggleDebugClicked:")] {
+            let selector = NSSelectorFromString(name)
+            try #require(row.target === bar && row.action == selector)
+            _ = bar.perform(selector, with: row)
+        }
+        #expect(monitoring == [false] && searched == 1 && debugToggled == 1)
+
+        // Updating the mode marker before setup() stays a no-op without installing a status item.
+        bar.updateWorkspace("1 \u{2020}")
+        bar.updateWorkspace("1")
+    }
 }

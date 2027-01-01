@@ -2,7 +2,6 @@ import Foundation
 import MCLinkWire
 import MCWindowModel
 import MCWindowServer
-import os
 
 /// Use the actual peer, never a PID, executable or workspace supplied by
 /// the client. Ancestry and names are observations for the notice only.
@@ -52,12 +51,7 @@ package final class WorkspaceControl: Sendable {
         package let to: String
     }
 
-    private struct Waiting: Sendable {
-        let binary: String
-        let ready = DispatchSemaphore(value: 0)
-        var result: Data?
-    }
-    private let waiting = OSAllocatedUnfairLock(initialState: [UUID: Waiting]())
+    private let waiting = PendingReplies<(id: UUID, binary: String), Data>()
 
     private enum Failure: String {
         case invalid = "InvalidRequest", peer = "UnverifiedPeer", busy = "Busy", unknown = "Unconfirmed"
@@ -84,31 +78,24 @@ package final class WorkspaceControl: Sendable {
         else { return Failure.invalid.data }
         guard let peer = WorkspaceSender(fd) else { return Failure.peer.data }
         let id = UUID()
-        let call = Waiting(binary: peer.binary)
-        let admitted = waiting.withLock { pending in
-            guard pending.count < 4, pending[id] == nil else { return false }
-            pending[id] = call
-            return true
+        let outcome = waiting.query((id, peer.binary), timeout: timeout, admit: { pending in
+            pending.count < 4 && !pending.contains { $0.id == id }
+        }) {
+            send(.workspaceRequest(id: id, issued: Date().timeIntervalSince1970, senderPids: peer.pids, args: args))
         }
-        guard admitted else { return Failure.busy.data }
-        send(.workspaceRequest(id: id, issued: Date().timeIntervalSince1970, senderPids: peer.pids, args: args))
-        _ = call.ready.wait(timeout: .now() + timeout)
-        return waiting.withLock { $0.removeValue(forKey: id)?.result } ?? Failure.unknown.data
+        switch outcome {
+        case .busy: return Failure.busy.data
+        case .timedOut: return Failure.unknown.data
+        case .received(let data): return data
+        }
     }
 
     /// The brain names a destination only after a confirmed cross-workspace
     /// change. Keep read-only queries, rejections and no-ops quiet.
     package func deliver(_ id: UUID, reply: String, from: String?, workspace: String?) -> Placement? {
         guard reply.utf8.count < 1024 * 1024, !reply.utf8.contains(10) else { return nil }
-        let data = Data(reply.utf8)
-        let call = waiting.withLock { pending -> Waiting? in
-            guard let call = pending[id], call.result == nil else { return nil }
-            pending[id]?.result = data
-            return call
-        }
-        guard let call else { return nil }
-        call.ready.signal()
-        guard let workspace else { return nil }
+        guard let call = waiting.deliver(Data(reply.utf8), matching: { $0.id == id }),
+              let workspace else { return nil }
         return Placement(sender: noticeComponent(call.binary), from: from.map(noticeComponent),
                          to: noticeComponent(workspace))
     }

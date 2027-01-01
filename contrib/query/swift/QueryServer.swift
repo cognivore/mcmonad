@@ -17,54 +17,49 @@ struct WorkspaceWindowsResponse: Encodable {
     let windowIds: [UInt32]
 }
 
-/// Brain replies to ignored-window attribution queries. A waiting query is
-/// matched by the echoed screen frame: the first reply for its frame goes to
-/// the first waiter for that frame. Replies nobody waits for are dropped.
-final class IgnoredAttributionWaiters: @unchecked Sendable {
-    private final class Waiter {
-        let frame: CGRect
-        let semaphore = DispatchSemaphore(value: 0)
-        var windowIds: [UInt32]?
+/// One lock orders admission, delivery and withdrawal. Only the waiting
+/// worker removes its ticket, so even a synchronous answer stays available
+/// until that worker has collected it. Predicates run inside the lock. The
+/// send, wait and wake-up all run outside it.
+struct PendingReplies<Key: Sendable, Value: Sendable>: Sendable {
+    enum Outcome { case busy, timedOut, received(Value) }
 
-        init(frame: CGRect) { self.frame = frame }
+    private struct Call: Sendable {
+        let key: Key
+        let ready = DispatchSemaphore(value: 0)
+        var reply: Value?
     }
+    private let calls = OSAllocatedUnfairLock(initialState: [Call]())
 
-    private let lock = NSLock()
-    private var waiters: [Waiter] = []
-
-    /// Registers a waiter for `frame`, runs `send` to ask the brain, then
-    /// waits up to `timeout`. Returns the brain's ids, or nil on timeout.
-    func query(frame: CGRect, timeout: DispatchTimeInterval, send: () -> Void) -> [UInt32]? {
-        let waiter = Waiter(frame: frame)
-        lock.lock()
-        waiters.append(waiter)
-        lock.unlock()
-
+    func query(_ key: Key, timeout: DispatchTimeInterval,
+               admit: @Sendable ([Key]) -> Bool = { _ in true }, send: () -> Void) -> Outcome {
+        let call = Call(key: key)
+        let accepted = calls.withLock { pending in
+            guard admit(pending.map(\.key)) else { return false }
+            pending.append(call)
+            return true
+        }
+        guard accepted else { return .busy }
         send()
-        _ = waiter.semaphore.wait(timeout: .now() + timeout)
-
-        lock.lock()
-        defer { lock.unlock() }
-        waiters.removeAll { $0 === waiter }
-        return waiter.windowIds
+        _ = call.ready.wait(timeout: .now() + timeout)
+        return calls.withLock { pending in
+            guard let index = pending.firstIndex(where: { $0.ready === call.ready }),
+                  let reply = pending.remove(at: index).reply else { return .timedOut }
+            return .received(reply)
+        }
     }
 
-    func deliver(screenFrame: CGRect, windowIds: [UInt32]) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let index = waiters.firstIndex(where: {
-            $0.windowIds == nil && sameFrame($0.frame, screenFrame)
-        }) else { return }
-        let waiter = waiters.remove(at: index)
-        waiter.windowIds = windowIds
-        waiter.semaphore.signal()
-    }
-
-    /// Frames from the same screen can differ by float noise after a JSON
-    /// round trip; anything within half a point counts as the same.
-    private func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
-        abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5
-            && abs(a.width - b.width) < 0.5 && abs(a.height - b.height) < 0.5
+    /// The oldest matching unanswered call wins. A late reply cannot
+    /// overwrite a result, even if its worker has not yet been scheduled.
+    @discardableResult
+    func deliver(_ value: Value, matching matches: @Sendable (Key) -> Bool) -> Key? {
+        let call = calls.withLock { pending -> Call? in
+            guard let index = pending.firstIndex(where: { $0.reply == nil && matches($0.key) }) else { return nil }
+            pending[index].reply = value
+            return pending[index]
+        }
+        call?.ready.signal()
+        return call?.key
     }
 }
 
@@ -79,7 +74,7 @@ package final class QueryServer: Sendable {
     private let send: @MainActor @Sendable (IPCEvent) -> Void
     private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
     private let openLink: @MainActor @Sendable (WebLink, [Int32]) -> Bool
-    private let waiters = IgnoredAttributionWaiters()
+    private let waiters = PendingReplies<CGRect, [UInt32]>()
     private let latest = OSAllocatedUnfairLock<OverlaySnapshot?>(initialState: nil)
 
     package init(
@@ -103,7 +98,12 @@ package final class QueryServer: Sendable {
     }
 
     package func deliver(screenFrame: CGRect, windowIds: [UInt32]) {
-        waiters.deliver(screenFrame: screenFrame, windowIds: windowIds)
+        // Legacy replies echo the frame. Tolerate JSON round-trip noise
+        // below half a point on each component.
+        waiters.deliver(windowIds) { frame in
+            abs(frame.minX - screenFrame.minX) < 0.5 && abs(frame.minY - screenFrame.minY) < 0.5
+                && abs(frame.width - screenFrame.width) < 0.5 && abs(frame.height - screenFrame.height) < 0.5
+        }
     }
 
     package func start() {
@@ -196,11 +196,11 @@ package final class QueryServer: Sendable {
             }
             facts.append(IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live)))
         }
-        let reply = waiters.query(frame: frame, timeout: .milliseconds(250)) {
+        let outcome = waiters.query(frame, timeout: .milliseconds(250)) {
             let event = IPCEvent.ignoredAttributionQuery(screenFrame: frame, windows: facts)
             Task { @MainActor [send] in send(event) }
         }
-        guard let reply else {
+        guard case .received(let reply) = outcome else {
             logger.error("IGNORED-QUERY: no brain reply within 250ms for screen \(frame.debugDescription); omitting ignored windows")
             return []
         }

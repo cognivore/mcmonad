@@ -161,6 +161,35 @@ enum WorkspaceControlChecks {
         return String(decoding: try pair.caller.readToEnd() ?? Data(), as: UTF8.self)
     }
 
+    @MainActor @Test static func attributionUsesTheEchoedFrame() async throws {
+        let target = CGRect(x: 0, y: 0, width: 10, height: 10)
+        weak var server: QueryServer?
+        let query = QueryServer(
+            send: { event in
+                guard case .ignoredAttributionQuery(let frame, let facts) = event else {
+                    Issue.record("Expected an attribution request for the ignored window.")
+                    return
+                }
+                #expect(frame == target)
+                #expect(facts.map(\.windowId) == [71])
+                #expect(facts.map(\.pid) == [12])
+                server?.deliver(screenFrame: frame.offsetBy(dx: 0.5, dy: 0), windowIds: [9])
+                server?.deliver(screenFrame: frame.offsetBy(dx: 0, dy: 0.49), windowIds: [71])
+                server?.deliver(screenFrame: frame, windowIds: [72])
+            },
+            readFrame: { wid, pid in wid == 71 && pid == 12 ? target : nil },
+            openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
+        )
+        server = query
+        let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: Data(#"{"windowId":71,"pid":12}"#.utf8))
+        query.update(OverlaySnapshot(debugOverlays: false, screens: [
+            OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
+        ], hiddenWorkspaces: [], ignoredWindows: [live]))
+        let screen = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#
+        let response = try await exchange(screen + "\n", with: query)
+        #expect(response == "{\"windowIds\":[71]}\n")
+    }
+
     @MainActor @Test static func oneCallPerClientPreservesBothLegacyProtocols() async throws {
         let revision = UUID()
         let guardedStatus = ["v1", "status", "--guarded"]

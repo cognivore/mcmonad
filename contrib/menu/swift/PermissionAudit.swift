@@ -62,10 +62,6 @@ package enum PermissionAudit {
         )
     }
 
-    static var anyMissing: Bool {
-        take().contains { $0.ok == false }
-    }
-
     package static func take() -> [Line] {
         let ax = AXIsProcessTrusted()
         let screen = CGPreflightScreenCaptureAccess()

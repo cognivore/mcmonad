@@ -118,8 +118,6 @@ package final class VoiceInput {
     private var active = false
     package private(set) var isListening = false
 
-    var isAvailable: Bool { recognizer?.isAvailable ?? false }
-
     /// True when speech or mic permission is still undecided, i.e. requesting
     /// authorization now would surface a system prompt. Used to decide whether
     /// to bring the daemon forward so that prompt is actually visible.
@@ -165,10 +163,6 @@ package final class VoiceInput {
     }
 
     // MARK: - Listening
-
-    func toggle() {
-        if active { stop() } else { start() }
-    }
 
     /// Begin continuous listening. Idempotent while already active.
     package func start() {

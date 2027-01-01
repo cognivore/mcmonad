@@ -1,4 +1,3 @@
-import MCSearch
 import AppKit
 import os
 
@@ -122,24 +121,5 @@ final class AppIndex {
                 )
             }
         }
-    }
-
-    /// Best-effort launch by free-text name (used by voice when the spoken
-    /// phrase wasn't a recognised command). Returns true if something was
-    /// launched.
-    @discardableResult
-    func launchByName(_ query: String) -> Bool {
-        refreshIfStale()
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return false }
-        let best = apps
-            .compactMap { app -> (AppEntry, Int)? in
-                FuzzyMatch.score(query: q, in: app.haystack).map { (app, $0) }
-            }
-            .max { $0.1 < $1.1 }?
-            .0
-        guard let best else { return false }
-        launch(best)
-        return true
     }
 }

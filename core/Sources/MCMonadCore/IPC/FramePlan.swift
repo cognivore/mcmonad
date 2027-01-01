@@ -13,25 +13,24 @@ struct FramePlan {
         case stage(CGPoint), positionFirst, sizeFirst
     }
 
+    static func grows(_ target: CGRect, from current: CGRect?) -> Bool {
+        guard let current else { return false }
+        return target.width > current.width + 0.5 || target.height > current.height + 0.5
+    }
+
     let assignment: FrameAssignment
     private let order: Order
 
     init(_ assignment: FrameAssignment, current: CGRect?, screens: [ScreenInfo]) {
         self.assignment = assignment
         let target = assignment.frame
-        guard let current else {
-            order = .sizeFirst
-            return
-        }
-        if let screen = destinationScreen(for: target, among: screens),
+        if let current, let screen = destinationScreen(for: target, among: screens),
            let origin = stagingOrigin(target: target, current: current.size,
                                       screen: screen.frame,
                                       others: screens.map(\.frame).filter { $0 != screen.frame }) {
             order = .stage(origin)
-        } else if target.width > current.width + 0.5 || target.height > current.height + 0.5 {
-            order = .positionFirst
         } else {
-            order = .sizeFirst
+            order = Self.grows(target, from: current) ? .positionFirst : .sizeFirst
         }
     }
 

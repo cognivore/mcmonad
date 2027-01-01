@@ -117,37 +117,17 @@ final class CommandExecutor {
         )
         defer { AXWindowService.restoreEnhancedUserInterface(suppressedEUI) }
 
-        func writePosition(_ a: FrameAssignment, _ ax: AXUIElement, phase: Int, at origin: CGPoint) {
-            var pos = origin
-            if let v = AXValueCreate(.cgPoint, &pos) {
-                let err = AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, v)
-                FrameLog.emit(source: .cmdAxPos,
-                              windowId: a.windowId, pid: a.pid,
-                              rect: CGRect(origin: pos, size: a.frame.size),
-                              tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
-                              result: err == .success ? "ok" : "err",
-                              extra: "phase=\(phase) axStatus=\(err.rawValue)")
-            }
-        }
-
-        func writeSize(_ a: FrameAssignment, _ ax: AXUIElement, phase: Int) {
-            var size = CGSize(width: a.frame.width, height: a.frame.height)
-            if let v = AXValueCreate(.cgSize, &size) {
-                let err = AXUIElementSetAttributeValue(ax, kAXSizeAttribute as CFString, v)
-                FrameLog.emit(source: .cmdAxSize,
-                              windowId: a.windowId, pid: a.pid, rect: a.frame,
-                              tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
-                              result: err == .success ? "ok" : "err",
-                              extra: "phase=\(phase) axStatus=\(err.rawValue)")
-            }
-        }
-
         skylight.disableUpdate()
         FramePlan.forEachWrite(in: batch) { a, ax, phase, write in
-            switch write {
-            case .position(let point): writePosition(a, ax, phase: phase, at: point)
-            case .size: writeSize(a, ax, phase: phase)
+            guard let attribute = AXFrameAttribute(write, for: a.frame) else {
+                logStderr("AXValueCreate failed for wid=\(a.windowId) phase=\(phase)\n")
+                return
             }
+            let status = attribute.apply(to: ax)
+            FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
+                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          result: status == .success ? "ok" : "err",
+                          extra: "phase=\(phase) axStatus=\(status.rawValue)")
         }
 
         // No raising here. Windows that have just come on screen are

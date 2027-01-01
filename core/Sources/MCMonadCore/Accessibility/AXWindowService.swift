@@ -26,6 +26,37 @@ nonisolated(unsafe) private let kAXEnhancedUserInterface = "AXEnhancedUserInterf
 /// an immutable CFString constant, as above.
 nonisolated(unsafe) private let kAXFullScreen = "AXFullScreen" as CFString
 
+/// A single, pre-encoded write. Each selector travels with the matching
+/// AXValue and the rectangle a frame trace should describe.
+struct AXFrameAttribute {
+    let name: String
+    let value: AXValue
+    let rect: CGRect
+    let source: FrameLog.Source
+
+    init?(_ write: FramePlan.Write, for target: CGRect) {
+        switch write {
+        case .position(var point):
+            guard let position = AXValueCreate(.cgPoint, &point) else { return nil }
+            name = kAXPositionAttribute
+            value = position
+            rect = CGRect(origin: point, size: target.size)
+            source = .cmdAxPos
+        case .size:
+            var size = target.size
+            guard let dimensions = AXValueCreate(.cgSize, &size) else { return nil }
+            name = kAXSizeAttribute
+            value = dimensions
+            rect = target
+            source = .cmdAxSize
+        }
+    }
+
+    func apply(to window: AXUIElement) -> AXError {
+        AXUIElementSetAttributeValue(window, name as CFString, value)
+    }
+}
+
 // MARK: - AXWindowService
 
 /// AXUIElement wrapper for window metadata reads and frame writes.
@@ -208,8 +239,8 @@ package enum AXWindowService {
         pid: pid_t,
         currentHint: CGRect? = nil
     ) -> FrameWrite {
-        guard targetFrame.width > 0,
-              targetFrame.height > 0,
+        guard targetFrame.size.width > 0,
+              targetFrame.size.height > 0,
               targetFrame.origin.x.isFinite,
               targetFrame.origin.y.isFinite,
               targetFrame.width.isFinite,
@@ -228,59 +259,26 @@ package enum AXWindowService {
 
         guard !isFullscreen(axWindow) else { return .fullscreen }
 
-        var position = CGPoint(x: targetFrame.origin.x, y: targetFrame.origin.y)
-        var size = CGSize(width: targetFrame.width, height: targetFrame.height)
-
-        guard let positionValue = AXValueCreate(.cgPoint, &position),
-              let sizeValue = AXValueCreate(.cgSize, &size)
-        else {
+        // Prepare both before touching application state. A failed component
+        // does not prevent the second write or restoration of the app flag.
+        guard let position = AXFrameAttribute(.position(targetFrame.origin), for: targetFrame),
+              let size = AXFrameAttribute(.size, for: targetFrame) else {
             logger.error("AXValueCreate failed for wid=\(windowId)")
             return .err
         }
-
-        // Disable AXEnhancedUserInterface on the app for the duration of the
-        // geometry writes, then restore it (see the constant's note). The flag
-        // lives on the *app* element, not the window — matching yabai's
-        // AX_ENHANCED_UI_WORKAROUND. Without this, Chrome/Electron/Firefox (and
-        // anything running while VoiceOver is on) animate or mis-place the move.
         let suppressed = suppressEnhancedUserInterface(pids: [pid])
         defer { restoreEnhancedUserInterface(suppressed) }
 
-        let isGrowing: Bool
-        if let hint = currentHint {
-            isGrowing = targetFrame.width > hint.width + 0.5
-                || targetFrame.height > hint.height + 0.5
-        } else {
-            isGrowing = false
+        let growing = FramePlan.grows(targetFrame, from: currentHint)
+        var outcome = FrameWrite.ok
+        for attribute in growing ? [position, size] : [size, position] {
+            let status = attribute.apply(to: axWindow)
+            if status != .success {
+                logger.debug("\(attribute.name) write failed for wid=\(windowId): \(status.rawValue)")
+                outcome = .err
+            }
         }
-
-        let positionError: AXError
-        let sizeError: AXError
-
-        if isGrowing {
-            positionError = AXUIElementSetAttributeValue(
-                axWindow, kAXPositionAttribute as CFString, positionValue
-            )
-            sizeError = AXUIElementSetAttributeValue(
-                axWindow, kAXSizeAttribute as CFString, sizeValue
-            )
-        } else {
-            sizeError = AXUIElementSetAttributeValue(
-                axWindow, kAXSizeAttribute as CFString, sizeValue
-            )
-            positionError = AXUIElementSetAttributeValue(
-                axWindow, kAXPositionAttribute as CFString, positionValue
-            )
-        }
-
-        if sizeError != .success {
-            logger.debug("AX size write failed for wid=\(windowId): \(sizeError.rawValue)")
-        }
-        if positionError != .success {
-            logger.debug("AX position write failed for wid=\(windowId): \(positionError.rawValue)")
-        }
-
-        return sizeError == .success && positionError == .success ? .ok : .err
+        return outcome
     }
 
     // MARK: - Close window

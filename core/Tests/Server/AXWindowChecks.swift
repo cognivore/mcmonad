@@ -34,6 +34,35 @@ enum AXWindowChecks {
         #expect(stale == nil)
     }
 
+    @Test static func stagingAndSizingUseTheRightAXAttributes() throws {
+        let target = CGRect(x: 650, y: 30, width: 540, height: 900)
+        let staging = CGPoint(x: -38, y: 0.25)
+        let position = try #require(AXFrameAttribute(.position(staging), for: target))
+        let size = try #require(AXFrameAttribute(.size, for: target))
+        #expect(position.source == .cmdAxPos && position.name == kAXPositionAttribute)
+        #expect(size.source == .cmdAxSize && size.name == kAXSizeAttribute)
+        let staged = CGRect(origin: staging, size: target.size)
+        #expect(position.rect == staged && size.rect == target)
+        #expect(AXWindowService.decodeFrame(position: position.value, size: size.value) == staged)
+    }
+
+    @Test static func singleWindowGrowthAndAdmission() {
+        let frame = CGRect(x: -1, y: 12, width: 800, height: 600)
+        #expect(!FramePlan.grows(frame, from: nil))
+        #expect(!FramePlan.grows(frame, from: frame.insetBy(dx: 0.25, dy: 0.25)))
+        #expect(FramePlan.grows(frame, from: frame.insetBy(dx: 0.5, dy: -100)))
+        #expect(FramePlan.grows(frame, from: frame.insetBy(dx: -100, dy: 0.5)))
+        // CGRect.width normalises a negative extent. The raw size must
+        // reject it before any AX lookup or change to the application's UI.
+        for value in [CGFloat.zero, -1, .infinity, .nan] {
+            for target in [CGRect(x: 1, y: 2, width: value, height: 3),
+                           CGRect(x: 1, y: 2, width: 3, height: value)] {
+                let rejected = AXWindowService.setFrame(target, windowId: 0, pid: 0)
+                #expect(rejected == .invalid)
+            }
+        }
+    }
+
     @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {
         var point = CGPoint(x: -12.5, y: 9), size = CGSize(width: 8, height: 0)
         var error = AXError.cannotComplete

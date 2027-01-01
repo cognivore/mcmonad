@@ -1,4 +1,5 @@
 @testable import MCIndex
+import MCWindowModel
 @testable import MCCapture
 @testable import MCSearch
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
@@ -302,12 +303,79 @@ enum TextHistoryChecks {
 
     // MARK: - History
 
+    @MainActor @Test static func indexHistoryBelongsToTheOwningProcess() async {
+        let index = ScreenIndex(executableReplaced: { true })
+        index.setEnabled(true)
+        defer { index.setEnabled(false) }
+        func report(_ pid: Int32?, _ title: String = "") {
+            let entries = pid.map {
+                [OverlayWindowEntry(windowId: 7, pid: $0, appName: "Editor", title: title, bundleId: nil,
+                                    workspaceTag: nil, frame: .zero, isFocused: true, isFloating: false)]
+            } ?? []
+            let screen = OverlayScreenEntry(screenId: 0, frame: .zero, workspaceTag: "home",
+                                            isActive: true, windows: entries)
+            index.noteSnapshot(OverlaySnapshot(debugOverlays: false, screens: [screen],
+                                               hiddenWorkspaces: [], ignoredWindows: []))
+        }
+
+        report(4, "First project")
+        report(4, "Second project")
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["First project", "Second project"])
+        report(5, "Replacement owner")
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["Replacement owner"])
+        report(nil)
+        report(5, "Same owner returned")
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["Replacement owner", "Same owner returned"])
+        report(nil)
+        report(6, "Final project")
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["Final project"])
+        let evidence = index.evidence(windows: [7], terms: ["project"], budget: 1000)
+        #expect(evidence.windows[7]?.earlier.isEmpty != false)
+
+        var page = WindowPage()
+        let work = look(&page, Canvas(width: 440, rows: 4, lines: [Drawn(row: 1, text: "Owner-specific content")]))
+        let reading: ScreenIndex.Batch = ([7: (page, work)], [7])
+        await index.step(ids: [7], inPass: false) { reading }
+        #expect(index.entry(for: 7)?.text.contains("Owner-specific") == true)
+        report(7, "Fresh owner")
+        #expect(index.entry(for: 7) == nil)
+
+        await index.step(ids: [7], inPass: false) {
+            report(8, "Short lived")
+            report(7, "Returned")
+            return reading
+        }
+        #expect(index.entry(for: 7) == nil)
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["Returned"])
+        await index.step(ids: [7], inPass: false) {
+            index.setEnabled(false)
+            index.setEnabled(true)
+            report(7, "Clean slate")
+            return reading
+        }
+        #expect(index.entry(for: 7) == nil)
+        #expect(index.history.windows[7]?.sightings.map(\.text) == ["Clean slate"])
+
+        await index.step(ids: [7], inPass: true) {
+            index.reindexNow()
+            return reading
+        }
+        #expect(index.entry(for: 7) == nil)
+        #expect(index.passRemaining == 1)
+        await index.step(ids: [7], inPass: true) {
+            report(7, "Title changed")
+            return reading
+        }
+        #expect(index.entry(for: 7)?.text.contains("Owner-specific") == true)
+        #expect(index.passRemaining == 0)
+    }
+
     @Test static func checkHistoryKeysAndRecords() {
         precondition(TextHistory.key("  Invoice   NO. 1O ") == "lnvolce no. lo", TextHistory.key("  Invoice   NO. 1O "))
         precondition(TextHistory.key("I l 1 |") == TextHistory.key("l 1 I |"))
         precondition(!TextHistory.meaningful("$ >") && !TextHistory.meaningful("12") && TextHistory.meaningful("ls -la"))
         var h = TextHistory()
-        h.noteWindows([(7, "Ghostty", "deploy notes", "3")], at: t0)
+        h.noteWindows([(7, 42, "Ghostty", "deploy notes", "3")], at: t0)
         h.record(7, rows: ["$ git com", ">"], replaced: [], at: t0)
         h.record(7, rows: ["$ git commit -m 'x'"], replaced: ["$ git com"], at: t0.addingTimeInterval(120))
         let w = h.windows[7]!
@@ -321,11 +389,11 @@ enum TextHistoryChecks {
         precondition(h.windows[7]!.sightings.first { $0.kind == .screen }!.lastSeen == t0.addingTimeInterval(600))
         // Titles accumulate; a window gone from the snapshot is closed, and
         // reopens if it comes back.
-        h.noteWindows([(7, "Ghostty", "cargo test", "3")], at: t0.addingTimeInterval(700))
+        h.noteWindows([(7, 42, "Ghostty", "cargo test", "3")], at: t0.addingTimeInterval(700))
         precondition(h.windows[7]!.sightings.filter { $0.kind == .title }.map(\.text) == ["deploy notes", "cargo test"])
         h.noteWindows([], at: t0.addingTimeInterval(800))
         precondition(h.windows[7]!.closedAt == t0.addingTimeInterval(800))
-        h.noteWindows([(7, "Ghostty", "cargo test", "3")], at: t0.addingTimeInterval(900))
+        h.noteWindows([(7, 42, "Ghostty", "cargo test", "3")], at: t0.addingTimeInterval(900))
         precondition(h.windows[7]!.closedAt == nil)
         h.noteInput(7, at: t0.addingTimeInterval(910))
         h.noteInput(7, at: t0.addingTimeInterval(920))
@@ -337,11 +405,11 @@ enum TextHistoryChecks {
 
     @Test static func checkHistoryPrune() {
         var h = TextHistory()
-        h.noteWindows([(1, "A", "", nil), (2, "B", "", nil)], at: t0)
+        h.noteWindows([(1, 42, "A", "", nil), (2, 42, "B", "", nil)], at: t0)
         h.record(1, rows: ["old line from yesterday"], replaced: [], at: t0)
         let later = t0.addingTimeInterval(TextHistory.keep - 60)
         h.record(1, rows: ["fresh line from today"], replaced: [], at: later)
-        h.noteWindows([(1, "A", "", nil)], at: later)   // window 2 closes
+        h.noteWindows([(1, 42, "A", "", nil)], at: later)   // window 2 closes
         h.prune(now: t0.addingTimeInterval(TextHistory.keep + 1))
         precondition(h.windows[1]!.sightings.map(\.text) == ["fresh line from today"])
         precondition(h.windows[2] != nil, "closed less than a day ago: kept")
@@ -349,7 +417,7 @@ enum TextHistoryChecks {
         precondition(h.windows[2] == nil && h.windows[1]!.sightings.isEmpty)
         // The per-window cap drops the least recently seen.
         var big = TextHistory()
-        big.noteWindows([(5, "Log", "", nil)], at: t0)
+        big.noteWindows([(5, 42, "Log", "", nil)], at: t0)
         for i in 0..<(TextHistory.maxLinesPerWindow + 10) {
             big.record(5, rows: ["log line \(i)"], replaced: [], at: t0.addingTimeInterval(Double(i)))
         }
@@ -366,12 +434,12 @@ enum TextHistoryChecks {
             return String(format: "%02d:%02d", 9 + m / 60, m % 60)
         }
         var h = TextHistory()
-        h.noteWindows([(1, "Chrome", "Inbox", "2"), (2, "Ghostty", "zsh", "3"), (3, "Notes", "Groceries", "o1")], at: t0)
+        h.noteWindows([(1, 42, "Chrome", "Inbox", "2"), (2, 42, "Ghostty", "zsh", "3"), (3, 42, "Notes", "Groceries", "o1")], at: t0)
         h.record(1, rows: ["HMRC self assessment tax return", "Your invoices for October", "unrelated footer text"], replaced: [], at: t0)
         h.record(1, rows: ["now on screen: the inbox"], replaced: [], at: t0.addingTimeInterval(3600))
         h.record(2, rows: ["cargo build", "error: could not compile invoices crate", "warning: unused"], replaced: [], at: t0.addingTimeInterval(60))
         h.record(3, rows: ["milk", "eggs and bread"], replaced: [], at: t0.addingTimeInterval(120))
-        h.noteWindows([(1, "Chrome", "Gmail", "2"), (2, "Ghostty", "zsh", "3")], at: t0.addingTimeInterval(4000))   // Notes closed
+        h.noteWindows([(1, 42, "Chrome", "Gmail", "2"), (2, 42, "Ghostty", "zsh", "3")], at: t0.addingTimeInterval(4000))   // Notes closed
         h.noteInput(2, at: t0.addingTimeInterval(65))
         let onScreen: (UInt32) -> Set<String> = { id in id == 1 ? [TextHistory.key("now on screen: the inbox")] : [] }
         let (windows, closed) = HistoryEvidence.select(h, windows: [1, 2], onScreen: onScreen,
@@ -393,7 +461,7 @@ enum TextHistoryChecks {
         // budget goes by what a window needs, not 6,000 characters each.
         var many = TextHistory()
         let ids = (1...30).map { UInt32($0) }
-        many.noteWindows(ids.map { ($0, "App", "", nil) }, at: t0)
+        many.noteWindows(ids.map { ($0, 42, "App", "", nil) }, at: t0)
         for id in ids {
             many.record(id, rows: ["window \(id) mentions the invoice once"], replaced: [], at: t0)
             // Plenty seen since, so only the budget for matches can carry it.

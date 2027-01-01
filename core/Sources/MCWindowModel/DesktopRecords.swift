@@ -117,8 +117,21 @@ package struct OverlaySnapshot: Codable, Sendable {
             + hiddenWorkspaces.compactMap { $0.windows.isEmpty ? nil : ($0.tag, false, $0.windows) }
     }
 
-    package var windows: some Sequence<(window: OverlayWindowEntry, tag: String)> {
+    package typealias TaggedWindow = (window: OverlayWindowEntry, tag: String)
+
+    package var windows: some Sequence<TaggedWindow> {
         occupied.lazy.flatMap { space in space.windows.lazy.map { (window: $0, tag: space.tag) } }
+    }
+
+    /// Features keyed by window number must skip every occurrence of an
+    /// ambiguous number. Keep the screen-first order for indexing.
+    package var uniqueWindows: [TaggedWindow] {
+        let rows = Array(windows)
+        var seen = Set<UInt32>(), repeated = Set<UInt32>()
+        for (window, _) in rows where !seen.insert(window.windowId).inserted {
+            repeated.insert(window.windowId)
+        }
+        return repeated.isEmpty ? rows : rows.filter { !repeated.contains($0.window.windowId) }
     }
 
 

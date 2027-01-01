@@ -37,6 +37,7 @@ struct TextHistory: Sendable {
     }
 
     struct Window: Sendable {
+        let pid: Int32
         var app: String
         var title: String
         var tag: String?
@@ -91,11 +92,12 @@ struct TextHistory: Sendable {
     /// The windows the window manager has now, from its latest snapshot.
     /// Titles go into the history as they change; a window missing from
     /// the snapshot is closed (and opens again if it comes back).
-    mutating func noteWindows(_ present: [(id: UInt32, app: String, title: String, tag: String?)], at date: Date) {
+    mutating func noteWindows(_ present: [(id: UInt32, pid: Int32, app: String, title: String, tag: String?)], at date: Date) {
         var seen = Set<UInt32>()
         for w in present {
             seen.insert(w.id)
-            var window = windows[w.id] ?? Window(app: w.app, title: w.title, tag: w.tag)
+            if windows[w.id]?.pid != w.pid { windows[w.id] = nil }
+            var window = windows[w.id] ?? Window(pid: w.pid, app: w.app, title: w.title, tag: w.tag)
             window.app = w.app
             window.title = w.title
             window.tag = w.tag

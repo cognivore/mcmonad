@@ -100,14 +100,9 @@ struct WindowQuestion: Equatable {
     @MainActor
     func results(_ matches: [WhereIs.Match], snapshot: OverlaySnapshot?, coverage: String) -> [LauncherRow] {
         var live: [UInt32: LauncherRow] = [:]
-        var seen: Set<UInt32> = []
-        snapshot?.windows.forEach { window, tag in
-            let id = window.windowId
-            // A repeated number in either snapshot has no unique target.
-            if seen.insert(id).inserted, owners[id] == .live(window.pid) {
-                live[id] = .window(window, tag: tag)
-            } else {
-                live[id] = nil
+        snapshot?.uniqueWindows.forEach { window, tag in
+            if owners[window.windowId] == .live(window.pid) {
+                live[window.windowId] = .window(window, tag: tag)
             }
         }
         let rows = matches.compactMap { match in

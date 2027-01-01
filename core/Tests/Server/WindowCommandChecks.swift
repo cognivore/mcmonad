@@ -22,6 +22,7 @@ enum WindowCommandChecks {
         #expect(roundTrip.windows.map(\.window.windowId) == [7, 9, 7])
         #expect(roundTrip.windows.map(\.window.pid) == [42, 43, 99])
         #expect(roundTrip.windows.map(\.tag) == ["desk", "desk", "away"])
+        #expect(roundTrip.uniqueWindows.map(\.window.windowId) == [9])
         let empty = OverlaySnapshot(debugOverlays: false, screens: [], hiddenWorkspaces: [], ignoredWindows: [])
         #expect(empty.occupied.isEmpty)
         #expect(empty.windows.first(where: { _ in true }) == nil)

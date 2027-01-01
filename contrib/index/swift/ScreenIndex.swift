@@ -92,10 +92,8 @@ package final class ScreenIndex {
     private(set) var history = TextHistory()
     private var pulse = InputPulse()
     private var policy = GlancePolicy()
-    /// Windows on displayed workspaces, per the brain's latest snapshot.
-    private var visible: [UInt32] = []
-    /// Windows parked on hidden workspaces, per the same snapshot.
-    private var hidden: [UInt32] = []
+    /// Unambiguous windows in screen-first order.
+    private var order: [UInt32] = []
     private var focused: UInt32?
     /// Each managed window's process, to know which belong to the app that
     /// holds secure input.
@@ -111,7 +109,9 @@ package final class ScreenIndex {
     private var lastPrune = Date.distantPast
     private var periodic: Timer?
     private var scheduled = false
-    private var inFlight = false
+    /// A read holds only the IDs that still belong to its original
+    /// owners. Revocation is permanent for the duration of this read.
+    private var inFlight: Set<UInt32>?
     private var openedSettings = false
     private var noticedReplacement = false
     /// Since when the preflight has said "not granted", without a break. A
@@ -162,7 +162,7 @@ package final class ScreenIndex {
         guard IsSecureEventInputEnabled() else { return [] }
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         guard let pid = (session?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else {
-            return Set(visible).union(hidden)
+            return Set(order)
         }
         return Set(pids.filter { $0.value == pid }.keys)
     }
@@ -194,6 +194,10 @@ package final class ScreenIndex {
             pages.removeAll()
             entries.removeAll()
             history.removeAll()
+            inFlight?.removeAll()
+            order.removeAll()
+            pids.removeAll()
+            focused = nil
             policy = GlancePolicy()
             pulse = InputPulse()
             pass.removeAll()
@@ -207,24 +211,25 @@ package final class ScreenIndex {
     /// a day); the rest stay until re-read. Titles go into the history.
     package func noteSnapshot(_ snapshot: OverlaySnapshot) {
         guard isEnabled else { return }
-        visible = snapshot.screens.flatMap { $0.windows.map(\.windowId) }
-        hidden = snapshot.hiddenWorkspaces.flatMap { $0.windows.map(\.windowId) }
-        focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused }?.windowId
-        let windows = snapshot.windows
-        pids = Dictionary(windows.map { ($0.window.windowId, $0.window.pid) }, uniquingKeysWith: { first, _ in first })
-        let present = windows.map { ($0.window.windowId, $0.window.appName ?? "?", $0.window.title ?? "", $0.tag) }
-        history.noteWindows(present, at: Date())
-        let all = Set(visible).union(hidden)
-        for id in pages.keys where !all.contains(id) { pages.removeValue(forKey: id) }
-        for id in entries.keys where !all.contains(id) { entries.removeValue(forKey: id) }
-        policy.keep(only: all)
-        pass.removeAll { !all.contains($0) }
+        let windows = snapshot.uniqueWindows
+        let current = Dictionary(uniqueKeysWithValues: windows.map { ($0.window.windowId, $0.window.pid) })
+        let kept = Set(current.keys.filter { pids[$0] == current[$0] })
+        pids = current
+        order = windows.map(\.window.windowId)
+        focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused && current[$0.windowId] != nil }?.windowId
+        history.noteWindows(windows.map { w, tag in (w.windowId, w.pid, w.appName ?? "?", w.title ?? "", tag) }, at: Date())
+        for id in pages.keys where !kept.contains(id) { pages.removeValue(forKey: id) }
+        for id in entries.keys where !kept.contains(id) { entries.removeValue(forKey: id) }
+        policy.keep(only: kept)
+        pass.removeAll { !kept.contains($0) }
+        inFlight?.formIntersection(kept)
     }
 
     /// A "!" query: look at every window now, whatever the user is doing.
     package func reindexNow() {
         guard isEnabled else { return }
-        pass = visible + hidden.filter { !visible.contains($0) }
+        inFlight?.removeAll()
+        pass = order
         forced = true
         passInputMark = Date()
         requestSoon(after: 0)
@@ -271,7 +276,7 @@ package final class ScreenIndex {
     // MARK: - One step
 
     private func cycle() async {
-        guard isEnabled, !inFlight else { return }
+        guard isEnabled, inFlight == nil else { return }
         let idle = Self.secondsSinceInput()
         let lastInput = Date(timeIntervalSinceNow: -idle)
         let awake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
@@ -284,7 +289,7 @@ package final class ScreenIndex {
             // idle counter, so it drifts by milliseconds; a second's
             // tolerance keeps that drift from counting as a return.
             passInputMark = lastInput
-            pass = visible + hidden.filter { !visible.contains($0) }
+            pass = order
             if !pass.isEmpty {
                 Self.logger.info("screen index: idle pass over \(self.pass.count, privacy: .public) windows")
             }
@@ -299,7 +304,8 @@ package final class ScreenIndex {
             if pass.isEmpty { endPass(); return }
         }
         let due = inPass || !awake ? nil : policy.due(at: Date(), preferring: focused, skip: guarded)
-        guard inPass || due != nil else { return }
+        let ids = inPass ? pass : due.map { [$0] } ?? []
+        guard !ids.isEmpty else { return }
 
         // Only now, with something to read, ask whether reading is allowed.
         // A deploy replaced the bundle under this process: TCC no longer
@@ -323,24 +329,27 @@ package final class ScreenIndex {
         deniedSince = nil
         if availability == .denied { availability = .ready }
 
-        if inPass {
-            await step(ids: pass, budget: Self.passBudget, limit: Self.readsPerStep, inPass: true)
-        } else if let due {
-            await step(ids: [due], budget: Self.glanceBudget, limit: 1, inPass: false)
+        await step(ids: ids, inPass: inPass) {
+            await Self.look(ids: ids, pids: pids, pages: pages, displays: CaptureGeometry.attachedDisplays(),
+                            budget: inPass ? Self.passBudget : Self.glanceBudget, limit: inPass ? Self.readsPerStep : 1)
         }
     }
 
-    /// Looks at `ids` in order until `limit` of them needed reading, and
-    /// folds what was read into the pages, the entries and the history.
-    private func step(ids: [UInt32], budget: Int, limit: Int, inPass: Bool) async {
-        inFlight = true
-        defer { inFlight = false }
+    typealias Batch = (pages: [UInt32: (WindowPage, GlanceWork)], examined: Set<UInt32>)
+
+    /// Only publish results for owners present throughout the asynchronous read.
+    func step(ids: [UInt32], inPass: Bool, capture: () async -> Batch) async {
+        guard isEnabled, inFlight == nil else { return }
+        inFlight = Set(ids.filter { pids[$0] != nil })
+        defer { inFlight = nil }
         let started = Date()
-        let (looked, examined) = await Self.look(ids: ids, pids: pids, pages: pages, displays: CaptureGeometry.attachedDisplays(),
-                                                 budget: budget, limit: limit)
-        guard isEnabled else { return }   // disabled mid-cycle: drop what was read
+        let (looked, examined) = await capture()
+        guard isEnabled, let authorised = inFlight, !authorised.isEmpty else {
+            if forced { requestSoon(after: 0) }
+            return
+        }
         let now = Date()
-        let known = Set(visible).union(hidden)
+        let known = authorised.subtracting(guardedWindows())
         var changed = 0, read = 0, pixels = 0
         for (id, result) in looked where known.contains(id) {
             let (page, work) = result
@@ -362,8 +371,10 @@ package final class ScreenIndex {
         // list, excluded from capture, a failed query) waits its turn like
         // one that was read: else it is due again every tick, and while it
         // is focused no other owed window is ever looked at.
-        for id in (inPass ? Array(examined) : ids) where looked[id] == nil { policy.noteGlanced(id, at: now) }
-        if !inPass, !looked.isEmpty { lastGlance = now }
+        for id in (inPass ? Array(examined) : ids) where known.contains(id) && looked[id] == nil {
+            policy.noteGlanced(id, at: now)
+        }
+        if !inPass, !known.isDisjoint(with: looked.keys) { lastGlance = now }
         if inPass {
             // Nothing examined means the window list itself failed: end the
             // pass rather than spin on it.
@@ -400,9 +411,10 @@ package final class ScreenIndex {
     /// updated, and what reading it cost. Windows are looked at in order
     /// until `limit` of them needed reading; `examined` is every id looked
     /// at (a window that cannot be captured counts as examined).
-    private nonisolated static func look(ids: [UInt32], pids: [UInt32: Int32], pages: [UInt32: WindowPage], displays: [CaptureGeometry.Display],
-                                         budget: Int, limit: Int) async
-        -> ([UInt32: (WindowPage, GlanceWork)], Set<UInt32>) {
+    private nonisolated static func look(
+        ids: [UInt32], pids: [UInt32: Int32], pages: [UInt32: WindowPage],
+        displays: [CaptureGeometry.Display], budget: Int, limit: Int
+    ) async -> Batch {
         let capture: WindowCapture
         do {
             capture = try await WindowCapture(displays: displays)

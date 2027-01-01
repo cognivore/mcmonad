@@ -1,9 +1,17 @@
 import AppKit
 
+/// A borderless panel that becomes key so its embedded search field can
+/// receive keystrokes. mcmonad-core runs as an `.accessory` app, so we
+/// also `NSApp.activate` before showing it.
+package final class KeyablePanel: NSPanel {
+    package override var canBecomeKey: Bool { true }
+    package override var canBecomeMain: Bool { false }
+}
+
 /// Cards stay above managed windows without taking keyboard focus.
 @MainActor
 package enum HUDPanel {
-    package enum Interaction { case passive, interactive }
+    package enum Interaction { case passive, buttons, keyboard }
 
     package enum Anchor: Sendable {
         case topRight(margin: CGFloat)
@@ -13,8 +21,9 @@ package enum HUDPanel {
     package static func make(size: NSSize, cornerRadius: CGFloat, interaction: Interaction = .passive,
                              borderColor: NSColor? = nil) -> (panel: NSPanel, card: NSVisualEffectView) {
         let bounds = NSRect(origin: .zero, size: size)
-        let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panelType: NSPanel.Type = interaction == .keyboard ? KeyablePanel.self : NSPanel.self
+        let panel = panelType.init(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
@@ -25,9 +34,9 @@ package enum HUDPanel {
         switch interaction {
         case .passive:
             panel.ignoresMouseEvents = true
-        case .interactive:
+        case .buttons, .keyboard:
             panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
+            panel.becomesKeyOnlyIfNeeded = interaction == .buttons
         }
 
         // isFloatingPanel resets the level to 3, which the tiler can manage.
@@ -49,8 +58,9 @@ package enum HUDPanel {
         return (panel, card)
     }
 
-    package static func stack(_ panels: [NSPanel], anchor: Anchor, gap: CGFloat) {
-        guard let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+    package static func stack(_ panels: [NSPanel], anchor: Anchor, gap: CGFloat = 0,
+                              on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
+        guard let area = screen?.visibleFrame else { return }
         var topY: CGFloat = switch anchor {
         case .topRight(let margin): area.maxY - margin
         case .topCenter(let fraction): area.maxY - area.height * fraction

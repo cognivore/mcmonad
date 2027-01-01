@@ -1,4 +1,5 @@
 import MCWindowServer
+import MCNotice
 import AppKit
 
 /// Select a rectangle without taking an image, so the countdown can start

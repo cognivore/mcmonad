@@ -1,11 +1,22 @@
 @testable import MCLauncher
-import Foundation
+import AppKit
 @testable import MCAsk
 import MCWindowModel
 import MCLater
 import Testing
 
 enum LauncherInteractionChecks {
+    @MainActor @Test static func launcherTakesKeysOutsideTheManagedLevels() {
+        _ = NSApplication.shared
+        let view = LauncherPanel(results: LauncherResults())
+        let panel = view.window
+        #expect(!panel.isVisible && panel.canBecomeKey && !panel.canBecomeMain)
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.isFloatingPanel && !panel.ignoresMouseEvents)
+        #expect(panel.level == .popUpMenu)
+        #expect(view.searchField.window === panel)
+    }
+
     @Test static func editorOwnsNavigation() {
         func key(_ code: UInt16, editing: Bool, shift: Bool = false) -> LauncherKey? {
             LauncherKey(code: code, command: false, shift: shift, characters: nil, editing: editing)

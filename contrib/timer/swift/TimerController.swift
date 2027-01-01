@@ -221,7 +221,7 @@ package final class TimerController: NSObject, NSMenuDelegate {
         let (panel, container) = HUDPanel.make(
             size: NSSize(width: Self.reminderWidth, height: Self.reminderHeight),
             cornerRadius: 14,
-            interaction: .interactive,
+            interaction: .buttons,
             borderColor: NSColor.systemOrange.withAlphaComponent(0.55)
         )
 

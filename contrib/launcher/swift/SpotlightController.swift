@@ -131,7 +131,7 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     private nonisolated(unsafe) var editorHasFocus = false
 
     // Observe visibility without constructing a panel when background services update.
-    private weak var panel: KeyablePanel?
+    private weak var panel: NSPanel?
     private lazy var view: LauncherPanel = {
         let view = LauncherPanel(results: results)
         view.window.delegate = self

@@ -1,17 +1,10 @@
 import AppKit
-
-/// A borderless panel that becomes key so its embedded search field can
-/// receive keystrokes. mcmonad-core runs as an `.accessory` app, so we
-/// also `NSApp.activate` before showing it.
-final class KeyablePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
+import MCNotice
 
 /// The complete view tree, constructed lazily on first open.
 @MainActor
 final class LauncherPanel {
-    let window: KeyablePanel
+    let window: NSPanel
     let searchField = NSTextField()
     let micButton = NSButton()
     let hintLabel = NSTextField(labelWithString: "")
@@ -30,35 +23,13 @@ final class LauncherPanel {
     private static let topFraction: CGFloat = 0.20
 
     init(results: LauncherResults) {
-        let frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight)
-        let panel = KeyablePanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        let (panel, container) = HUDPanel.make(
+            size: NSSize(width: Self.panelWidth, height: Self.panelHeight),
+            cornerRadius: 12, interaction: .keyboard,
+            borderColor: NSColor.white.withAlphaComponent(0.08)
         )
-        panel.level = .popUpMenu
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
         self.window = panel
-        panel.appearance = NSAppearance(named: .vibrantDark)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let container = NSVisualEffectView(frame: frame)
-        container.material = .hudWindow
-        container.blendingMode = .behindWindow
-        container.state = .active
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 12
-        container.layer?.masksToBounds = true
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
-        panel.contentView = container
-
-        // Results table.
         let scrollFrame = NSRect(
             x: 0, y: Self.footHeight,
             width: Self.panelWidth,
@@ -239,10 +210,7 @@ final class LauncherPanel {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
             ?? NSScreen.main
-        guard let vis = screen?.visibleFrame else { return }
-        let x = vis.midX - Self.panelWidth / 2
-        let y = vis.maxY - Self.panelHeight - vis.height * Self.topFraction
-        window.setFrameOrigin(NSPoint(x: x, y: y))
+        HUDPanel.stack([window], anchor: .topCenter(topFraction: Self.topFraction), on: screen)
     }
 
     func showHeading(for page: LauncherPage, mode: LauncherMode) {

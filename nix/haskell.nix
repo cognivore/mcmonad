@@ -1,30 +1,24 @@
-# Use one compiler and the same xmonad throughout, including recompiled configs.
-{ inputs }: { callCabal2nix, ghcWithPackages, ... }:
+# Cabal owns the dependency graph. Extend the caller's package set so
+# every library and the configuration compiler see exactly one GHC.
+{ inputs }: hs:
 let
-  mcmonad-kernel = callCabal2nix "mcmonad-kernel" ../kernel { };
-  mcmonad-runtime = callCabal2nix "mcmonad-runtime" ../runtime { inherit mcmonad-kernel; };
-
-  contrib = feature: deps: callCabal2nix "mcmonad-${feature}" (builtins.path {
-    name = "mcmonad-${feature}-haskell";
-    path = "${inputs.${feature}}/haskell";
-  }) ({ inherit mcmonad-runtime; } // deps);
-  libraries = rec {
-    mcmonad-i3 = contrib "i3" { };
-    mcmonad-launcher = contrib "launcher" { };
-    mcmonad-links = contrib "links" { };
-    mcmonad-menu = contrib "menu" { };
-    mcmonad-overlay = contrib "overlay" { };
-    mcmonad-palinchron = contrib "palinchron" { };
-    mcmonad-query = contrib "query" { inherit mcmonad-links; };
-    mcmonad-sway = contrib "sway" { inherit mcmonad-i3 mcmonad-system; };
-    mcmonad-system = contrib "system" { };
-    mcmonad-timer = contrib "timer" { };
-    mcmonad-xmonad = contrib "xmonad" { };
+  feature = name: {
+    name = "mcmonad-${name}";
+    value = builtins.path {
+      name = "mcmonad-${name}-haskell";
+      path = "${inputs.${name}}/haskell";
+    };
   };
-
-  mcmonad = callCabal2nix "mcmonad" ../haskell (libraries // { inherit mcmonad-runtime; });
+  sources = {
+    mcmonad-kernel = ../kernel;
+    mcmonad-runtime = ../runtime;
+    mcmonad = ../haskell;
+  } // builtins.listToAttrs (map feature [
+    "i3" "launcher" "links" "menu" "overlay" "palinchron"
+    "query" "sway" "system" "timer" "xmonad"
+  ]);
+  packages = hs.extend (hs.packageSourceOverrides sources);
 in
-libraries // {
-  inherit mcmonad-kernel mcmonad-runtime mcmonad;
-  mcmonad-ghc = ghcWithPackages (hp: [ mcmonad hp.xmonad hp.xmonad-contrib ]);
+builtins.intersectAttrs sources packages // {
+  mcmonad-ghc = packages.ghcWithPackages (hp: [ hp.mcmonad hp.xmonad hp.xmonad-contrib ]);
 }

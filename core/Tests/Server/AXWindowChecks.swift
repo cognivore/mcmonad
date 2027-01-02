@@ -5,6 +5,27 @@ import MCWindowModel
 import Testing
 
 enum AXWindowChecks {
+    @Test static func bothKeyWindowRecordsAndTheirNativeResultsSurviveAFailure() {
+        for statuses: (OSStatus, OSStatus) in [(0, 0), (-50, 0), (0, -600), (-50, -600)] {
+            var records = [[UInt8]]()
+            let result = WindowFocus.makeKeyWindow(0xFE010203) { bytes in
+                records.append(bytes)
+                return records.count == 1 ? statuses.0 : statuses.1
+            }
+            #expect(result.first == statuses.0 && result.second == statuses.1)
+            let expected = [UInt8(1), 2].map { kind in
+                var event = [UInt8](repeating: 0, count: 248)
+                event[4] = 248
+                event[8] = kind
+                event[32..<48] = ArraySlice(repeating: 255, count: 16)
+                event[58] = 16
+                event[60..<64] = [3, 2, 1, 254]
+                return event
+            }
+            #expect(records == expected)
+        }
+    }
+
     @Test static func titlesStayWithTheirObserver() throws {
         let target = try #require(WindowTarget(observed: (7, 11)))
         let number = kCGWindowNumber as String, owner = kCGWindowOwnerPID as String, name = kCGWindowName as String

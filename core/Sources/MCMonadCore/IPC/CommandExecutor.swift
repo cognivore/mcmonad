@@ -266,12 +266,11 @@ extension WindowServer {
     private func executeShowWindows(_ targets: [WindowTarget]) {
         logStderr("CMD: show-windows ids=\(targets.map(\.windowId))\n")
         for target in targets {
-            let wid = target.windowId
             parking.shown(target)
-            guard let snap = target.resolve(), snap.isDocument else { continue }
-            let result = WindowFocus.raiseWindow(pid: snap.pid, windowId: wid)
+            guard target.resolve()?.isDocument == true else { continue }
+            let result = WindowFocus.raiseWindow(target)
             if result != "ok" {
-                FrameLog.emit(source: .cmdShowRaise, windowId: wid, pid: snap.pid, result: result)
+                FrameLog.emit(source: .cmdShowRaise, windowId: target.windowId, pid: target.pid, result: result)
             }
         }
     }

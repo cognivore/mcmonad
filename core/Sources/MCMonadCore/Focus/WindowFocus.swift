@@ -92,12 +92,12 @@ package enum WindowFocus {
         record(.cmdFocusSLPS, slpsStatus == noErr ? "ok" : "err", extra: "osStatus=\(slpsStatus)")
 
         // Step 2: Post synthetic key-window events
-        makeKeyWindow(psn: &psn, windowId: windowId)
-        record(.cmdFocusKey, "ok")
+        let posts = makeKeyWindow(windowId) { SLPSPostEventRecordTo(&psn, &$0) }
+        record(.cmdFocusKey, posts == (noErr, noErr) ? "ok" : "err",
+               extra: "firstOSStatus=\(posts.first) secondOSStatus=\(posts.second)")
 
         // Step 3: Raise the window via Accessibility
-        let raiseResult = raiseWindow(pid: pid, windowId: windowId)
-        record(.cmdFocusRaise, raiseResult)
+        record(.cmdFocusRaise, raiseWindow(target))
 
         // Step 4: activate last — this fires the OS activation notification that
         // external AX observers react to, so doing it last gives the app time to
@@ -105,8 +105,7 @@ package enum WindowFocus {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
             record(.cmdFocusActivate, "already-frontmost")
         } else if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate()
-            record(.cmdFocusActivate, "ok")
+            record(.cmdFocusActivate, app.activate() ? "ok" : "err")
         } else {
             record(.cmdFocusActivate, "no-running-app")
         }
@@ -115,8 +114,8 @@ package enum WindowFocus {
     // MARK: - AXRaise
 
     /// Both focus and workspace restoration log the outcome at their call site.
-    static func raiseWindow(pid: pid_t, windowId: UInt32) -> String {
-        raise(AXWindowService().lookup(windowId: windowId, pid: pid)) {
+    static func raiseWindow(_ target: WindowTarget) -> String {
+        raise(AXWindowService().lookup(windowId: target.windowId, pid: target.pid)) {
             AXUIElementPerformAction($0, kAXRaiseAction as CFString)
         }
     }
@@ -137,31 +136,17 @@ package enum WindowFocus {
 
     // MARK: - Synthetic key-window events
 
-    private static func makeKeyWindow(
-        psn: inout ProcessSerialNumber,
-        windowId: UInt32
-    ) {
-        var eventBytes = [UInt8](repeating: 0, count: 0xF8)
+    static func makeKeyWindow(_ windowId: UInt32, post: (inout [UInt8]) -> OSStatus)
+        -> (first: OSStatus, second: OSStatus) {
+        var bytes = [UInt8](repeating: 0, count: 0xF8)
+        bytes[0x04] = UInt8(bytes.count)
+        for i in 0x20..<0x30 { bytes[i] = 0xFF }
+        bytes[0x3A] = 0x10
+        withUnsafeBytes(of: windowId) { bytes.replaceSubrange(0x3C..<0x40, with: $0) }
 
-        eventBytes[0x04] = 0xF8
-
-        for i in 0x20 ..< 0x30 {
-            eventBytes[i] = 0xFF
-        }
-
-        eventBytes[0x3A] = 0x10
-
-        withUnsafeBytes(of: windowId) { ptr in
-            eventBytes[0x3C] = ptr[0]
-            eventBytes[0x3D] = ptr[1]
-            eventBytes[0x3E] = ptr[2]
-            eventBytes[0x3F] = ptr[3]
-        }
-
-        eventBytes[0x08] = 0x01
-        _ = SLPSPostEventRecordTo(&psn, &eventBytes)
-
-        eventBytes[0x08] = 0x02
-        _ = SLPSPostEventRecordTo(&psn, &eventBytes)
+        bytes[0x08] = 0x01
+        let first = post(&bytes)
+        bytes[0x08] = 0x02
+        return (first, post(&bytes))
     }
 }

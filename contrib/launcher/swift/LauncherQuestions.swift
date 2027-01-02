@@ -55,17 +55,13 @@ struct WindowQuestion: Equatable {
 
     init(_ query: WhereIsQuery, snapshot: OverlaySnapshot?, closedWindows: [Ask.ManifoldClosedWindow]) {
         self.query = query
-        var owners: [UInt32: Owner] = [:]
-        func record(_ owner: Owner, for id: UInt32) {
-            owners[id] = owners[id] == nil ? owner : .ambiguous
-        }
-        snapshot?.windows.forEach { record(.live($0.window.pid), for: $0.window.windowId) }
+        var entries = snapshot?.windows.map { ($0.window.windowId, Owner.live($0.window.pid)) } ?? []
         for gone in closedWindows {
             let body = windowCaption(app: gone.app, title: gone.title)
             let title = "\(body)   ·  closed \(gone.closedAt)" + (gone.workspace.map { " (was on \($0))" } ?? "")
-            record(.closed(title), for: gone.id)
+            entries.append((gone.id, .closed(title)))
         }
-        self.owners = owners
+        owners = Dictionary(entries, uniquingKeysWith: { _, _ in .ambiguous })
     }
 
     /// Called only after approval for this search. Bound the history and the
@@ -85,33 +81,26 @@ struct WindowQuestion: Equatable {
         )
     }
 
-    @MainActor
     func results(_ matches: [WhereIs.Match], snapshot: OverlaySnapshot?, coverage: String) -> [LauncherRow] {
-        var live: [UInt32: LauncherRow] = [:]
-        snapshot?.uniqueWindows.forEach { window, tag in
-            if owners[window.windowId] == .live(window.pid) {
-                live[window.windowId] = .window(window, tag: tag)
+        let windows = snapshot?.uniqueWindows ?? []
+        let current = Dictionary(uniqueKeysWithValues: windows.lazy.map { ($0.window.windowId, $0) })
+        let terms = query.terms
+        let rows = matches.compactMap { match -> LauncherRow? in
+            let row: LauncherRow
+            switch owners[match.windowId] {
+            case .live(let pid):
+                guard let entry = current[match.windowId], entry.window.pid == pid else { return nil }
+                row = .window(entry)
+            case .closed(let title): row = .hint(title)
+            case .ambiguous, nil: return nil
             }
-        }
-        let rows = matches.compactMap { match in
-            result(id: match.windowId, reason: match.reason, live: live)
+            let ranges = TextSearch.ranges(of: terms, in: match.reason)
+            return row.withDetail(.init(match.reason, ranges: ranges))
         }
         if rows.isEmpty {
             return [.hint("No match for “\(query.question)”. Screen evidence: \(coverage).")]
         }
         return rows
-    }
-
-    private func result(id: UInt32, reason: String, live: [UInt32: LauncherRow]) -> LauncherRow? {
-        let detail = LauncherRow.Detail(reason, ranges: TextSearch.ranges(of: query.terms, in: reason))
-        switch owners[id] {
-        case .live:
-            return live[id]?.withDetail(detail)
-        case .closed(let title):
-            return .hint(title, detail: detail)
-        case .ambiguous, nil:
-            return nil
-        }
     }
 }
 

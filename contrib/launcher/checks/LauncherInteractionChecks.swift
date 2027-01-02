@@ -181,7 +181,7 @@ enum LauncherInteractionChecks {
                                         workspaceTag: "A", frame: .zero, isFocused: true, isFloating: false)
         #expect(LauncherRow(title: "a", action: .launchApp(app)).icon == .file("/Acorn.app"))
         #expect(LauncherRow(title: "a", action: .newWindow(app)).icon == .file("/Acorn.app"))
-        #expect(LauncherRow.window(window, tag: "A").icon == .app(42))
+        #expect(LauncherRow.window((window: window, tag: "A")).icon == .app(42))
         #expect(LauncherRow.timer(.prompt).icon == .symbol("timer"))
         #expect(LauncherRow.screenshot(.interactive).icon == .symbol("camera"))
         #expect(LauncherRow(title: "q", action: .whereIs(query, reindex: false)).icon == .symbol("sparkles"))
@@ -389,10 +389,10 @@ enum LauncherInteractionChecks {
         let query = try #require(WhereIsQuery("where is Draft"))
         let closed = Ask.ManifoldClosedWindow(id: 5, app: "Notes", title: "Draft", workspace: "C",
                                               closedAt: "14:07", earlier: ["Synthetic previous text"])
-        func snapshot(_ pids: [Int32], tag: String = "A") -> OverlaySnapshot {
+        func snapshot(_ pids: [Int32], tag: String = "A", title: String = "Draft") -> OverlaySnapshot {
             let windows = pids.map {
-                OverlayWindowEntry(windowId: 7, pid: $0, appName: "Notes", title: "Draft", bundleId: nil,
-                                   workspaceTag: tag, frame: .zero, isFocused: true, isFloating: false)
+                OverlayWindowEntry(windowId: 7, pid: $0, appName: "Notes", title: title, bundleId: nil,
+                                   workspaceTag: nil, frame: .zero, isFocused: true, isFloating: false)
             }
             let screen = OverlayScreenEntry(screenId: 1, frame: .zero, workspaceTag: tag, isActive: true, windows: windows)
             return OverlaySnapshot(debugOverlays: false, screens: [screen], hiddenWorkspaces: [], ignoredWindows: [])
@@ -400,24 +400,35 @@ enum LauncherInteractionChecks {
         let question = WindowQuestion(query, snapshot: snapshot([20]), closedWindows: [closed])
         let gone = WhereIs.Match(windowId: 5, reason: "Saw Draft")
         let found = WhereIs.Match(windowId: 7, reason: "Draft")
-        let rows = question.results([gone, found], snapshot: snapshot([20], tag: "B"), coverage: "")
+        let rows = question.results([gone, found], snapshot: snapshot([20], tag: "B", title: "Final"), coverage: "")
         try #require(rows.count == 2)
         #expect(!rows[0].activatable)
         #expect(rows[0].title == "Notes — Draft   ·  closed 14:07 (was on C)")
         #expect(rows[0].detail?.ranges == [NSRange(location: 4, length: 5)])
-        #expect(rows[1].title == "Notes — Draft   ·  B")
+        #expect(rows[1].title == "Notes — Final   ·  B")
         guard case .focusWindow(7, 20) = rows[1].action else {
             Issue.record("Only the original window owner should receive focus")
             return
         }
-        for pids: [Int32] in [[], [21], [20, 21], [21, 20]] {
+        // Discard unknown and ambiguous identities without reordering valid matches.
+        let unknown = WhereIs.Match(windowId: 99, reason: "Unknown")
+        let mixed = question.results([unknown, found, gone], snapshot: snapshot([20]), coverage: "")
+        #expect(mixed.map(\.title) == ["Notes — Draft   ·  A", rows[0].title])
+        #expect(mixed.first?.detail?.ranges == [NSRange(location: 0, length: 5)])
+        let noMatch = "No match for “Draft”. Screen evidence: test."
+        for pids: [Int32] in [[], [21], [20, 20], [20, 21], [21, 20]] {
             let current = snapshot(pids)
             let stale = question.results([found], snapshot: current, coverage: "test")
+            #expect(stale.map(\.title) == [noMatch])
             #expect(stale.allSatisfy { !$0.activatable })
             let other = WindowQuestion(query, snapshot: current, closedWindows: [])
             let late = other.results([found], snapshot: snapshot([20]), coverage: "test")
+            #expect(late.map(\.title) == [noMatch])
             #expect(late.allSatisfy { !$0.activatable })
         }
+        let ambiguous = WindowQuestion(query, snapshot: snapshot([20]), closedWindows: [closed, closed])
+        let repeated = ambiguous.results([gone, found], snapshot: snapshot([20]), coverage: "")
+        #expect(repeated.map(\.title) == ["Notes — Draft   ·  A"])
         let empty = question.results([], snapshot: nil, coverage: "index off")
         #expect(empty.map(\.title) == ["No match for “Draft”. Screen evidence: index off."])
     }

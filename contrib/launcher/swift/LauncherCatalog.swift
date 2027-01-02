@@ -13,7 +13,7 @@ final class LauncherCatalog {
 
     init(apps: @escaping () -> [AppIndex.AppEntry], displays: [(AttachedDisplay, ScreenRole)],
          snapshot: OverlaySnapshot?, summariesEnabled: Bool) {
-        windows = snapshot?.windows.map { .window($0.window, tag: $0.tag) } ?? []
+        windows = snapshot?.windows.map(LauncherRow.window) ?? []
         loadCommands = {
             var run: [LauncherRow] = [.timer(.prompt), .screenshot(.interactive), .whatsUp(enabled: summariesEnabled)]
             for (display, current) in displays {

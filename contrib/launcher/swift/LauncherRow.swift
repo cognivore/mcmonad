@@ -76,7 +76,8 @@ struct LauncherRow {
         Self(title: text, action: .hint, detail: detail)
     }
 
-    static func window(_ window: OverlayWindowEntry, tag: String) -> Self {
+    static func window(_ entry: OverlaySnapshot.TaggedWindow) -> Self {
+        let (window, tag) = entry
         let app = window.appName ?? "?"
         let title = window.title ?? ""
         let body = windowCaption(app: app, title: title)

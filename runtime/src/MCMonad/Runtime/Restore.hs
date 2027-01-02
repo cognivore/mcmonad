@@ -2,6 +2,7 @@
 -- Only the returned action can read saved state, once the core has replied.
 module MCMonad.Runtime.Restore (prepare, Initialize) where
 
+import Control.Exception (evaluate)
 import Control.Monad (filterM, unless, when)
 import Data.List (partition)
 import qualified Data.Map.Strict as Map
@@ -15,7 +16,8 @@ import MCMonad.Kernel.Geometry (absoluteFrame, validFrame)
 import MCMonad.Kernel.Affinity (placeForRoles)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, serialToWindowSet, partitionPending
-    , StateExtras(..), noExtras, pruneExtras, restoreLayouts )
+    , StateExtras(..), noExtras, pruneExtras, restoreLayoutsWith )
+import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Config (MConfig(..))
 import MCMonad.Runtime.Profile (Profile)
 import qualified MCMonad.Runtime.Queries as Queries
@@ -68,8 +70,8 @@ prepare profile cfg = case tags of
             -- hidden and pending windows can move to any attached display.
             fits rect = all (validFrame . flip absoluteFrame rect . snd) geometry
             floats = Map.filter fits (W.floating loaded)
-            desktop = restoreLayouts layout (seLayouts extras) loaded { W.floating = floats }
-            metadata = Map.fromList [(windowRef wi, metadataFromInfo wi) | wi <- live]
+        desktop <- restoreLayoutsWith admitLayout layout (seLayouts extras) loaded { W.floating = floats }
+        let metadata = Map.fromList [(windowRef wi, metadataFromInfo wi) | wi <- live]
             (confirmed, absent) = partitionPending (Map.keysSet metadata) desktop
             restored = Set.fromList (stackWindows confirmed)
             unmatched = filter ((`Set.notMember` restored) . windowRef) live
@@ -137,6 +139,14 @@ prepare profile cfg = case tags of
                 , pendingRestore = pending
                 }
         pure (state, unmatched)
+
+-- A layout can parse successfully but throw on its first save, even
+-- inside a currently inactive branch. Keep the configured default then.
+admitLayout :: Maybe (Layout WindowRef) -> IO (Maybe (Layout WindowRef))
+admitLayout candidate = Action.orElse (evaluate (candidate >>= forceLayout)) $
+    Nothing <$ logTS "mcmonad: cannot read or save a workspace layout. Using its configured default."
+  where
+    forceLayout layout@(Layout l) = l `seq` foldr seq () (show l) `seq` Just layout
 
 -- Save a recovery copy before a config change can discard window placement.
 -- An intentional rename and a mistaken fallback config look identical here.

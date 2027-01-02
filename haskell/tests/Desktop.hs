@@ -9,13 +9,17 @@ import Control.Monad (forM_, unless)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString.Char8 as BS
+import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (newIORef)
 import Data.Maybe (mapMaybe)
+import Data.Ratio ((%))
 import Data.Text (Text)
 import qualified Data.Text as Text
-import MCMonad (MConfig(..), defaultConfig)
-import MCMonad.Core (Connection(..), MConf(..), WindowRef, Timer(..), modify, nextTimerId)
-import MCMonad.Persistence (SerialState(..))
+import MCMonad
+    ( Choose(..), CL(..), Full(..), Layout(..), LayoutClass(..), MConfig(..)
+    , (|||), defaultConfig, integrate, tile )
+import MCMonad.Core (Connection(..), MConf(..), WindowRef(..), Timer(..), modify, nextTimerId)
+import MCMonad.Persistence (SerStack(..), SerialState(..), persistenceVersion)
 import System.FilePath ((</>))
 import System.IO (readFile', stdin)
 import Text.Read (readMaybe)
@@ -31,7 +35,11 @@ main = do
     let env = MConf (Connection stdin lock) "Tall" mirror armed
     expect "MConf update" "Full" (layoutDefault (env { layoutDefault = "Full" }))
     let lastId = defaultConfig { startupHook = modify $ \s -> s { nextTimerId = maxBound - 1 } }
-    replayCases ("full desktop", defaultConfig, testDesktop) [("last timer ID", lastId, lastTimer)]
+        ratioCfg = defaultConfig { layoutHook = ratioDefault }
+    replayCases ("full desktop", defaultConfig, testDesktop)
+        [ ("last timer ID", lastId, lastTimer)
+        , ("lazy invalid ratio layout", ratioCfg, badRatioLayouts)
+        ]
 
 expect :: (Eq a, Show a) => String -> a -> a -> IO ()
 expect what wanted got = unless (wanted == got) $
@@ -59,6 +67,73 @@ lastTimer brain = do
     expect "counter never wraps" maxBound (ssNextTimerId stored)
     journal <- BS.readFile (brainHome brain </> ".local/state/mcmonad/timers.jsonl")
     expect "no entries for refused timers" 1 (length (BS.lines journal))
+
+-- Mirrors XMonad.Layout.ThreeColumns.ThreeCol's Rational parameters without
+-- adding xmonad-contrib to the desktop replay test's dependencies.
+data RatioCols a = RatioCols !Int !Rational !Rational
+    deriving (Show, Read)
+
+instance LayoutClass RatioCols WindowRef where
+    pureLayout (RatioCols n _ frac) rect stack =
+        let ws = integrate stack
+        in zip ws (tile (fromRational frac) rect n (length ws))
+
+ratioDefault :: Layout WindowRef
+ratioDefault = Layout (RatioCols 1 (3 % 100) (1 % 3) ||| Full)
+
+badRatioLayouts :: Brain -> IO ()
+badRatioLayouts brain = do
+    let dir = brainHome brain </> ".config/mcmonad"
+        w wid = WindowRef wid 42
+        saved = SerialState
+            { ssVersion = persistenceVersion
+            , ssStacks =
+                [ ("1", Just (SerStack (w 10) [] [w 20]))
+                , ("3", Just (SerStack (w 30) [] [w 31]))
+                ]
+            , ssCurrentTag = "1"
+            , ssFloating = []
+            , ssAffinity = [("1", 0)]
+            , ssTimers = []
+            , ssNextTimerId = 1
+            }
+        showLayout :: Choose RatioCols Full WindowRef -> Text
+        showLayout = Text.pack . show . Layout
+        good3 = showLayout (Choose CR (RatioCols 1 (3 % 100) (1 % 3)) Full)
+        good4 = showLayout (Choose CL (RatioCols 1 (3 % 100) (1 % 2)) Full)
+        bad1 = "Choose CL (RatioCols 1 (1%0) (1%3)) Full" :: Text
+        bad2 = "Choose CR (RatioCols 1 (1%0) (1%3)) Full" :: Text
+        extras = object
+            [ "version" .= (1 :: Int)
+            , "learnedAffinity" .= ([] :: [Value])
+            , "nativeFloats" .= ([] :: [Value])
+            , "layouts" .= object
+                [ "default" .= Text.pack (show ratioDefault)
+                , "workspaces" .= object
+                    [ "1" .= bad1
+                    , "2" .= bad2
+                    , "3" .= good3
+                    , "4" .= good4
+                    ]
+                ]
+            ]
+        win wid = object
+            [ "windowId" .= (wid :: Int), "pid" .= (42 :: Int)
+            , "hasFullscreenButton" .= True, "frame" .= screenFrame ]
+        frame o = (,) <$> o .: "windowId" <*> ((round :: Double -> Int) <$> (o .: "frame" >>= (.: "w")))
+        tiles cmds = traverse (traverse (parseMaybe frame)) (mapMaybe (parseMaybe (.: "frames")) cmds :: [[Object]])
+    writeFile (dir </> "mcmonad.state") (show saved)
+    LBS.writeFile (dir </> "mcmonad.state.extras") (encode extras)
+    startup <- startWith brain (map win [10, 20, 30, 31])
+    expect "workspace 1 fell back to configured default" (Just [[(10 :: Int, 400), (20, 800)]]) (tiles startup)
+    raw <- BS.readFile (dir </> "mcmonad.state.extras")
+    stored <- either fail pure (eitherDecodeStrict' raw :: Either String Object)
+    expect "good layout overrides preserved and bad lazy overrides dropped"
+        (Just (object ["3" .= good3, "4" .= good4]))
+        (parseMaybe (\o -> o .: "layouts" >>= (.: "workspaces")) stored)
+    event brain "menu-view-workspace" ["tag" .= ("3" :: Text)]
+    switched <- through brain ((== Just "reveal") . command)
+    expect "workspace 3 kept its saved Full override" (Just [[(30 :: Int, 1200)]]) (tiles switched)
 
 testDesktop :: Brain -> IO ()
 testDesktop brain = do

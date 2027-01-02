@@ -70,7 +70,7 @@ module MCMonad.Persistence
     , mergePending
       -- * State kept beside the main file
     , StateExtras(..)
-    , SavedLayouts(..), snapshotLayouts, restoreLayouts
+    , SavedLayouts(..), snapshotLayouts, restoreLayouts, restoreLayoutsWith
     , noExtras
     , extrasVersion
     , encodeExtras
@@ -83,6 +83,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isSpace)
+import Data.Functor.Identity (runIdentity)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -382,14 +383,23 @@ snapshotLayouts def ws = SavedLayouts def $ Map.fromList
 -- | Each tag is decoded independently with the layout that would otherwise
 -- start there. A stale layout cannot discard another workspace's settings.
 restoreLayouts :: Layout WindowRef -> Maybe SavedLayouts -> WindowSet -> WindowSet
-restoreLayouts configured (Just saved) | Text.pack (show configured) == slDefault saved =
-    W.mapWorkspace $ \wsp -> case Map.lookup (W.tag wsp) (slOverrides saved) of
-        Nothing -> wsp
-        Just state -> case [ l | (l, rest) <- readPrec_to_S (layoutReadPrec configured) 0 (Text.unpack state)
-                               , all isSpace rest ] of
-            [layout] -> wsp { W.layout = layout }
-            _ -> wsp
-restoreLayouts _ _ = id
+restoreLayouts configured saved = runIdentity . restoreLayoutsWith pure configured saved
+
+-- The runtime checks that each user layout can be evaluated and saved.
+-- Keep the parse inside the check, including a lazy exception from Read.
+restoreLayoutsWith :: Applicative f => (Maybe (Layout WindowRef) -> f (Maybe (Layout WindowRef)))
+                   -> Layout WindowRef -> Maybe SavedLayouts -> WindowSet -> f WindowSet
+restoreLayoutsWith admit configured (Just saved) ws
+    | Text.pack (show configured) == slDefault saved =
+        apply <$> Map.traverseMaybeWithKey decode active
+  where
+    active = Map.restrictKeys (slOverrides saved) (Set.fromList (map W.tag (W.workspaces ws)))
+    decode _ state = admit $ case [ l | (l, rest) <- readPrec_to_S (layoutReadPrec configured) 0 (Text.unpack state)
+                                    , all isSpace rest ] of
+        [layout] -> Just layout
+        _ -> Nothing
+    apply m = W.mapWorkspace (\wsp -> wsp { W.layout = Map.findWithDefault (W.layout wsp) (W.tag wsp) m }) ws
+restoreLayoutsWith _ _ _ ws = pure ws
 
 -- | No extra state: what a brain has before it ever saved any.
 noExtras :: StateExtras

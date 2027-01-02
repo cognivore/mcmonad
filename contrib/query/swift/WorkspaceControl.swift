@@ -1,7 +1,7 @@
 import Foundation
 import MCLinkWire
+import MCLocalSocket
 import MCWindowModel
-import MCWindowServer
 
 /// Use the actual peer, never a PID, executable or workspace supplied by
 /// the client. Ancestry and names are observations for the notice only.
@@ -9,17 +9,8 @@ private struct WorkspaceSender {
     let pids: [pid_t]
     let binary: String
 
-    init?(_ fd: Int32) {
-        var token = audit_token_t()
-        var pid: pid_t = 0
-        var tokenSize = socklen_t(MemoryLayout.size(ofValue: token))
-        var pidSize = socklen_t(MemoryLayout.size(ofValue: pid))
-        guard LocalListener.sameUser(fd),
-              getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0,
-              tokenSize == MemoryLayout<audit_token_t>.size,
-              getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidSize) == 0,
-              pidSize == MemoryLayout<pid_t>.size, pid > 1
-        else { return nil }
+    init?(_ stream: LocalStream) {
+        guard case (var token, let pid)? = stream.peerProcess() else { return nil }
         var path = [CChar](repeating: 0, count: 4096)
         func executable(_ peer: pid_t) -> String? {
             let size = UInt32(path.count)
@@ -68,7 +59,7 @@ package final class WorkspaceControl: Sendable {
     }
 
     /// Runs on a query worker. Never block the AppKit thread on the brain.
-    func query(_ line: Data, fd: Int32, timeout: DispatchTimeInterval = .seconds(3),
+    func query(_ line: Data, on stream: LocalStream, timeout: DispatchTimeInterval = .seconds(3),
                send: (IPCEvent) -> Void) -> Data {
         // JSONDecoder also accepts UTF-16 and UTF-32. Neither is a UTF-8 line.
         // Only a guarded shift needs more than six fields. The brain parses the operands and revision.
@@ -76,7 +67,7 @@ package final class WorkspaceControl: Sendable {
               let args = try? JSONDecoder().decode([String].self, from: line),
               args.count <= 6 || (args.count == 8 && args.starts(with: ["v1", "shift"]) && args[6] == "--if-current")
         else { return Failure.invalid.data }
-        guard let peer = WorkspaceSender(fd) else { return Failure.peer.data }
+        guard let peer = WorkspaceSender(stream) else { return Failure.peer.data }
         let id = UUID()
         let outcome = waiting.query((id, peer.binary), timeout: timeout, admit: { pending in
             pending.count < 4 && !pending.contains { $0.id == id }

@@ -1,4 +1,5 @@
 import Foundation
+@testable import MCLocalSocket
 @testable import MCWindowServer
 
 /// Both endpoints are anonymous AF_UNIX streams. No daemon, pathname, or
@@ -39,8 +40,9 @@ final class SocketPeer: Sendable {
                 throw Failure("limit the outgoing socket buffer", errno)
             }
         }
+        let stream = try LocalStream(client)
         DispatchQueue.global(qos: .userInitiated).async(group: stopped) {
-            server.serve(client)
+            server.serve(stream)
         }
     }
 

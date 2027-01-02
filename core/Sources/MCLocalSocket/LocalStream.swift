@@ -29,7 +29,7 @@ package struct LocalStream: Sendable {
 
     /// Validate before touching a filesystem entry. Keep the concrete
     /// address alive only for the bind or connect operation.
-    package static func withSocket<T>(
+    static func withSocket<T>(
         at path: String, _ configure: (FileHandle, UnsafePointer<sockaddr>, socklen_t) throws -> T
     ) throws -> T {
         var address = sockaddr_un()
@@ -51,17 +51,17 @@ package struct LocalStream: Sendable {
         }
     }
 
-    package static func sameUser(_ fd: Int32) -> Bool {
+    static func sameUser(_ fd: Int32) -> Bool {
         var uid = uid_t.max, gid = gid_t.max
         return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid()
     }
 
     private let handle: FileHandle
-    private var fd: Int32 { handle.fileDescriptor }
+    var fd: Int32 { handle.fileDescriptor }
 
     // Darwin may block a stream write even with MSG_DONTWAIT. Waiting
     // belongs in poll so a partial operation never resets its deadline.
-    package init(_ handle: FileHandle) throws {
+    init(_ handle: FileHandle) throws {
         self.handle = handle
         var on: Int32 = 1
         let flags = fcntl(fd, F_GETFL)
@@ -93,7 +93,28 @@ package struct LocalStream: Sendable {
         }
     }
 
+    /// Recheck the sender when a request needs process attribution.
+    /// A client cannot supply either part of this observation.
+    package func peerProcess() -> (audit_token_t, pid_t)? {
+        var token = audit_token_t()
+        var pid: pid_t = 0
+        var tokenSize = socklen_t(MemoryLayout.size(ofValue: token))
+        var pidSize = socklen_t(MemoryLayout.size(ofValue: pid))
+        guard Self.sameUser(fd),
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0,
+              tokenSize == MemoryLayout<audit_token_t>.size,
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidSize) == 0,
+              pidSize == MemoryLayout<pid_t>.size, pid > 1
+        else { return nil }
+        return (token, pid)
+    }
+
+    /// Interrupt concurrent I/O without releasing the descriptor.
     package func disconnect() { shutdown(fd, SHUT_RDWR) }
+
+    /// The sole owner of a one-shot connection closes it after its last
+    /// write. The peer must see EOF even if a work item retains the stream.
+    package consuming func close() throws { try handle.close() }
 
     private func wait(for events: Int32, by deadline: DispatchTime, operation: String) throws {
         var descriptor = pollfd(fd: fd, events: Int16(events), revents: 0)

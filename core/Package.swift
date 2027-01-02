@@ -41,7 +41,7 @@ let desktop: [Target] = [
     contrib("Timer", ["MCWindowModel", "MCNotice"]),
     contrib("Overlay", ["MCWindowModel", "MCLog"]),
     contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
-    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCLocalSocket"]),
+    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCLocalSocket"]),
     contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"]),
     contrib("Launcher", [
         "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
@@ -76,7 +76,7 @@ let desktop: [Target] = [
     checks("Launcher", ["MCWindowModel", "MCAsk", "MCLater", "MCNotice"]),
     checks("Links", ["MCLinkWire"]),
     checks("Menu", ["MCWindowModel", "MCAsk", "MCAwake"]),
-    checks("Query", ["MCWindowModel"]),
+    checks("Query", ["MCWindowModel", "MCLocalSocket"]),
     checks("Search"),
     checks("Timer", ["MCWindowModel"]),
 ]

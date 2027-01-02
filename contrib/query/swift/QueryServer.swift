@@ -1,5 +1,4 @@
 import MCWindowModel
-import MCWindowServer
 import Foundation
 import MCLinkWire
 import MCLocalSocket
@@ -123,29 +122,22 @@ package final class QueryServer: Sendable {
 
     package func start() {
         let clients = DispatchSemaphore(value: 12)
-        LocalListener.listen(path: path, backlog: 8, name: "Query", logger: logger) { client in
+        LocalListener.listen(path: path, backlog: 8, name: "Query", logger: logger) { stream in
             if clients.wait(timeout: .now()) == .success {
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { clients.signal() }
-                    self.serve(client)
+                    self.serve(stream)
                 }
             }
             return true
         }
     }
 
-    func serve(_ client: FileHandle) {
-        defer { try? client.close() }
-        let stream: LocalStream
-        do {
-            stream = try LocalStream(client)
-        } catch {
-            logger.error("Could not configure the query stream. \(error) Closing the connection.")
-            return
-        }
+    func serve(_ stream: LocalStream) {
+        defer { try? stream.close() }
         do {
             guard let line = try stream.firstLine(limit: 64 * 1024, by: .now() + .seconds(1)),
-                  var payload = response(line, fd: client.fileDescriptor) else { return }
+                  var payload = response(line, on: stream) else { return }
             payload.append(0x0A)
             try stream.write(payload, by: .now() + .seconds(1))
         } catch {
@@ -153,11 +145,11 @@ package final class QueryServer: Sendable {
         }
     }
 
-    private func response(_ line: Data, fd: Int32) -> Data? {
+    private func response(_ line: Data, on stream: LocalStream) -> Data? {
         // Only an array can request control. Additional keys on legacy
         // object messages cannot turn a snapshot query into a command.
         if line.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5B {
-            return control.query(line, fd: fd, send: enqueue)
+            return control.query(line, on: stream, send: enqueue)
         }
         switch try? JSONDecoder().decode(Request.self, from: line) {
         case .link(let request):

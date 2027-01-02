@@ -1,6 +1,5 @@
 import Foundation
 import os
-import MCLocalSocket
 
 /// Both IPC endpoints belong to the login user. Check the peer on each
 /// accepted descriptor before either protocol reads a single client byte.
@@ -9,7 +8,7 @@ package final class LocalListener: Sendable {
 
     typealias Failure = LocalStream.Failure
 
-    package init(path: String, backlog: Int32) throws {
+    init(path: String, backlog: Int32) throws {
         handle = try LocalStream.withSocket(at: path) { handle, address, length in
             let directory = (path as NSString).deletingLastPathComponent
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -29,15 +28,11 @@ package final class LocalListener: Sendable {
         }
     }
 
-    package static func sameUser(_ client: Int32) -> Bool {
-        LocalStream.sameUser(client)
-    }
-
     /// One accept loop per endpoint. The brain is served inline. The query
     /// endpoint admits a bounded number of one-shot workers. Returning false
     /// retires the listener when its owner is gone.
     package static func listen(path: String, backlog: Int32, name: String, logger: Logger,
-                               acceptClient: @escaping @Sendable (FileHandle) -> Bool) {
+                               acceptClient: @escaping @Sendable (LocalStream) -> Bool) {
         let listener: LocalListener
         do {
             listener = try LocalListener(path: path, backlog: backlog)
@@ -49,8 +44,10 @@ package final class LocalListener: Sendable {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 while true {
-                    let handle = try listener.accept()
-                    guard acceptClient(handle) else { return }
+                    let stream = try listener.accept { error in
+                        logger.error("Could not configure an accepted \(name) stream. \(error) Closing the connection.")
+                    }
+                    guard acceptClient(stream) else { return }
                 }
             } catch {
                 logger.error("\(name) listener stopped. \(error)")
@@ -58,18 +55,25 @@ package final class LocalListener: Sendable {
         }
     }
 
-    package func accept() throws -> FileHandle {
+    func accept(configure: (FileHandle) throws -> LocalStream = LocalStream.init,
+                onClientFailure: (any Error) -> Void) throws -> LocalStream {
         while true {
             let client = Darwin.accept(handle.fileDescriptor, nil, nil)
             guard client >= 0 else {
                 if errno == EINTR { continue }
                 throw Failure.system("accept a connection on", errno)
             }
-            guard Self.sameUser(client) else {
+            guard LocalStream.sameUser(client) else {
                 close(client)
                 continue
             }
-            return FileHandle(fileDescriptor: client, closeOnDealloc: true)
+            let accepted = FileHandle(fileDescriptor: client, closeOnDealloc: true)
+            do {
+                return try configure(accepted)
+            } catch {
+                try? accepted.close()
+                onClientFailure(error)
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+@testable import MCLocalSocket
 import os
 @testable import MCQuery
 @testable import MCWindowModel
@@ -8,12 +9,12 @@ enum WorkspaceControlChecks {
     private static let request = Data(#"["v1","shift","11","101","1","o8"]"#.utf8)
     private static let reply = #"{"version":1,"ok":true,"state":{}}"#
 
-    private static func sockets() throws -> (caller: FileHandle, server: FileHandle) {
+    private static func sockets() throws -> (caller: FileHandle, server: LocalStream) {
         var ends: [Int32] = [-1, -1]
         let result = socketpair(AF_UNIX, SOCK_STREAM, 0, &ends)
         try #require(result == 0, "Could not create a pair of local test sockets (errno \(errno)).")
         return (FileHandle(fileDescriptor: ends[0], closeOnDealloc: true),
-                FileHandle(fileDescriptor: ends[1], closeOnDealloc: true))
+                try LocalStream(FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)))
     }
 
     private static func failure(_ data: Data) -> String? {
@@ -44,12 +45,15 @@ enum WorkspaceControlChecks {
             Data(#"["v1","status"]"#.utf16.flatMap { [UInt8($0), 0] }),
             request + Data(repeating: 32, count: 4097 - request.count),
         ] {
-            let result = control.query(invalid, fd: pair.server.fileDescriptor) { _ in
+            let result = control.query(invalid, on: pair.server) { _ in
                 Issue.record("Malformed input reached the brain.")
             }
             #expect(failure(result) == "InvalidRequest")
         }
-        let denied = control.query(request, fd: -1) { _ in Issue.record("An unverified peer reached the brain.") }
+        let loose = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        try #require(loose >= 0)
+        let unconnected = try LocalStream(FileHandle(fileDescriptor: loose, closeOnDealloc: true))
+        let denied = control.query(request, on: unconnected) { _ in Issue.record("An unverified peer reached the brain.") }
         #expect(failure(denied) == "UnverifiedPeer")
     }
 
@@ -58,7 +62,7 @@ enum WorkspaceControlChecks {
         defer { try? pair.caller.close() }
         let control = WorkspaceControl()
         var expired: UUID?
-        let late = control.query(request, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) {
+        let late = control.query(request, on: pair.server, timeout: .milliseconds(0)) {
             guard case .workspaceRequest(let id, _, _, _) = $0 else {
                 Issue.record("The core must send a workspace request.")
                 return
@@ -73,7 +77,7 @@ enum WorkspaceControlChecks {
         let status = Data(#"["v1","status"]"#.utf8)
         let stale = #"{"version":1,"ok":false,"error":"StaleWindow","message":"Refresh status."}"#
         for (line, expected) in [(status, reply), (request, stale)] {
-            let data = control.query(line, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) {
+            let data = control.query(line, on: pair.server, timeout: .milliseconds(0)) {
                 guard case .workspaceRequest(let id, _, _, _) = $0 else {
                     Issue.record("Expected a workspace request to reconcile the timed-out shift.")
                     return
@@ -93,7 +97,7 @@ enum WorkspaceControlChecks {
         defer { try? pair.caller.close() }
         let control = WorkspaceControl()
         let line = request + Data(repeating: 32, count: 4096 - request.count)
-        let result = control.query(line, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) { event in
+        let result = control.query(line, on: pair.server, timeout: .milliseconds(0)) { event in
             guard case .workspaceRequest(let id, _, let pids, let args) = event else {
                 Issue.record("The core must send a workspace request.")
                 return
@@ -117,7 +121,7 @@ enum WorkspaceControlChecks {
         // Each nested send holds its parent open. No scheduler timing is needed.
         func call(_ depth: Int) {
             let response = #"{"version":1,"ok":true,"state":{"current":"\#(depth)"}}"#
-            let data = control.query(request, fd: pair.server.fileDescriptor, timeout: .milliseconds(0)) { event in
+            let data = control.query(request, on: pair.server, timeout: .milliseconds(0)) { event in
                 guard depth < 4, case .workspaceRequest(let id, _, _, _) = event else {
                     Issue.record("Only four outstanding requests may reach the brain.")
                     return
@@ -151,6 +155,11 @@ enum WorkspaceControlChecks {
     /// The worker waits for a main-actor reply exactly as the query server does.
     private static func exchange(_ input: String, with query: QueryServer) async throws -> String {
         let pair = try sockets()
+        // Keep the worker's handle alive while checking for EOF. Waiting
+        // for its last reference to be released would deadlock this caller.
+        var wait = timeval(tv_sec: 4, tv_usec: 0)
+        try #require(setsockopt(pair.caller.fileDescriptor, SOL_SOCKET, SO_RCVTIMEO, &wait,
+                               socklen_t(MemoryLayout<timeval>.size)) == 0)
         try pair.caller.write(contentsOf: Data(input.utf8))
         try #require(shutdown(pair.caller.fileDescriptor, SHUT_WR) == 0)
         await withCheckedContinuation { done in
@@ -159,7 +168,9 @@ enum WorkspaceControlChecks {
                 done.resume()
             }
         }
-        return String(decoding: try pair.caller.readToEnd() ?? Data(), as: UTF8.self)
+        return try withExtendedLifetime(pair.server) {
+            String(decoding: try pair.caller.readToEnd() ?? Data(), as: UTF8.self)
+        }
     }
 
     @MainActor @Test static func attributionUsesTheEchoedFrame() async throws {

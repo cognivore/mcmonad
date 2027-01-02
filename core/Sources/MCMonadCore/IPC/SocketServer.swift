@@ -34,9 +34,9 @@ final class SocketServer {
     }
 
     func start() {
-        LocalListener.listen(path: path, backlog: 1, name: "Socket", logger: logger) { [weak self] handle in
+        LocalListener.listen(path: path, backlog: 1, name: "Socket", logger: logger) { [weak self] stream in
             guard let self else { return false }
-            self.serve(handle)
+            self.serve(stream)
             return true
         }
     }
@@ -44,25 +44,24 @@ final class SocketServer {
     /// The accept worker serves one client at a time. Hand off one command
     /// at a time, too: order is the order on the wire, and a busy main actor
     /// applies backpressure to the reader instead of accumulating Tasks.
-    nonisolated func serve(_ handle: FileHandle) {
+    nonisolated func serve(_ stream: LocalStream) {
         dispatchPrecondition(condition: .notOnQueue(.main))
-        do {
-            let stream = try LocalStream(handle)
-            let connection = SocketWriter(stream)
-            logger.info("Client connected")
+        let connection = SocketWriter(stream)
+        logger.info("Client connected")
+        DispatchQueue.main.sync {
+            client = connection
+            Self.$origin.withValue(connection.identity) { onClientConnected?() }
+        }
+        defer {
             DispatchQueue.main.sync {
-                client = connection
-                Self.$origin.withValue(connection.identity) { onClientConnected?() }
+                client = nil
+                onClientDisconnected?()
             }
-            defer {
-                DispatchQueue.main.sync {
-                    client = nil
-                    onClientDisconnected?()
-                }
-                connection.finish()
-                logger.info("Client disconnected, waiting for reconnection")
-            }
-            let decoder = JSONDecoder()
+            connection.finish()
+            logger.info("Client disconnected, waiting for reconnection")
+        }
+        let decoder = JSONDecoder()
+        do {
             try stream.readLines(limit: Self.maxLineBytes) { line in
                 guard !line.isEmpty else { return true }
                 // A decoder error can include raw window titles.

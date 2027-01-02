@@ -306,11 +306,11 @@
     "query": {
       "flake": false,
       "locked": {
-        "lastModified": 1798868234,
-        "narHash": "sha256-P4HM22M7IBBvutApJVqjpTbeIF7bLgrbmPu4h7bus0k=",
+        "lastModified": 1798872045,
+        "narHash": "sha256-Jia2rRW7Px7wAGK8nd1EI68/dTOjXtx2E2l3qK+t2YM=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-query",
-        "rev": "1dd856a62184871e1fe5c4fc4840b7f509c99248",
+        "rev": "f51c6dc82787da77e558cf521d85c76d1675581b",
         "type": "github"
       },
       "original": {

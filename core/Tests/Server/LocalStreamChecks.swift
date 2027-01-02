@@ -1,6 +1,5 @@
 import Foundation
-import MCLocalSocket
-@testable import MCWindowServer
+@testable import MCLocalSocket
 import Testing
 
 enum LocalStreamChecks {
@@ -27,9 +26,8 @@ enum LocalStreamChecks {
             _ = try LocalStream(connectingTo: path, by: .now())
         }
         let client = try LocalStream(connectingTo: path, by: deadline)
-        let accepted = try listener.accept()
-        let server = try LocalStream(accepted)
-        let fd = accepted.fileDescriptor
+        let server = try listener.accept { Issue.record($0) }
+        let fd = server.fd
         #expect(fcntl(fd, F_GETFL) & O_NONBLOCK != 0)
         #expect(fcntl(fd, F_GETFD) & FD_CLOEXEC != 0)
         var on: Int32 = 0

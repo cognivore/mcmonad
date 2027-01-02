@@ -1,41 +1,71 @@
 //! Stage replacements beside their destinations. Each directory changes
 //! atomically. A failure in the second replacement or final check reverses
 //! the completed replacements in the opposite order.
-use super::{Failure, Result, Step, APPS};
+use super::{build_id::no_follow, identify, Failure, Result, Step, APPS};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io;
-use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
-// Darwin's RENAME_SWAP and RENAME_EXCL are their own inverses when
-// the source and destination are reversed.
-#[derive(Clone, Copy)]
-pub(super) enum Rename {
-    Swap = 2,
-    Exclusive = 4,
+// Hold each directory through rollback so its inode cannot be reused.
+fn pin(path: &Path) -> Result<File> {
+    no_follow()
+        .read(true)
+        .open(path)
+        .step("pin the application directory")
 }
 
-pub(super) fn destination(path: &Path) -> Result<Rename> {
+pub(super) fn destination(path: &Path) -> Result<Option<File>> {
     match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => Ok(Rename::Swap),
+        Ok(m) if m.is_dir() => {
+            let previous = pin(path)?;
+            identify(path)?;
+            Ok(Some(previous))
+        }
         Ok(_) => Err(Failure::Invalid(
             "Expected a real application directory. Move the conflicting file or symlink aside.",
         )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Rename::Exclusive),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Failure::Io("inspect the installed application", e)),
     }
+}
+
+// Cooperating writers hold the Applications lock. Detect replacements between
+// steps, including a moved backup, but stat and rename are separate syscalls.
+fn require_same_directory(path: &Path, pinned: &File) -> io::Result<()> {
+    let expected = pinned.metadata()?;
+    let actual = path.symlink_metadata()?;
+    if !actual.is_dir() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::Error::other(
+            "An application directory changed during installation. Leaving the replacement in place.",
+        ));
+    }
+    Ok(())
 }
 
 unsafe extern "C" {
     fn renamex_np(from: *const i8, to: *const i8, flags: u32) -> i32;
 }
 
-fn rename(from: &Path, to: &Path, mode: Rename) -> io::Result<()> {
+// In both directions the new app moves from source to destination. An
+// existing app moves the other way, or the destination must still be absent.
+fn rename(from: &Path, to: &Path, new: &File, previous: Option<&File>) -> io::Result<()> {
+    const RENAME_SWAP: u32 = 2;
+    const RENAME_EXCL: u32 = 4;
+    require_same_directory(from, new)?;
+    let flags = match previous {
+        Some(old) => {
+            require_same_directory(to, old)?;
+            RENAME_SWAP
+        }
+        None => RENAME_EXCL,
+    };
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both path buffers are NUL-terminated and live across the syscall.
-    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), mode as u32) } == 0 {
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -46,9 +76,11 @@ fn rename(from: &Path, to: &Path, mode: Rename) -> io::Result<()> {
 fn publish(stage: &Path, target: &Path, name: &str) -> Result<impl FnOnce() -> io::Result<()>> {
     let staged = stage.join(name);
     let installed = target.join(name);
-    let mode = destination(&installed)?;
-    rename(&staged, &installed, mode).step("put the signed application in place")?;
-    Ok(move || rename(&installed, &staged, mode))
+    let new = pin(&staged)?;
+    let previous = destination(&installed)?;
+    rename(&staged, &installed, &new, previous.as_ref())
+        .step("put the signed application in place")?;
+    Ok(move || rename(&installed, &staged, &new, previous.as_ref()))
 }
 
 #[derive(Debug, Eq, PartialEq)]

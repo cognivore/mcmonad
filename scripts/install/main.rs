@@ -26,11 +26,11 @@ fn run(op: &'static str, cmd: &mut Command) -> Result {
     Ok(())
 }
 
-fn identify(app: &Path, name: &str) -> Result {
-    let expected = if name == APP {
-        "com.mcmonad.app"
-    } else {
-        "com.mcmonad.core"
+fn identify(app: &Path) -> Result {
+    let expected = match app.file_name().and_then(|name| name.to_str()) {
+        Some(APP) => "com.mcmonad.app",
+        Some(CORE) => "com.mcmonad.core",
+        _ => return Err(Failure::Invalid("Unexpected McMonad application name.")),
     };
     let id = Command::new("/usr/bin/plutil")
         .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
@@ -110,7 +110,7 @@ fn verify_signatures(dir: &Path, signing: Signing) -> Result {
 
 fn verify(dir: &Path, signing: Signing) -> Result {
     for name in APPS {
-        identify(&dir.join(name), name)?;
+        identify(&dir.join(name))?;
     }
     build(dir)?;
     verify_signatures(dir, signing)
@@ -175,10 +175,8 @@ fn recompile(home: &Path, apps: &Path, policy: Policy) -> Result {
 fn reusable(apps: &Path, expected: Option<BuildId>, signing: Signing) -> Result<bool> {
     let mut complete = true;
     for name in APPS {
-        let app = apps.join(name);
-        match pair::destination(&app)? {
-            pair::Rename::Swap => identify(&app, name)?,
-            pair::Rename::Exclusive => complete = false,
+        if pair::destination(&apps.join(name))?.is_none() {
+            complete = false;
         }
     }
     if !complete || expected.is_none() {
@@ -264,7 +262,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("McMonad activation stopped. {e}");
             if !matches!(e, Failure::Rollback(..)) {
-                eprintln!("The previous apps are in place if installed. Check the signing keychain and configuration before trying again.");
+                eprintln!("No new pair was installed. Check the current applications, signing identity and configuration before retrying.");
             }
             ExitCode::FAILURE
         }

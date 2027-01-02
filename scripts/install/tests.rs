@@ -1,7 +1,7 @@
 use super::*;
-use std::{fs, io};
 use std::os::unix::fs::symlink;
 use std::sync::Mutex;
+use std::{fs, io};
 
 fn install(
     dir: &Path,
@@ -73,11 +73,18 @@ fn isolated(body: impl FnOnce(&Path)) {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn write_app(app: &Path, id: &str, version: &str) {
+    fs::create_dir_all(app.join("Contents")).unwrap();
+    let plist = format!(
+        r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"#
+    );
+    fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    fs::write(app.join("version"), version).unwrap();
+}
+
 fn write_pair(dir: &Path, version: &str) {
-    for name in APPS {
-        fs::create_dir(dir.join(name)).unwrap();
-        fs::write(dir.join(name).join("version"), version).unwrap();
-    }
+    write_app(&dir.join(APP), "com.mcmonad.app", version);
+    write_app(&dir.join(CORE), "com.mcmonad.core", version);
 }
 
 fn previous(dir: &Path) {
@@ -150,11 +157,10 @@ fn failed_preparation_and_compilation_preserve_both_old_apps() {
 
 #[test]
 fn each_directory_reverses_the_operation_that_installed_it() {
-    for existing in APPS {
+    for (existing, id) in [(APP, "com.mcmonad.app"), (CORE, "com.mcmonad.core")] {
         isolated(|dir| {
             let old = dir.join(existing);
-            fs::create_dir(&old).unwrap();
-            fs::write(old.join("version"), "old").unwrap();
+            write_app(&old, id, "old");
             let result = install(
                 dir,
                 |stage| {
@@ -205,8 +211,7 @@ fn a_conflicting_core_is_rejected_before_and_after_staging() {
 #[test]
 fn failed_second_swap_reverses_the_first_without_touching_a_link() {
     isolated(|dir| {
-        fs::create_dir(dir.join(APP)).unwrap();
-        fs::write(dir.join(APP).join("version"), "old").unwrap();
+        write_app(&dir.join(APP), "com.mcmonad.app", "old");
         symlink(dir.join(APP), dir.join(CORE)).unwrap();
         let change = install(
             dir,
@@ -220,6 +225,97 @@ fn failed_second_swap_reverses_the_first_without_touching_a_link() {
         assert!(dir.join(CORE).is_symlink());
         previous(dir);
     })
+}
+
+#[test]
+fn replacing_a_destination_while_staging_preserves_the_unrelated_app() {
+    isolated(|dir| {
+        write_pair(dir, "old");
+        let change = pair::install(
+            dir,
+            || reusable(dir, None, Signing::Original),
+            |stage| {
+                write_pair(stage, "new");
+                fs::rename(dir.join(CORE), dir.join("moved")).unwrap();
+                write_app(&dir.join(CORE), "org.example.other", "unrelated");
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert!(matches!(change, Err(Failure::Invalid(why))
+            if why.contains("wrong bundle identifier")));
+        assert_eq!(fs::read(dir.join(APP).join("version")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(dir.join(CORE).join("version")).unwrap(),
+            b"unrelated"
+        );
+        assert_eq!(fs::read(dir.join("moved/version")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    });
+}
+
+#[test]
+fn rollback_preserves_an_unrelated_replacement_and_reports_the_old_copy() {
+    isolated(|dir| {
+        write_pair(dir, "old");
+        let change = install(
+            dir,
+            |stage| {
+                write_pair(stage, "new");
+                Ok(())
+            },
+            || {
+                fs::rename(dir.join(APP), dir.join("moved")).unwrap();
+                write_app(&dir.join(APP), "org.example.other", "unrelated");
+                Err(Failure::Invalid("Compilation failed"))
+            },
+        );
+        let Err(Failure::Rollback(primary, stage, errors)) = change else {
+            panic!("Rollback should preserve the new owner and the displaced original")
+        };
+        assert!(matches!(*primary, Failure::Invalid("Compilation failed")));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            fs::read(dir.join(APP).join("version")).unwrap(),
+            b"unrelated"
+        );
+        assert_eq!(fs::read(dir.join(CORE).join("version")).unwrap(), b"old");
+        assert_eq!(fs::read(stage.join(APP).join("version")).unwrap(), b"old");
+    });
+}
+
+#[test]
+fn rollback_preserves_a_replaced_backup_and_the_published_app() {
+    isolated(|dir| {
+        write_pair(dir, "old");
+        let stage = std::cell::OnceCell::new();
+        let change = install(
+            dir,
+            |path| {
+                stage.set(path.to_owned()).unwrap();
+                write_pair(path, "new");
+                Ok(())
+            },
+            || {
+                let backup = stage.get().unwrap().join(CORE);
+                fs::rename(&backup, dir.join("old-core")).unwrap();
+                write_app(&backup, "com.mcmonad.core", "different copy");
+                Err(Failure::Invalid("Compilation failed"))
+            },
+        );
+        let Err(Failure::Rollback(primary, path, errors)) = change else {
+            panic!("Rollback should preserve a replaced backup instead of installing it")
+        };
+        assert!(matches!(*primary, Failure::Invalid("Compilation failed")));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            fs::read(path.join(CORE).join("version")).unwrap(),
+            b"different copy"
+        );
+        assert_eq!(fs::read(dir.join(APP).join("version")).unwrap(), b"old");
+        assert_eq!(fs::read(dir.join(CORE).join("version")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("old-core/version")).unwrap(), b"old");
+    });
 }
 
 #[test]

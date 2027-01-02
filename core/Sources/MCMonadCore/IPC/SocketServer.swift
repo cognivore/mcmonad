@@ -10,6 +10,7 @@ final class SocketServer {
     let path: String
     var onCommand: (@MainActor (IPCCommand) -> Void)?
     var onClientConnected: (@MainActor () -> Void)?
+    var onClientDisconnected: (@MainActor () -> Void)?
 
     private let encoder = JSONEncoder()
     private var client: SocketWriter?
@@ -18,6 +19,14 @@ final class SocketServer {
     /// across a suspension for an AX retry. They do not retain the socket.
     /// Independent notifications go to whichever client is connected now.
     @TaskLocal private static var origin: SocketWriter.Identity?
+
+    private var destination: SocketWriter? {
+        guard let client, Self.origin == nil || Self.origin === client.identity else { return nil }
+        return client
+    }
+
+    /// Check before resuming the command's effects, not only its reply.
+    var isCurrent: Bool { destination?.isOpen == true }
 
     init(path: String? = nil) {
         let configDir = NSHomeDirectory() + "/.config/mcmonad"
@@ -46,7 +55,10 @@ final class SocketServer {
                 Self.$origin.withValue(connection.identity) { onClientConnected?() }
             }
             defer {
-                DispatchQueue.main.sync { client = nil }
+                DispatchQueue.main.sync {
+                    client = nil
+                    onClientDisconnected?()
+                }
                 connection.finish()
                 logger.info("Client disconnected, waiting for reconnection")
             }
@@ -80,7 +92,7 @@ final class SocketServer {
     }
 
     func sendRaw(_ data: Data) {
-        guard let client, Self.origin == nil || Self.origin === client.identity else { return }
+        guard let client = destination else { return }
         var payload = data
         payload.append(0x0A) // newline
         client.enqueue(payload)

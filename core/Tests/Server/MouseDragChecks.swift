@@ -130,6 +130,45 @@ final class MouseDragChecks {
         #expect(signals == 3)
     }
 
+    @Test func aNewDownRetiresAMissedReleaseForTheSameButton() {
+        for (down, moved, up) in [
+            (CGEventType.leftMouseDown, CGEventType.leftMouseDragged, CGEventType.leftMouseUp),
+            (.rightMouseDown, .rightMouseDragged, .rightMouseUp)
+        ] {
+            underPointer = WindowTarget(observed: (7, 41))
+            #expect(send(down, initial.origin, option: true))
+            #expect(!send(down))
+            #expect(!send(moved))
+            #expect(!send(up))
+            #expect(send(down, initial.origin, option: true))
+            underPointer = nil
+            #expect(!send(down, option: true))
+            #expect(!send(moved))
+            #expect(!send(up))
+        }
+        #expect(writes.isEmpty)
+    }
+
+    @Test func retiringTheGrabbedOwnerStopsFurtherWrites() {
+        #expect(send(.leftMouseDown, initial.origin, option: true))
+        handler.retired(7, pid: 40)
+        handler.retired(8, pid: 41)
+        #expect(send(.leftMouseDragged, initial.origin))
+        handler.retired(7, pid: 41)
+        #expect(!send(.leftMouseDragged))
+        #expect(!send(.leftMouseUp))
+        #expect(writes == [initial])
+    }
+
+    @Test func aDifferentButtonCannotCancelTheOngoingGesture() {
+        #expect(send(.leftMouseDown, initial.origin, option: true))
+        #expect(!send(.rightMouseDown))
+        #expect(!send(.rightMouseUp))
+        #expect(send(.leftMouseDragged, initial.origin))
+        #expect(send(.leftMouseUp))
+        #expect(writes == [initial])
+    }
+
     @Test func disabledTapCancelsAnInProgressGesture() {
         let tap = MouseTap(.drag(handler))
         for reason: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {

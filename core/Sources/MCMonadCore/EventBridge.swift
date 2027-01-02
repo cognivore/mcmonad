@@ -3,39 +3,58 @@ import AppKit
 import MCLog
 import MCWindowModel
 
-/// Bridges SkyLight events to the socket server.
-@MainActor
-final class EventBridge {
-    let socketServer: SocketServer
-    let focusTracker: AXFocusTracker
-    let displayManager: DisplayManager
-    private let isFocusEcho: (pid_t) -> Bool
-    var onRetire: ((UInt32, pid_t) -> Void)?
-    private var managed = ManagedWindows()
-    private var verificationFailure: SkyLightQuery.Failure?
-
-    private var admission = WindowAdmission()
-    private var settling: [UInt32: pid_t] = [:]
-
-    init(socketServer: SocketServer, focusTracker: AXFocusTracker, displayManager: DisplayManager,
-         isFocusEcho: @escaping (pid_t) -> Bool) {
-        self.isFocusEcho = isFocusEcho
-        self.socketServer = socketServer
-        self.focusTracker = focusTracker
-        self.displayManager = displayManager
+extension WindowServer {
+    /// A restart must also recover readable windows already known to
+    /// the brain, including those without a close button. Only live
+    /// discovery applies the new-window filters and settling delay.
+    func executeQueryWindows() {
+        Task { @MainActor in
+            let attempts = 4
+            for attempt in 1...attempts {
+                guard socketServer.isCurrent else { return }
+                let own = getpid()
+                let snapshots = SkyLightQuery.queryAllVisibleWindows().filter { $0.pid != own }
+                let windows = snapshots.compactMap { AXWindowService.info(windowId: $0.windowId, pid: $0.pid) }
+                let retry = windows.isEmpty && attempt < attempts
+                let verdict = retry ? "retry" : (windows.isEmpty ? "empty" : "ok")
+                logStderr("ENUM: attempt=\(attempt) skylight=\(snapshots.count) "
+                      + "ax-ok=\(windows.count) ax-fail=\(snapshots.count - windows.count) result=\(verdict)\n")
+                if !retry {
+                    // Enrol before the reply can trigger focus commands.
+                    for info in windows { setOwner(info.pid, for: info.windowId) }
+                    socketServer.send(.queryWindowsResponse(windows: windows))
+                    return
+                }
+                // A sleeping display can transiently report no windows.
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+        }
     }
 
-    /// A brain-only restart can enumerate a new owner for a reused ID.
-    func bootstrapExistingWindow(windowId: UInt32, pid: pid_t) {
-        setOwner(pid, for: windowId)
+    enum Activation: String { case workspace = "nsWorkspaceActivation", skyLight = "skylightBridge" }
+
+    func activated(_ pid: pid_t, via source: Activation) {
+        // Reporting our own panel would trigger focus repair and close it.
+        guard pid != getpid() else { return }
+        if source == .workspace { desktop?.noteFocus() }
+        guard desktop?.isFocusEcho(of: pid) != true else { return }
+        FocusLog.emit(source: .emitFrontAppChanged, pid: pid, extra: "via=\(source.rawValue)")
+        socketServer.send(.frontAppChanged(pid: pid))
     }
 
     private func setOwner(_ owner: pid_t?, for id: UInt32) {
         admission.forget(id)
-        settling[id] = nil
         if managed[id] != owner {
             TitleHash.invalidate(windowId: id)
-            if let old = managed[id] { onRetire?(id, old) }
+            if let old = managed[id] {
+                parking.retired(id, pid: old)
+                drag.retired(id, pid: old)
+            }
+            if owner != nil {
+                do { try SkyLight.shared.subscribe(to: id) }
+                catch { logStderr("ADOPT: wid=\(id) cannot subscribe. Relying on periodic checks. \(error)\n") }
+            }
         }
         for action in managed.setOwner(owner, for: id) {
             switch action {
@@ -71,65 +90,44 @@ final class EventBridge {
         verificationFailure = failure
     }
 
-    /// What is known of a window that is reported destroyed.
-    private enum DestroyVerdict {
-        case gone, unavailable
-        /// Its owning app still lists it.
-        case stillListed
-        /// It left one Space and is on another.
-        case movedSpace
-    }
-
-    // Leaving a Space can mean a switch to native fullscreen. Otherwise AX
-    // can already have stopped listing a window SkyLight still knows about.
-    private func verdict(destroyed windowId: UInt32, left: UInt64?) -> DestroyVerdict {
-        switch SkyLightQuery.observe(windowId) {
-        case .unavailable: return .unavailable
-        case .gone: return .gone
-        case .present(let snapshot):
-            if let old = managed[windowId], old != snapshot.pid { return .gone }
+    /// Leaving a Space can be part of a fullscreen switch. A failed
+    /// lookup never proves destruction. When a window is really gone
+    /// tell the brain even if only its saved layout remembers the ID.
+    private func handleDestroyed(_ id: UInt32, left: UInt64?, event: String) {
+        switch SkyLightQuery.observe(id) {
+        case .unavailable: return
+        case .gone: break
+        case .present(let snap):
+            if let old = managed[id], old != snap.pid { break }
+            let spaces = SkyLight.shared.spaces(of: id)
+            if let left, spaces.contains(where: { $0 != left }) {
+                logStderr("RECONCILE: ignore \(event) wid=\(id) reason=moved-space\n")
+                return
+            }
+            guard let pid = managed[id] else { break }
+            if AXWindowService.findAXWindow(windowId: id, pid: pid) != nil {
+                logStderr("RECONCILE: ignore \(event) wid=\(id) reason=still-exists\n")
+                return
+            }
+            logStderr("RECONCILE: destroyed wid=\(id) pid=\(pid) still exists, not listed "
+                + "left=\(left.map(String.init) ?? "-") spaces=\(spaces)\n")
         }
-        let spaces = SkyLight.shared.spaces(of: windowId)
-        if let left, spaces.contains(where: { $0 != left }) { return .movedSpace }
-        guard let pid = managed[windowId] else { return .gone }
-        if AXWindowService.findAXWindow(windowId: windowId, pid: pid) != nil { return .stillListed }
-        // Retracted on the app's word alone. If the reconcile sweep adopts
-        // it again, this is the line that says what it looked like.
-        logStderr("RECONCILE: destroyed wid=\(windowId) pid=\(pid) still exists, not listed "
-            + "left=\(left.map(String.init) ?? "-") spaces=\(spaces)\n")
-        return .gone
+        retire(id)
     }
 
-    /// A window was reported destroyed: retract it from the brain unless
-    /// it is not. (Also one that is not managed here: the brain may be
-    /// holding its place from before a restart.)
-    private func handleDestroyed(_ windowId: UInt32, left: UInt64?, event: String) {
-        switch verdict(destroyed: windowId, left: left) {
-        case .unavailable:
-            // A failed lookup cannot establish destruction. Retry on the next sweep.
-            break
-        case .stillListed:
-            logStderr("RECONCILE: ignore \(event) wid=\(windowId) reason=still-exists\n")
-        case .movedSpace:
-            logStderr("RECONCILE: ignore \(event) wid=\(windowId) reason=moved-space\n")
-        case .gone:
-            setOwner(nil, for: windowId)
-            socketServer.send(.windowDestroyed(windowId: windowId))
+    private func retire(_ id: UInt32, reason: ManagedWindows.Retirement? = nil) {
+        if let reason, let pid = managed[id] {
+            logStderr("RECONCILE: retire wid=\(id) pid=\(pid) reason=\(reason.rawValue)\n")
         }
-    }
-
-    private func retire(_ wid: UInt32, reason: ManagedWindows.Retirement) {
-        guard let pid = managed[wid] else { return }
-        setOwner(nil, for: wid)
-        socketServer.send(.windowDestroyed(windowId: wid))
-        logStderr("RECONCILE: retire wid=\(wid) pid=\(pid) reason=\(reason.rawValue)\n")
+        setOwner(nil, for: id)
+        socketServer.send(.windowDestroyed(windowId: id))
     }
 
     private func adoptOrphanWindows() {
         let ownPid = getpid()
         for snap in SkyLightQuery.queryAllVisibleWindows() {
             guard snap.pid != ownPid else { continue }
-            guard managed[snap.windowId] == nil, settling[snap.windowId] != snap.pid else { continue }
+            guard managed[snap.windowId] == nil, !admission.settling(snap) else { continue }
             guard admission.due(snap) else { continue }
             adoptWindow(snap, found: .bySweep)
         }
@@ -148,8 +146,8 @@ final class EventBridge {
                 logStderr("ADOPT: defer wid=\(snap.windowId) pid=\(snap.pid) reason=\(reason.rawValue) retrySweeps=\(sweeps)\n")
             }
             return
-        case .reread:
-            readAgain(snap, found: found, reads: reads)
+        case .reread(let ticket):
+            readAgain(ticket, found: found, reads: reads)
             return
         case .accept(let window):
             info = window
@@ -161,11 +159,6 @@ final class EventBridge {
                 + "fullscreen=\(info.hasFullscreenButton)\n"
         )
 
-        do {
-            try SkyLight.shared.subscribe(to: snap.windowId)
-        } catch {
-            logStderr("ADOPT: wid=\(snap.windowId) cannot subscribe. Relying on periodic checks. \(error)\n")
-        }
         setOwner(snap.pid, for: snap.windowId)
         socketServer.send(.windowCreated(info))
         if case .bySweep = found {
@@ -180,19 +173,12 @@ final class EventBridge {
 
     /// Read a window that has just appeared once more in a moment. A window
     /// that goes away meanwhile was never reported, and is not.
-    private func readAgain(_ previous: WindowSnapshot, found: Found, reads: Int) {
-        let id = previous.windowId
-        settling[id] = previous.pid
+    private func readAgain(_ ticket: WindowAdmission.Ticket, found: Found, reads: Int) {
         Task { @MainActor in
-            do { try await Task.sleep(nanoseconds: windowRereadNanoseconds) }
-            catch {
-                if settling[id] == previous.pid { settling[id] = nil }
-                return
-            }
-            guard settling[id] == previous.pid else { return }
-            settling[id] = nil
-            guard managed[id] == nil, let snap = SkyLightQuery.queryWindow(id) else { return }
-            adoptWindow(snap, found: found, reads: snap.pid == previous.pid ? reads + 1 : 1)
+            try? await Task.sleep(nanoseconds: windowRereadNanoseconds)
+            guard admission.take(ticket), !Task.isCancelled,
+                  let snap = SkyLightQuery.queryWindow(ticket.id) else { return }
+            adoptWindow(snap, found: found, reads: snap.pid == ticket.pid ? reads + 1 : 1)
         }
     }
 
@@ -200,7 +186,7 @@ final class EventBridge {
         switch event {
         case .created(let windowId, _):
             guard let snap = SkyLightQuery.queryWindow(windowId),
-                  settling[windowId] != snap.pid, managed[windowId] != snap.pid else { break }
+                  !admission.settling(snap), managed[windowId] != snap.pid else { break }
             if managed[windowId] != nil { retire(windowId, reason: .replaced) }
             adoptWindow(snap, found: .appearing)
 
@@ -220,28 +206,18 @@ final class EventBridge {
         case .frameChanged(let windowId):
             if let bounds = SkyLight.shared.getWindowBounds(windowId) {
                 FrameLog.emit(source: .observed, windowId: windowId, rect: bounds,
-                              tHash: TitleHash.hash(windowId: windowId))
+                              tHash: TitleHash.hash(windowId: windowId, pid: managed[windowId]))
                 socketServer.send(.windowFrameChanged(windowId: windowId, frame: bounds))
             } else {
                 FrameLog.emit(source: .observed, windowId: windowId,
-                              tHash: TitleHash.hash(windowId: windowId),
+                              tHash: TitleHash.hash(windowId: windowId, pid: managed[windowId]),
                               result: "no-bounds")
             }
 
         case .frontAppChanged(let pid):
             // Validate managed windows — catch closes that SkyLight missed
             validateWindows(during: .activation)
-            // Never report our OWN activation. mcmonad-core has no managed
-            // windows, so the brain can't act on it usefully — and worse,
-            // when the window-search panel takes key focus the core becomes
-            // frontmost, the Haskell FocusIntent sees a divergence from the
-            // window it last focused, and re-issues FocusWindow to push
-            // focus back to that window. That steals key from the panel and
-            // dismisses it ("blink then disappear"). Suppress at the source.
-            guard pid != getpid(), !isFocusEcho(pid) else { break }
-            FocusLog.emit(source: .emitFrontAppChanged, pid: pid,
-                          extra: "via=skylightBridge")
-            socketServer.send(.frontAppChanged(pid: pid))
+            activated(pid, via: .skyLight)
 
         case .titleChanged(let windowId):
             TitleHash.invalidate(windowId: windowId)

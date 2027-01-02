@@ -43,6 +43,12 @@ final class SpaceReveal {
 
     /// A later request replaces one still waiting for its first turn or
     /// for the animation. Only the current request can hide the anchor.
+    func cancel() {
+        going?.cancel()
+        going = nil
+        anchor?.orderOut(nil)
+    }
+
     func reveal(_ window: WindowTarget?) {
         going?.cancel()
         going = Task { @MainActor in

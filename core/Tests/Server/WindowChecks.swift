@@ -90,7 +90,7 @@ enum WindowChecks {
     // MARK: Parking geometry
 
     @Test @MainActor static func parkedWindowsGetATwoSecondWatch() {
-        let end = CommandExecutor.parkWatchDelays.reduce(Duration.zero, +)
+        let end = WindowServer.parkWatchDelays.reduce(Duration.zero, +)
         #expect(end == .seconds(2), "A silent return after 1.5 seconds needs a final observation.")
     }
 

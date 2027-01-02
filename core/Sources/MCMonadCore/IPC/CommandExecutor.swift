@@ -5,34 +5,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-@MainActor
-final class CommandExecutor {
-    let hotkeyManager: HotkeyManager
-    let displayManager: DisplayManager
-    let socketServer: SocketServer
-    private let desktop: (any Desktop)?
-
-    /// Callback invoked with the list of windows produced by
-    /// 'executeQueryWindows'. The owner uses it to enrol existing
-    /// windows in subsystems that ordinarily only fire on
-    /// SkyLight-observed creation (notably AXFocusTracker). Set
-    /// from Main once the EventBridge that handles it is built.
-    var onExistingWindowsEnumerated: (([WindowInfo]) -> Void)?
-
-    private let spaceReveal = SpaceReveal()
-
-    init(
-        hotkeyManager: HotkeyManager,
-        displayManager: DisplayManager,
-        socketServer: SocketServer,
-        desktop: (any Desktop)?
-    ) {
-        self.hotkeyManager = hotkeyManager
-        self.displayManager = displayManager
-        self.socketServer = socketServer
-        self.desktop = desktop
-    }
-
+extension WindowServer {
     func execute(_ command: IPCCommand) {
         switch command {
         case .setFrames(let frames):
@@ -43,9 +16,9 @@ final class CommandExecutor {
         case .queryWindows:
             executeQueryWindows()
         case .queryScreens:
-            executeQueryScreens()
+            socketServer.send(.queryScreensResponse(screens: displayManager.currentScreens()))
         case .registerHotkeys(let hotkeys):
-            executeRegisterHotkeys(hotkeys)
+            hotkeyManager.register(hotkeys)
         case .closeWindow(let target):
             _ = AXWindowService.closeWindow(windowId: target.windowId, pid: target.pid)
         case .reveal(let window):
@@ -169,7 +142,7 @@ final class CommandExecutor {
                               tHash: rect == nil ? nil : TitleHash.hash(windowId: a.windowId, pid: a.pid),
                               result: result, extra: "want=\(FrameLog.formatRect(a.frame)) graceMs=500")
             }
-            guard parking.isWatching(watch) else { return report("superseded") }
+            guard socketServer.isCurrent, parking.isWatching(watch) else { return report("superseded") }
             guard let actual = SkyLightQuery.queryWindow(a.windowId) else { return report("no-bounds") }
             guard let event = a.reverify(actual) else { return report("different-window") }
             guard !SkyLight.shared.spaceInfos(of: a.windowId).contains(where: \.isFullscreen)
@@ -182,80 +155,6 @@ final class CommandExecutor {
     private func logFocus(_ target: WindowTarget, extra: String? = nil) {
         FocusLog.emit(source: .cmdFocusWindow, windowId: target.windowId, pid: target.pid,
                       tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid), extra: extra)
-    }
-
-    /// Re-enumerations granted to a `query-windows` whose answer would
-    /// be "no readable window at all", and the pause between them.
-    ///
-    /// The brain restores its saved layout against this one answer. On
-    /// 2026-08-28 a daemon restarted while the display was asleep
-    /// answered it with zero windows — the reconcile sweep found all 21
-    /// two seconds later — and the brain (then) took the empty answer
-    /// as proof that every saved window had died. The brain no longer
-    /// draws that conclusion (it holds unconfirmed windows pending), but
-    /// an answer that is empty while the desktop is not costs it a
-    /// window-by-window rebuild over the following seconds, so a
-    /// degenerate enumeration is retried a few times before it is sent.
-    /// A genuinely empty desktop pays at most the full retry budget,
-    /// once, at startup. Every attempt is logged as an `ENUM:` line so
-    /// the next empty answer can be read off the log.
-    private static let emptyEnumerationRetries = 3
-    private static let emptyEnumerationRetryInterval: UInt64 = 250_000_000
-
-    /// Everything SkyLight lists as a visible top-level window that AX
-    /// can read, minus our own panels (the same exclusion the reconcile
-    /// sweep applies). The SkyLight count comes back alongside so the
-    /// caller can tell "the desktop is empty" from "AX answered for
-    /// nothing".
-    private func enumerateManageableWindows() -> (seen: Int, infos: [WindowInfo]) {
-        let ownPid = getpid()
-        let snapshots = SkyLightQuery.queryAllVisibleWindows()
-            .filter { $0.pid != ownPid }
-        var windowInfos: [WindowInfo] = []
-        for snap in snapshots {
-            if let info = AXWindowService.info(windowId: snap.windowId, pid: snap.pid) {
-                windowInfos.append(info)
-            }
-            // If AX can't read the window, skip it — don't fabricate data
-        }
-        return (snapshots.count, windowInfos)
-    }
-
-    private func executeQueryWindows() {
-        Task { @MainActor in
-            var attempt = 0
-            while true {
-                attempt += 1
-                let (seen, windowInfos) = enumerateManageableWindows()
-                let retry = windowInfos.isEmpty
-                    && attempt <= Self.emptyEnumerationRetries
-                let verdict = retry ? "retry" : (windowInfos.isEmpty ? "empty" : "ok")
-                logStderr("ENUM: attempt=\(attempt) skylight=\(seen) "
-                      + "ax-ok=\(windowInfos.count) ax-fail=\(seen - windowInfos.count) "
-                      + "result=\(verdict)\n")
-                if retry {
-                    try? await Task.sleep(nanoseconds: Self.emptyEnumerationRetryInterval)
-                    continue
-                }
-
-                // Notify the owner BEFORE sending the response so the
-                // EventBridge can register these windows (and start AX
-                // focus tracking for their pids) by the time Haskell starts
-                // emitting commands that depend on focus events.
-                onExistingWindowsEnumerated?(windowInfos)
-
-                socketServer.send(.queryWindowsResponse(windows: windowInfos))
-                return
-            }
-        }
-    }
-
-    private func executeQueryScreens() {
-        socketServer.send(.queryScreensResponse(screens: displayManager.currentScreens()))
-    }
-
-    private func executeRegisterHotkeys(_ hotkeys: [HotkeySpec]) {
-        hotkeyManager.register(hotkeys)
     }
 
     /// Answer a `query-focused-window` by reporting the window macOS
@@ -278,15 +177,10 @@ final class CommandExecutor {
         socketServer.send(.focusedWindowQueryReply(id: id, target: target))
     }
 
-    private var parking = Parking()
 
     static let parkWatchDelays: [Duration] = [
         .milliseconds(150), .milliseconds(350), .seconds(1), .milliseconds(500)
     ]
-
-    func retired(windowId: UInt32, pid: pid_t) {
-        parking.retired(windowId, pid: pid)
-    }
 
     /// Look again at windows just parked, and move those that came back to
     /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
@@ -300,7 +194,7 @@ final class CommandExecutor {
             for wait in Self.parkWatchDelays {
                 do { try await Task.sleep(for: wait) }
                 catch { return }
-                guard watches.contains(where: parking.isWatching) else { return }
+                guard socketServer.isCurrent, watches.contains(where: parking.isWatching) else { return }
                 let screens = displayManager.currentScreens()
                 let back = watches.compactMap { watch -> WindowSnapshot? in
                     guard parking.isWatching(watch),

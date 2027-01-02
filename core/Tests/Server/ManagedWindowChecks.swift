@@ -19,6 +19,34 @@ enum ManagedWindowChecks {
                    hasCloseButton: close, hasFullscreenButton: true, frame: .zero)
     }
 
+    @Test static func delayedReadsBelongToOneDiscoveryEvenWhenTheOwnerReturns() {
+        var policy = WindowAdmission()
+        let a = window()
+        let b = window(pid: 12)
+        guard case .reread(let first) = policy.inspect(a, reading(fixed: true), reads: 1) else {
+            Issue.record("A new fixed-size document must settle before admission.")
+            return
+        }
+        #expect(policy.settling(a))
+        #expect(!policy.settling(b))
+        guard case .deferred = policy.inspect(b, nil, reads: 1),
+              case .reread(let second) = policy.inspect(a, reading(fixed: true), reads: 1) else {
+            Issue.record("An unreadable replacement must yield to a new owner.")
+            return
+        }
+        let stale = policy.take(first)
+        #expect(!stale)
+        #expect(policy.settling(a))
+        policy.forget(a.windowId)
+        guard case .reread(let last) = policy.inspect(a, reading(fixed: true), reads: 1) else {
+            Issue.record("The recreated document must get a fresh settling period.")
+            return
+        }
+        let resumed = [second, last, last].map { policy.take($0) }
+        #expect(resumed == [false, true, false])
+        #expect(!policy.settling(a))
+    }
+
     @Test static func discoveryRetriesMissesThenWaitsBetweenPersistentFailures() {
         var policy = WindowAdmission()
         let snap = window()

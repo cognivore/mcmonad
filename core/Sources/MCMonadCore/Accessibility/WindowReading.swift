@@ -35,9 +35,18 @@ struct WindowAdmission {
     enum Rejection: String { case unavailable, noCloseButton, systemUI }
     enum Decision {
         case accept(WindowInfo)
-        case reread
+        case reread(Ticket)
         case deferred(Rejection, sweeps: UInt64)
     }
+
+    /// A window number and PID can both recur. The suspended read
+    /// must still own this particular attempt when it resumes.
+    final class Ticket {
+        let id: UInt32
+        let pid: pid_t
+        fileprivate init(_ snap: WindowSnapshot) { id = snap.windowId; pid = snap.pid }
+    }
+    private var waiting: [UInt32: Ticket] = [:]
 
     private struct Miss {
         let pid: pid_t
@@ -48,7 +57,18 @@ struct WindowAdmission {
     private var tick: UInt64 = 0
 
     mutating func beginSweep() { tick &+= 1 }
-    mutating func forget(_ id: UInt32) { misses[id] = nil }
+    mutating func forget(_ id: UInt32) {
+        misses[id] = nil
+        waiting[id] = nil
+    }
+
+    func settling(_ snap: WindowSnapshot) -> Bool { waiting[snap.windowId]?.pid == snap.pid }
+
+    mutating func take(_ ticket: Ticket) -> Bool {
+        guard waiting[ticket.id] === ticket else { return false }
+        waiting[ticket.id] = nil
+        return true
+    }
 
     func due(_ snap: WindowSnapshot) -> Bool {
         guard let last = misses[snap.windowId], last.pid == snap.pid else { return true }
@@ -56,6 +76,7 @@ struct WindowAdmission {
     }
 
     mutating func inspect(_ snap: WindowSnapshot, _ info: WindowInfo?, reads: Int) -> Decision {
+        waiting[snap.windowId] = nil
         guard let info, info.windowId == snap.windowId, info.pid == snap.pid else {
             return deferWindow(snap, .unavailable)
         }
@@ -66,8 +87,11 @@ struct WindowAdmission {
         default: break
         }
         guard info.hasCloseButton else { return deferWindow(snap, .noCloseButton) }
-        forget(snap.windowId)
-        return shouldReadAgain(info, reads: reads) ? .reread : .accept(info)
+        misses[snap.windowId] = nil
+        guard shouldReadAgain(info, reads: reads) else { return .accept(info) }
+        let ticket = Ticket(snap)
+        waiting[ticket.id] = ticket
+        return .reread(ticket)
     }
 
     private mutating func deferWindow(_ snap: WindowSnapshot, _ reason: Rejection) -> Decision {

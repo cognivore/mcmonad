@@ -44,6 +44,10 @@ final class MouseDragHandler {
 
     func cancel() { active = nil }
 
+    func retired(_ id: UInt32, pid: pid_t) {
+        if active?.target.windowId == id, active?.target.pid == pid { cancel() }
+    }
+
     /// Return true only for events owned by this gesture. Option is
     /// sampled at mouse-down, so releasing it mid-drag is harmless.
     func consume(
@@ -55,6 +59,12 @@ final class MouseDragHandler {
         read: @MainActor (WindowTarget) -> CGRect? = { AXWindowService.readFrame(windowId: $0.windowId, pid: $0.pid) }
     ) -> Bool {
         if type == .leftMouseDown || type == .rightMouseDown {
+            // A second press of the same button ends the old drag
+            // even if its release was missed during a tap interruption.
+            switch (active?.action, type) {
+            case (.move, .leftMouseDown), (.resize, .rightMouseDown): cancel()
+            default: break
+            }
             guard option, let (target, bounds) = hit(point) else { return false }
             let frame = read(target) ?? bounds
             let action: Drag.Action = type == .leftMouseDown

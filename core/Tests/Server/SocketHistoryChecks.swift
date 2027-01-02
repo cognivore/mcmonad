@@ -27,11 +27,13 @@ enum SocketHistoryChecks {
     @MainActor
     final class Pending {
         var finish: [Int: () async -> Void] = [:]
+        var effects: [Int] = []
 
         func admit(_ id: Int, to server: SocketServer) {
             let (waiting, gate) = AsyncStream<Void>.makeStream()
             let work = Task { @MainActor in
                 for await _ in waiting {}
+                if server.isCurrent { effects.append(id) }
                 if id == 1 {
                     server.send(.timer(.fired(id: id)))
                 } else {
@@ -60,6 +62,11 @@ enum SocketHistoryChecks {
     @MainActor static func noRepliesCrossReconnect(_ history: [Step]) async throws {
         let server = SocketServer()
         let pending = Pending()
+        var disconnects = 0
+        server.onClientDisconnected = { [weak server] in
+            #expect(server?.isCurrent == false)
+            disconnects += 1
+        }
         server.onClientConnected = { [weak server] in server?.send(.ready) }
         server.onCommand = { [weak server] command in
             guard let server else { return }
@@ -79,6 +86,7 @@ enum SocketHistoryChecks {
         }
 
         var current: SocketPeer? = first
+        var expected: [Int] = []
         for step in history {
             switch step {
             case .disconnect:
@@ -93,6 +101,7 @@ enum SocketHistoryChecks {
                 let finish = try #require(callback)
                 await finish()
                 if current === first {
+                    expected.append(id)
                     #expect(try await Reply.next(first) == Reply(event: "timer-fired", id: id))
                 }
             }
@@ -101,11 +110,14 @@ enum SocketHistoryChecks {
         // A notification outside either command belongs to the live socket.
         // Its position fences all earlier sends, so no negative read timeout
         // or guessed callback delay is needed to detect stale replies.
+        #expect(pending.effects == expected)
+        #expect(disconnects == 1)
         let replacement = try #require(current)
         server.send(.timer(.cancelAll))
         let observed = try await Reply.next(replacement)
         #expect(observed == Reply(event: "timer-cancel-all", id: nil))
         try await replacement.close()
+        #expect(disconnects == 2)
     }
 
     @Test @MainActor static func readyPrecedesFragmentedAndCoalescedCommands() async throws {

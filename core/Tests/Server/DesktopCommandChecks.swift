@@ -16,11 +16,8 @@ enum DesktopCommandChecks {
     }
 
     /// Build the same dispatcher as the app, without starting Carbon, AX or a socket.
-    private static func executor(_ desktop: Receiver?) -> CommandExecutor {
-        CommandExecutor(
-            hotkeyManager: HotkeyManager(), displayManager: DisplayManager(),
-            socketServer: SocketServer(), desktop: desktop
-        )
+    private static func executor(_ desktop: Receiver?) -> WindowServer {
+        WindowServer { _ in desktop }
     }
 
     @Test static func acceptsBothLauncherSpellingsAndDefaultMode() throws {

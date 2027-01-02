@@ -1,6 +1,5 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RecordWildCards #-}
 
 -- | Decode the daemon's events, including responses to explicit queries.
 module MCMonad.Wire.Event
@@ -222,35 +221,39 @@ distinct key xs = either fail (const (pure xs)) $
 
 instance Aeson.FromJSON Event where
     parseJSON = Aeson.withObject "Event" $ \v -> do
-        -- Swift sends events with "event" key and query responses with "response" key
-        let tryEvent = v .:? "event" :: Aeson.Parser (Maybe Text)
-            tryResponse = v .:? "response" :: Aeson.Parser (Maybe Text)
+        -- Notifications can carry sentinel IDs. A successful focus query
+        -- needs a positive identity, as does each new or enumerated window.
+        let notice make = do
+                WindowRef wid pid <- Aeson.parseJSON (Aeson.Object v)
+                pure (make wid pid)
+            {-# INLINE notice #-}
+            screens = v .: "screens" >>= distinct siScreenId
             interval = do
                 seconds <- v .: "seconds"
                 if seconds > 0 && fitsCountdown seconds then pure seconds
                     else fail "A timer needs a positive interval within the countdown range"
-        mEvt <- tryEvent
-        mResp <- tryResponse
-        case (mEvt, mResp) of
+        event <- v .:? "event"
+        response <- v .:? "response"
+        case (event, response) of
             (Just evt, _) -> case evt of
                 "window-created"       -> WindowCreated      <$> Aeson.parseJSON (Aeson.Object v)
                 "window-destroyed"     -> WindowDestroyed    <$> v .: "windowId"
-                "window-title-changed" -> WindowTitleChanged <$> v .: "windowId" <*> v .: "pid" <*> v .:? "title"
+                "window-title-changed" -> notice WindowTitleChanged <*> v .:? "title"
                 "window-frame-changed" -> WindowFrameChanged <$> v .: "windowId" <*> v .: "frame"
-                "window-frame-defied"  -> WindowFrameDefied <$> v .: "windowId" <*> v .: "pid" <*> v .: "want" <*> v .: "frame"
+                "window-frame-defied"  -> notice WindowFrameDefied <*> v .: "want" <*> v .: "frame"
                 "front-app-changed"    -> FrontAppChanged    <$> v .: "pid"
-                "focused-window-changed" -> FocusedWindowChanged <$> v .: "windowId" <*> v .: "pid"
+                "focused-window-changed" -> notice FocusedWindowChanged
                 "focused-window-query-response" -> FocusedWindowQueryResponse
                     <$> (v .: "id" >>= positive "focus request ID")
                     <*> (v .: "windowId" >>= positive "window ID")
                     <*> (v .: "pid" >>= positive "process ID")
                 "focused-window-query-empty" -> FocusedWindowQueryEmpty
                     <$> (v .: "id" >>= positive "focus request ID")
-                "screens-changed"      -> ScreensChanged     <$> (v .: "screens" >>= distinct siScreenId)
+                "screens-changed"      -> ScreensChanged     <$> screens
                 "ignored-attribution-query" -> IgnoredAttributionQuery <$> v .: "screenFrame" <*> (v .: "windows" >>= traverse parseIgnoredFact)
                 "hotkey-pressed"       -> HotkeyPressed      <$> v .: "hotkeyId"
-                "mouse-entered-window" -> MouseEnteredWindow <$> v .: "windowId" <*> v .: "pid"
-                "window-drag-completed" -> WindowDragCompleted <$> v .: "windowId" <*> v .: "pid" <*> v .: "frame"
+                "mouse-entered-window" -> notice MouseEnteredWindow
+                "window-drag-completed" -> notice WindowDragCompleted <*> v .: "frame"
                 "user-mouse-down"      -> pure UserMouseDown
                 "workspace-request"    -> WorkspaceRequest <$> v .: "id" <*> v .: "issued"
                     <*> v .: "senderPids" <*> (Control.parseRequest <$> v .: "args")
@@ -258,7 +261,7 @@ instance Aeson.FromJSON Event where
                     <*> (v .:? "windowId" >>= traverse (\w -> WindowRef w <$> v .: "pid"))
                     <*> v .: "retarget"
                 "menu-toggle-debug"    -> pure MenuToggleDebug
-                "menu-focus-window"    -> MenuFocusWindow <$> v .: "windowId" <*> v .: "pid"
+                "menu-focus-window"    -> notice MenuFocusWindow
                 "menu-view-workspace"  -> MenuViewWorkspace <$> v .: "tag"
                 "timer-start"          -> TimerStart <$> interval <*> v .: "label"
                 "timer-snooze"         -> TimerSnooze <$> interval <*> v .: "label" <*> v .: "workspace"
@@ -274,6 +277,6 @@ instance Aeson.FromJSON Event where
                 other                  -> pure (IgnoredEvent other)
             (_, Just resp) -> case resp of
                 "windows" -> QueryWindowsResponse <$> (v .: "windows" >>= distinct wiWindowId)
-                "screens" -> QueryScreensResponse <$> (v .: "screens" >>= distinct siScreenId)
+                "screens" -> QueryScreensResponse <$> screens
                 other     -> pure (IgnoredEvent ("response:" <> other))
             _ -> pure (IgnoredEvent "<no event or response key>")

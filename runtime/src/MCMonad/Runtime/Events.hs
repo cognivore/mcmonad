@@ -69,6 +69,15 @@ tryCollapseBurst reader event = do
                     pure (if replaced then rest else events)
                 _ -> pure events
 
+-- Startup replies and unknown messages never dispatch desktop actions,
+-- so they can be retained between the two halves of a replacement.
+inert :: Event -> Bool
+inert Ready = True
+inert QueryWindowsResponse{} = True
+inert QueryScreensResponse{} = True
+inert IgnoredEvent{} = True
+inert _ = False
+
 -- | Only the first two stateful events can become one replacement.
 -- A click, a control request or another lifecycle event must see the
 -- desktop at its own position in the stream. Keep unknown cases ordered.
@@ -87,11 +96,6 @@ pairBurst ws pid events = do
     guard (canReplace ws old (windowRef info))
     pure (old, info, prefix ++ middle ++ rest)
   where
-    inert Ready = True
-    inert QueryWindowsResponse{} = True
-    inert QueryScreensResponse{} = True
-    inert IgnoredEvent{} = True
-    inert _ = False
     windowsBefore = stackWindows ws
     -- Resolve only the numbers in the tail. The first owner wins even
     -- if a damaged input contains the same window number twice.
@@ -127,12 +131,9 @@ handleEvent extension debug cfg keys event = do
         UserMouseDown -> Focus.mouseDown
         ScreensChanged screens -> rescreen screens
         HotkeyPressed key -> forM_ (Map.lookup key keys) revealing
-        Ready -> pure ()
-        QueryWindowsResponse _ -> pure ()
-        QueryScreensResponse _ -> pure ()
         IgnoredEvent _ ->
             io $ logTS "mcmonad: ignoring unknown wire message (peer text withheld for privacy)"
-        _ -> forM_ (extension event) id
+        _ -> unless (inert event) (sequence_ (extension event))
 
 created :: MConfig Layout -> WindowInfo -> M ()
 created cfg info = do

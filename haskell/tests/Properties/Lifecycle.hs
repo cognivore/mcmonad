@@ -3,6 +3,7 @@ module Properties.Lifecycle (properties) where
 import Data.Int (Int32)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
+import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
 import qualified MCMonad.Control as Control
 import MCMonad.Core (WindowRef(..))
@@ -275,6 +276,99 @@ prop_pairBurst_preserves_order ss =
                 | boundary <- ordered]
         in conjoin [check created destroyed, check destroyed created]
 
+-- Leading, intervening and trailing inert or other-owner events stay in
+-- exact stream order. Other reports about this process stay after the swap.
+prop_pairBurst_interleaved_stream :: TestStackSet -> Property
+prop_pairBurst_interleaved_stream ss =
+    not (null (W.allWindows ss)) ==>
+    forAll (elements (W.allWindows ss)) $ \old ->
+        let pid = wrPid old
+            newId = wrWindowId old + 100000
+            otherId = newId + 1
+            unknownId = newId + 2
+            otherWin = WindowRef otherId (pid + 1)
+            ss' = W.insertUp otherWin ss
+            created = WindowCreated (mkWindowInfo newId pid)
+            destroyed = WindowDestroyed (wrWindowId old)
+            pre = [Ready, IgnoredEvent (Text.pack "pre")]
+            mid = [QueryWindowsResponse [], IgnoredEvent (Text.pack "mid")]
+            post = [ QueryScreensResponse []
+                   , IgnoredEvent (Text.pack "post")
+                   , WindowDestroyed unknownId
+                   , WindowDestroyed otherId
+                   , WindowTitleChanged newId pid (Just (Text.pack "renamed"))
+                   , WindowFrameChanged newId leftFrame
+                   , WindowCreated (mkWindowInfo (newId + 3) (pid + 1))
+                   ]
+            expected = pre ++ mid ++ post
+            summary = fmap (\(o, wi, rest) -> (o, wiWindowId wi, map show rest))
+            check first second =
+                summary (pairBurst ss' pid (pre ++ [first] ++ mid ++ [second] ++ post))
+                    === Just (old, newId, map show expected)
+        in freshWindow otherWin ss ==> conjoin [check created destroyed, check destroyed created]
+
+-- Trailing same-pid lifecycle events veto even behind inert/other events,
+-- and cross-pid or live-id collisions never collapse.
+prop_pairBurst_trailing_and_owner_guards :: TestStackSet -> Property
+prop_pairBurst_trailing_and_owner_guards ss =
+    not (null (W.allWindows ss)) ==>
+    forAll (elements (W.allWindows ss)) $ \old ->
+        let pid = wrPid old
+            newId = wrWindowId old + 100000
+            sibId = newId + 1
+            otherId = newId + 2
+            unknownId = newId + 3
+            sib = WindowRef sibId pid
+            otherOwner = WindowRef otherId (pid + 1)
+            ss' = W.insertUp otherOwner (W.insertUp sib ss)
+            created = WindowCreated (mkWindowInfo newId pid)
+            destroyed = WindowDestroyed (wrWindowId old)
+            check first second = conjoin
+                [ isNothing (pairBurst ss' pid [first, Ready, second, UserMouseDown, destroyed])
+                , isNothing (pairBurst ss' pid [first, Ready, second, QueryScreensResponse [], WindowDestroyed sibId])
+                , isNothing (pairBurst ss' pid [first, second, IgnoredEvent (Text.pack "post"), WindowCreated (mkWindowInfo (newId + 4) pid)])
+                ]
+            crossPid = WindowCreated (mkWindowInfo newId (pid + 1))
+            liveOther = WindowCreated (mkWindowInfo otherId pid)
+            unknownDestroy = WindowDestroyed unknownId
+            pairRejected p a b = conjoin
+                [ isNothing (pairBurst ss' p [a, b])
+                , isNothing (pairBurst ss' p [b, a])
+                ]
+        in (freshWindow sib ss && freshWindow otherOwner ss) ==> conjoin
+            [ check created destroyed
+            , check destroyed created
+            , pairRejected pid destroyed crossPid
+            , pairRejected (pid + 1) destroyed crossPid
+            , pairRejected pid destroyed liveOther
+            , pairRejected pid unknownDestroy created
+            ]
+
+-- Duplicate WindowServer IDs in an unchecked StackSet resolve left-biased
+-- both when matching the closing half and when scanning trailing destroys.
+prop_pairBurst_left_biased_window_id :: Property
+prop_pairBurst_left_biased_window_id =
+    let w10a = WindowRef 10 42
+        w10b = WindowRef 10 99
+        w30  = WindowRef 30 42
+        w31  = WindowRef 31 99
+        ss   = W.insertUp w10a $ W.insertUp w30 $ W.view "1"
+             $ W.insertUp w10b $ W.insertUp w31 $ W.view "2" fixture3
+        summary = fmap (\(o, wi, rest) -> (o, wiWindowId wi, map show rest))
+        c20a = WindowCreated (mkWindowInfo 20 42)
+        c20b = WindowCreated (mkWindowInfo 20 99)
+        c40a = WindowCreated (mkWindowInfo 40 42)
+        c41b = WindowCreated (mkWindowInfo 41 99)
+    in conjoin
+        [ summary (pairBurst ss 42 [WindowDestroyed 10, c20a]) === Just (w10a, 20, [])
+        , summary (pairBurst ss 42 [c20a, WindowDestroyed 10]) === Just (w10a, 20, [])
+        , property $ isNothing (pairBurst ss 99 [WindowDestroyed 10, c20b])
+        , property $ isNothing (pairBurst ss 99 [c20b, WindowDestroyed 10])
+        , summary (pairBurst ss 99 [WindowDestroyed 31, c41b, WindowDestroyed 10])
+              === Just (w31, 41, [show (WindowDestroyed 10)])
+        , property $ isNothing (pairBurst ss 42 [WindowDestroyed 30, c40a, WindowDestroyed 10])
+        ]
+
 properties :: [(String, Property)]
 properties =
     [ ("origin: pid guess", property prop_chooseOrigin_pid)
@@ -310,4 +404,9 @@ properties =
     , ("burst: a repeated create cannot duplicate a sibling",
        property prop_pairBurst_keeps_live_sibling)
     , ("burst: preserve event order across user actions", forAll genStackSet prop_pairBurst_preserves_order)
+    , ("burst: interleaved leading, middle and trailing events keep exact order",
+       forAll genStackSet prop_pairBurst_interleaved_stream)
+    , ("burst: trailing same-pid events veto and owner guards hold",
+       forAll genStackSet prop_pairBurst_trailing_and_owner_guards)
+    , ("burst: duplicate window IDs resolve left-biased", prop_pairBurst_left_biased_window_id)
     ]

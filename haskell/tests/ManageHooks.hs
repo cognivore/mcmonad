@@ -16,8 +16,8 @@ import System.FilePath ((</>))
 import MCMonad
     ( Full(..), Layout(..), MConfig(..), Rectangle(..), WindowRef(..)
     , Departed(..), PendingWindow(..), Query(..), appName, debugOverlays
-    , defaultConfig, doFloatNative, doIgnore, gets, io, modify, reclaimOrigin
-    , reclaimOriginCap, unmanagedOrigin )
+    , defaultConfig, doFloatNative, doIgnore, gets, ignoredWindows, io, modify
+    , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata )
 
 import Replay
 
@@ -52,9 +52,13 @@ main = replayWith config "manage hooks" replay
     report = do
         exact <- gets reclaimOrigin
         owners <- gets unmanagedOrigin
+        ignored <- gets ignoredWindows
+        meta <- gets windowMetadata
         home <- io getHomeDirectory
         io $ writeFile (home </> "counts") $ show
-            (Map.size exact, Map.size owners, Map.member (WindowRef 4 43) exact, Map.member 43 owners)
+            ( Map.size exact, Map.size owners
+            , Map.member (WindowRef 4 43) exact, Map.member 43 owners
+            , null ignored, Map.member (WindowRef 3 42) meta )
 
 popup :: Rectangle
 popup = Rectangle 100 100 350 250
@@ -79,8 +83,16 @@ replay brain = do
     event brain "menu-toggle-debug" []
     _ <- through brain (\o -> parseMaybe (.: "cmd") o == Just ("set-debug-overlays" :: Text))
     counts <- readFile (brainHome brain </> "counts")
-    unless (counts == show (reclaimOriginCap, 64 :: Int, True, True)) $
+    unless (counts == show (reclaimOriginCap, 64 :: Int, True, True, False, True)) $
         fail ("A close must keep the latest window and respect both history bounds. Observed " ++ counts)
+
+    event brain "window-destroyed" ["windowId" .= (3 :: Int)]
+    event brain "hotkey-pressed" ["hotkeyId" .= (1 :: Int)]
+    event brain "menu-toggle-debug" []
+    _ <- through brain (\o -> parseMaybe (.: "cmd") o == Just ("set-debug-overlays" :: Text))
+    afterIgnored <- readFile (brainHome brain </> "counts")
+    unless (afterIgnored == show (reclaimOriginCap, 64 :: Int, True, True, True, False)) $
+        fail ("Destroying an ignored window must drop it and its metadata without touching placement history. Observed " ++ afterIgnored)
   where
     whole = Rectangle 0 0 1200 800
 

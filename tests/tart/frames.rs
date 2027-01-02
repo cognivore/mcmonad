@@ -6,6 +6,7 @@ use crate::guest::{wait, Failure, Guest, Run};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum App {
     Terminal,
+    PreviousTerminal,
     Ghostty,
     TextEdit,
     OriginalNote,
@@ -18,6 +19,7 @@ impl App {
     fn window(self) -> &'static str {
         match self {
             Self::Terminal => r#"window 1 of process "Terminal""#,
+            Self::PreviousTerminal => r#"window 2 of process "Terminal""#,
             Self::Ghostty => {
                 r#"window 1 of (first process whose bundle identifier is "com.mitchellh.ghostty")"#
             }

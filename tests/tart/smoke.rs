@@ -298,6 +298,22 @@ fn launcher(guest: &Guest) -> Run<()> {
         &[(Terminal, Full)],
     )?;
 
+    // Terminal exposes a submenu of profiles. The launcher must press
+    // the Command-N item rather than relaunching the existing window.
+    guest.ui("key code 35 using {option down, control down}")?;
+    field("RUN", "!")?;
+    guest.ui(r#"keystroke "terminal""#)?;
+    field("RUN", "!terminal")?;
+    guest.ui("key code 36")?;
+    expect(
+        guest,
+        "the launcher opens a second Terminal through its profile menu",
+        Some(Terminal),
+        &[(Terminal, Left), (PreviousTerminal, Wide)],
+    )?;
+    guest.press(CloseFocused)?;
+    expect(guest, "closing the new Terminal restores the first one", Some(Terminal), &[(Terminal, Full)])?;
+
     // Reject the confirmation before a search can send anything. Escape
     // must reach the sheet, then the field, exactly once each.
     guest.ui("key code 35 using option down")?;

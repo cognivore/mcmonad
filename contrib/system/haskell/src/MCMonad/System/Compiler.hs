@@ -2,8 +2,8 @@
 -- protocol stamp is the launcher's permission to use the binary.
 module MCMonad.System.Compiler (withRecompiled, recompileOrFallback) where
 
-import Control.Exception (Exception, IOException, bracket, bracketOnError, mask_, throwIO, try)
-import Control.Monad (unless, when)
+import Control.Exception (Exception, IOException, bracket, bracketOnError, mask, mask_, onException, throwIO, try)
+import Control.Monad (unless, void, when)
 import qualified Data.ByteString.Char8 as BS
 import GHC.IO.Handle.Lock (LockMode(ExclusiveLock), hTryLock)
 import System.Directory (doesDirectoryExist, doesFileExist, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
@@ -25,6 +25,7 @@ import MCMonad.IPC (protocolVersion)
 import MCMonad.Runtime.Operations (getConfigDir)
 
 data Phase = Prepare | Compile | Probe | Publish | Restart
+data Cleanup = Scratch | Writer
 
 data Failure
     = Busy
@@ -38,6 +39,7 @@ data Failure
     | Recorded Failure
     | NoReport Failure IOException
     | CannotDisable Failure IOException
+    | CleanupFailed Failure Cleanup IOException
 
 -- Public logs do not receive the source, paths, process output or the
 -- native exception. An owner-only report retains local troubleshooting data.
@@ -56,6 +58,15 @@ instance Show Failure where
         show problem ++ " The private report also failed (" ++ show (ioeGetErrorType cause) ++ ")."
     show (CannotDisable problem cause) =
         show problem ++ " Could not disable the custom protocol stamp (" ++ show (ioeGetErrorType cause) ++ ")."
+    show (CleanupFailed problem step cause) = show problem ++ " " ++ cleanupFailure step cause
+
+cleanupFailure :: Cleanup -> IOException -> String
+cleanupFailure step cause = "Could not " ++ task ++ " (" ++ show (ioeGetErrorType cause)
+    ++ "). Check permissions in ~/.config/mcmonad."
+  where
+    task = case step of
+        Scratch -> "remove the temporary build directory"
+        Writer -> "close the configuration writer lock"
 
 operation :: Phase -> String
 operation Prepare = "preparing the configuration build"
@@ -67,8 +78,28 @@ operation Restart = "starting the replacement process"
 at :: Phase -> IO a -> IO a
 at phase action = catchIOError action (throwIO . FileProblem phase)
 
+-- A cleanup error cannot retract a published program. Returning failure
+-- then would make Home Manager roll back only the applications. Preserve
+-- both causes on failure and let cancellation pass through unchanged.
+withCleanup :: Cleanup -> IO r -> (r -> IO ()) -> (r -> IO a) -> IO a
+withCleanup step acquire release use = mask $ \restore -> do
+    resource <- acquire
+    let close = release resource
+        closeOrWarn = catchIOError close (reportBuild . ("warning: " ++) . cleanupFailure step)
+    result <- try (restore (at Prepare (use resource))) `onException` closeOrWarn
+    case result of
+        Right value -> value <$ closeOrWarn
+        Left cause -> do
+            catchIOError close (throwIO . CleanupFailed cause step)
+            throwIO cause
+
+-- An unavailable diagnostic stream must not block a committed build
+-- or keep the writer lock held indefinitely.
+reportBuild :: String -> IO ()
+reportBuild message = void $ tryIOError $ timeout 250_000 $ logTS ("mcmonad: " ++ message)
+
 -- | A missing source needs no build. Otherwise the callback runs only
--- after a successful publication and cleanup, still under the writer lock.
+-- after publication and a cleanup attempt, still under the writer lock.
 withRecompiled :: (Maybe FilePath -> IO ()) -> IO Bool
 withRecompiled = runBuild KeepCustom
 
@@ -94,21 +125,21 @@ runBuild policy use = do
                         regular <- isRegularFile <$> getFileStatus source
                         unless regular (throwIO InvalidSource)
                         compiler
-                    bracket (mkdtemp (root </> ".mcmonad-build-")) removeDirectoryRecursive $ \stage ->
-                        build ghc source binary stage
+                    withCleanup Scratch (mkdtemp (root </> ".mcmonad-build-"))
+                        removeDirectoryRecursive (build ghc source binary)
                 case (policy, attempt) of
                     (_, Right ()) -> at Restart (use (Just binary))
                     (AllowBundled, Left problem) | canFallback problem -> do
                         catchIOError (disableStamp (binary ++ ".proto")) (throwIO . CannotDisable problem)
-                        logTS ("mcmonad: warning: " ++ show problem ++ " Using the bundled configuration.")
+                        reportBuild ("warning: " ++ show problem ++ " Using the bundled configuration.")
                     (_, Left problem) -> throwIO problem
     case outcome of
         Right () -> pure True
         Left problem -> do
-            logTS ("mcmonad: " ++ show (problem :: Failure) ++ " No restart was performed.")
+            reportBuild (show (problem :: Failure) ++ " No restart was performed.")
             pure False
 
--- Keep publication, writer and cleanup failures fatal, even in fallback mode.
+-- Never fall back on a publication failure or a failed build with incomplete cleanup.
 canFallback :: Failure -> Bool
 canFallback problem = case problem of
     MissingCompiler -> True
@@ -127,7 +158,7 @@ canFallback problem = case problem of
 -- The stable inode serializes CLI and hotkey builds, including different
 -- processes. Close-on-exec releases it when Mod-q swaps the running image.
 withWriter :: FilePath -> IO a -> IO a
-withWriter root action = bracket acquire hClose $ \handle -> do
+withWriter root action = withCleanup Writer acquire hClose $ \handle -> do
     locked <- hTryLock handle ExclusiveLock
     unless locked (throwIO Busy)
     action

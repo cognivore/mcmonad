@@ -16,6 +16,7 @@ import System.Info (arch, os)
 import System.IO (hClose, hPutStrLn, readFile', stderr, stdout)
 import System.Posix.Files (createLink, createSymbolicLink, fileID, fileMode, getFileStatus, setFileMode)
 import System.Posix.Temp (mkdtemp)
+import System.Posix.User (getEffectiveUserID)
 import System.Process
 import System.Timeout (timeout)
 
@@ -80,7 +81,13 @@ fakeCompiler args = do
     writeFile (stage </> "Main.hi") "new"
     putStrLn "PRIVATE compiler output"
     hPutStrLn stderr "PRIVATE compiler details"
+    when ("stuck-scratch" `isPrefixOf` mode) $ do
+        let locked = stage </> "temporary"
+        createDirectory locked
+        writeFile (locked </> "PRIVATE") "scratch"
+        setFileMode locked 0o500
     case mode of
+        "stuck-scratch-failure" -> exitWith (ExitFailure 42)
         "compiler-error" -> exitWith (ExitFailure 42)
         "missing-output" -> pure ()
         _ -> do
@@ -212,6 +219,14 @@ tests cli = do
             cleaned
             writeFile stamp (version ++ "\n")
 
+        -- A supervisor may start the compiler without diagnostic streams.
+        let silent = child cli (Just self) "compiler-error" ["--recompile","--fallback"]
+        withCreateProcess silent { std_out = NoStream, std_err = NoStream } $ \_ _ _ ph -> do
+            status <- bounded "Closing diagnostic streams stalled fallback" (waitForProcess ph)
+            require (status == ExitSuccess) "An unavailable log reversed the fallback decision"
+        disabled
+        writeFile stamp (version ++ "\n")
+
         -- A dangling source is a source failure, unlike an absent source.
         removeFile source
         createSymbolicLink (home </> "missing") source
@@ -256,6 +271,27 @@ tests cli = do
         installed
         same <- inode
         require (original == same) "An identical rebuild replaced the executable while repairing its stamp"
+        -- A compiler can leave read-only intermediate directories behind.
+        -- Root can delete their contents regardless of directory permissions.
+        owner <- getEffectiveUserID
+        let releaseScratch = do
+                files <- listDirectory root
+                forM_ (filter (isPrefixOf ".mcmonad-build-") files) $ \name ->
+                    removePathForcibly (root </> name)
+        when (owner == 0) $ putStrLn "Skipping the permission-based cleanup test as root."
+        when (owner /= 0) $ forM_ [invoke, fallback] $ \command -> do
+            before <- inode
+            appendFile binary "old"
+            warning <- command "stuck-scratch" True `finally` releaseScratch
+            installed
+            after <- inode
+            require (before /= after && all (`isInfixOf` warning) ["warning:", "temporary"])
+                "A cleanup warning must preserve the new executable and its stamp"
+            err <- command "stuck-scratch-failure" False `finally` releaseScratch
+            installed
+            active <- inode
+            require (active == after && all (`isInfixOf` err) ["42", "recompile.log", "temporary"])
+                "A cleanup error must preserve the failed build's cause and current executable"
         _ <- invoke "wrong" False
         installed
         appendFile binary "different tail"

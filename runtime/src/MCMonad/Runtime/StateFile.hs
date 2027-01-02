@@ -4,7 +4,7 @@ module MCMonad.Runtime.StateFile
     ( maybeSaveState, saveNow, saveBeforeRestart, flushSnapshot
     , currentSnapshot, saveStateIO, loadStateIO, loadExtrasIO
     , keepStateCopy, getConfigDir, getStateFile, pidAlive
-    , loadStateFor, loadExtrasFor, keepStateCopyFor
+    , loadRestore
     ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -20,11 +20,13 @@ import Data.Char (toLower)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
 import Data.Int (Int32)
-import Data.Maybe (fromMaybe)
+import Data.List (partition)
+import Data.Maybe (isJust)
 import qualified Data.Set as S
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock (getCurrentTime)
+import Data.Traversable (for)
 import System.Directory (removeFile)
 import System.FilePath (dropExtension, takeFileName)
 import System.IO (hClose)
@@ -230,16 +232,16 @@ readSaved path = storing Restore $ do
 -- lacks. The suffix is public API, never a selector for another directory
 -- or one of the active files.
 keepStateCopy :: String -> IO ()
-keepStateCopy = keepStateCopyFor Desktop
-
-keepStateCopyFor :: Profile -> String -> IO ()
-keepStateCopyFor profile suffix = exclusive $ storing Preserve $ do
+keepStateCopy suffix = exclusive $ storing Preserve $ do
     when (null suffix || any (`elem` "/\0") suffix
           || map toLower suffix `elem` [".extras", ".prev", ".extras.prev"]) $
         throwIO UnsafeSuffix
-    (sf, ef) <- statePaths profile
+    paths@(sf, ef) <- statePaths Desktop
     saved <- readSaved sf >>= maybe (throwIO MissingSource) pure
-    extras <- readSaved ef
+    readSaved ef >>= preserveCopy paths suffix saved
+
+preserveCopy :: (FilePath, FilePath) -> String -> BS.ByteString -> Maybe BS.ByteString -> IO ()
+preserveCopy (sf, ef) suffix saved extras = do
     void (preserve (sf ++ suffix) saved)
     mapM_ (preserve (ef ++ suffix)) extras
     report "Saved a recovery copy before dropping workspace assignments."
@@ -288,38 +290,57 @@ quarantine path bytes reason = storing Preserve $ do
     report $ "Cannot restore " ++ takeFileName path
         ++ ". " ++ explain reason ++ " Starting without it. The original bytes are in " ++ name ++ "."
 
--- | Read, admit and checkpoint one state file. Missing or rejected files run
--- @onUnusable@ first (used to quarantine orphaned extras before setting aside
--- a bad main file).
-loadFile :: FilePath -> (BS.ByteString -> IO (Either Rejection a)) -> IO () -> IO (Maybe a)
+-- | Read, admit and checkpoint one state file, returning its value and bytes.
+-- Missing or rejected files run @onUnusable@ first (used to quarantine
+-- orphaned extras before setting aside a bad main file).
+loadFile :: FilePath -> (BS.ByteString -> IO (Either Rejection a)) -> IO () -> IO (Maybe (a, BS.ByteString))
 loadFile path decode onUnusable = readSaved path >>= maybe (onUnusable >> pure Nothing) admit
   where
     admit bytes = decode bytes >>= either reject accept
       where
-        accept value = checkpoint path bytes >> pure (Just value)
+        accept value = checkpoint path bytes >> pure (Just (value, bytes))
         reject reason = onUnusable >> quarantine path bytes reason >> pure Nothing
 
-loadExtrasIO :: IO StateExtras
-loadExtrasIO = loadExtrasFor Desktop
+loadMain :: (FilePath, FilePath) -> IO (Maybe (SerialState WindowRef, BS.ByteString))
+loadMain (sf, ef) = loadFile sf parseSnapshot $
+    readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
 
-loadExtrasFor :: Profile -> IO StateExtras
-loadExtrasFor profile = exclusive $ storing Restore $ do
-    (_, ef) <- statePaths profile
-    fromMaybe noExtras <$>
-        loadFile ef (pure . first (const BadExtras) . decodeExtras . LBS.fromStrict) (pure ())
+loadExtras :: FilePath -> IO (Maybe (StateExtras, BS.ByteString))
+loadExtras ef = loadFile ef (pure . first (const BadExtras) . decodeExtras . LBS.fromStrict) (pure ())
+
+withSaved :: Profile -> ((FilePath, FilePath) -> IO a) -> IO a
+withSaved profile readFiles = exclusive $ storing Restore (statePaths profile >>= readFiles)
+
+loadExtrasIO :: IO StateExtras
+loadExtrasIO = withSaved Desktop $ \(_, ef) -> maybe noExtras fst <$> loadExtras ef
 
 -- | Keep the exact bytes before restoring or starting afresh. The launcher
 -- skips loadExtrasIO when the main file is missing or unusable, so protect
 -- orphaned extras here too. A failed read or backup aborts launch before
 -- the first snapshot can replace the user's only copy.
 loadStateIO :: IO (Maybe (SerialState WindowRef))
-loadStateIO = loadStateFor Desktop
+loadStateIO = withSaved Desktop $ \paths -> fmap fst <$> loadMain paths
 
-loadStateFor :: Profile -> IO (Maybe (SerialState WindowRef))
-loadStateFor profile = exclusive $ storing Restore $ do
-    (sf, ef) <- statePaths profile
-    let orphan = readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
-    loadFile sf parseSnapshot orphan
+-- | Read startup state and extras under one lock, sharing their bytes when
+-- a config change would drop windows on workspaces this config lacks.
+loadRestore :: Profile -> S.Set String -> IO (Maybe (SerialState WindowRef, StateExtras))
+loadRestore profile tags = withSaved profile $ \paths@(_, ef) -> do
+    admitted <- loadMain paths
+    for admitted $ \(raw, sfBytes) -> do
+        loadedExtras <- loadExtras ef
+        let known = (`S.member` tags) . fst
+            (kept, removed) = partition known (ssStacks raw)
+            lost = length (filter (isJust . snd) removed)
+            current = case kept of
+                (tag, _):_ | S.notMember (ssCurrentTag raw) tags -> tag
+                _ -> ssCurrentTag raw
+        when (lost > 0) $ do
+            report $ "WARNING: the saved state has windows on " ++ show lost
+                ++ " workspace(s) this config does not define; their windows will be placed as new"
+            preserveCopy paths ".unknown-workspaces" sfBytes (snd <$> loadedExtras)
+        pure (raw { ssStacks = kept, ssCurrentTag = current
+                  , ssAffinity = filter known (ssAffinity raw) }
+             , maybe noExtras fst loadedExtras)
 
 -- Check the raw zippers before rebuilding maps or removing absent windows.
 -- Pending placements share the file with live ones. A reused window number

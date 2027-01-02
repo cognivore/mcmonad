@@ -187,20 +187,27 @@ checkDisplays child previous = withHome $ \dir local -> do
     contents <- readFile' path
     expect "saved ownership and pending placement" (Just after) (readMaybe contents)
 
+data Extras = Complete | Missing | Corrupt
+
 check :: Start -> FilePath -> FilePath -> CreateProcess -> IO ()
-check start active untouched child = withHome $ \dir local -> do
+check start active untouched child = forM_ [Complete, Missing, Corrupt] $ \source -> withHome $ \dir local -> do
     let path = dir </> active
         extras = path ++ ".extras"
         previous = "{\"version\":1,\"learnedAffinity\":[],\"nativeFloats\":[]}"
         sentinel = dir </> untouched
+        bad = "broken extras"
         savedFull = do
             saved <- BL.readFile extras >>= either fail pure . decodeExtras
             pure (maybe False (not . null . slOverrides) (seLayouts saved))
         awaitSave = do
-            ready <- savedFull
+            present <- doesFileExist extras
+            ready <- if present then savedFull else pure False
             unless ready (threadDelay 10000 >> awaitSave)
     writeFile path legacy
-    writeFile extras previous
+    case source of
+        Complete -> writeFile extras previous
+        Missing -> pure ()
+        Corrupt -> writeFile extras bad
     writeFile sentinel "other profile state"
     writeFile (sentinel ++ ".extras") "other profile extras"
     withBrain start dir (local child) $ \h -> do
@@ -212,10 +219,14 @@ check start active untouched child = withHome $ \dir local -> do
     names <- listDirectory dir
     expect "no other profile backups" [untouched, untouched ++ ".extras"]
         (sort (filter (isPrefixOf untouched) names))
-    mapM_ (\suffix -> do
+    forM_ [".prev", ".unknown-workspaces"] $ \suffix -> do
         readFile' (path ++ suffix) >>= expect "original checkpoint" legacy
-        readFile' (extras ++ suffix) >>= expect "original extras" previous)
-        [".prev", ".unknown-workspaces"]
+        case source of
+            Complete -> readFile' (extras ++ suffix) >>= expect "original extras" previous
+            _ -> doesPathExist (extras ++ suffix) >>= expect "no unusable extras copied" False
+    case source of
+        Corrupt -> readFile' (extras ++ ".bak") >>= expect "quarantined extras" bad
+        _ -> doesPathExist (extras ++ ".bak") >>= expect "no extras quarantined" False
     savedFull >>= expect "saved Full layout" True
     contents <- readFile' path
     case readMaybe contents :: Maybe (SerialState WindowRef) of

@@ -3,10 +3,9 @@
 module MCMonad.Runtime.Restore (prepare, Initialize) where
 
 import Control.Exception (evaluate)
-import Control.Monad (filterM, unless, when)
-import Data.List (partition)
+import Control.Monad (filterM, when)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as Set
 import qualified XMonad.StackSet as W
 
@@ -22,7 +21,7 @@ import MCMonad.Runtime.Display (placeScreens, screenLayout)
 import MCMonad.Runtime.Profile (Profile)
 import qualified MCMonad.Runtime.Queries as Queries
 import MCMonad.Wire.Event (ScreenInfo, WindowInfo, metadataFromInfo, windowRef)
-import MCMonad.Runtime.StateFile (keepStateCopyFor, loadExtrasFor, loadStateFor, pidAlive)
+import MCMonad.Runtime.StateFile (loadRestore, pidAlive)
 
 type Initialize = [ScreenInfo] -> [WindowInfo] -> IO (MState, [WindowInfo])
 
@@ -57,12 +56,9 @@ prepare profile cfg = case tags of
                 , ssFloating = [], ssAffinity = zip tags (map (fromEnum . fst) geometry)
                 , ssTimers = [], ssNextTimerId = 1
                 }
-        checkpoint <- loadStateFor profile
-        (saved, extras) <- case checkpoint of
-            Nothing -> pure (fresh, noExtras)
-            Just raw -> compatible profile known raw
-
-        let layout = layoutHook cfg
+        checkpoint <- loadRestore profile known
+        let (saved, extras) = fromMaybe (fresh, noExtras) checkpoint
+            layout = layoutHook cfg
             loaded = serialToWindowSet layout tags geometry saved
             -- A finite fraction can overflow on a different monitor. Even
             -- hidden and pending windows can move to any attached display.
@@ -141,22 +137,3 @@ admitLayout candidate = Action.orElse (evaluate (candidate >>= forceLayout)) $
     Nothing <$ logTS "mcmonad: cannot read or save a workspace layout. Using its configured default."
   where
     forceLayout layout@(Layout l) = l `seq` foldr seq () (show l) `seq` Just layout
-
--- Save a recovery copy before a config change can discard window placement.
--- An intentional rename and a mistaken fallback config look identical here.
-compatible :: Profile -> Set.Set String -> SerialState WindowRef
-           -> IO (SerialState WindowRef, StateExtras)
-compatible profile tags raw = do
-    extras <- loadExtrasFor profile
-    let known = (`Set.member` tags) . fst
-        (kept, removed) = partition known (ssStacks raw)
-        lost = length (filter (isJust . snd) removed)
-        current = case kept of
-            (tag,_):_ | Set.notMember (ssCurrentTag raw) tags -> tag
-            _ -> ssCurrentTag raw
-    unless (lost == 0) $ do
-        logTS $ "mcmonad: WARNING: the saved state has windows on " ++ show lost
-            ++ " workspace(s) this config does not define; their windows will be placed as new"
-        keepStateCopyFor profile ".unknown-workspaces"
-    pure (raw { ssStacks = kept, ssCurrentTag = current
-              , ssAffinity = filter known (ssAffinity raw) }, extras)

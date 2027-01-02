@@ -3,7 +3,7 @@
 //! (including its provisioned English Tahoe understudy-base), and timeout.
 //! From a trusted checkout with both apps built by nix build .#mcmonad-app
 //!
-//!     nix develop -c rust-script tests/tart/smoke.rs result/Applications
+//!     nix develop -c rust-script --force tests/tart/smoke.rs result/Applications
 //!
 //! Use --minimal for a Tall build, or --compatibility for extra live cases
 //! with the desktop bundle, including native fullscreen, shared PIDs and
@@ -550,7 +550,7 @@ struct Options {
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
-    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications [--home-manager TOOL]] [--ghostty] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
+    let usage = "Usage: rust-script --force tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications [--home-manager TOOL]] [--ghostty] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
     let path = |arg: &String| !arg.is_empty() && !arg.starts_with("--");
     let apps = args.next().filter(path).ok_or(Failure::Setup(usage))?;
     let mut upgrade_from = None;

@@ -69,11 +69,12 @@ window observations need live tests.
 
 On an Apple Silicon Mac, install Tart, Understudy, `rust-script` and
 `timeout`. Prepare Understudy's English Tahoe `understudy-base` guest and
-build the two pairs above. Run one clone at a time.
+build the two pairs above. Run one clone at a time. Use `--force` so changes
+in modules imported by `smoke.rs` reach the guest test on every run.
 
 ```console
-nix develop -c rust-script tests/tart/smoke.rs result-minimal/Applications --minimal
-nix develop -c rust-script tests/tart/smoke.rs result-desktop/Applications --compatibility
+nix develop -c rust-script --force tests/tart/smoke.rs result-minimal/Applications --minimal
+nix develop -c rust-script --force tests/tart/smoke.rs result-desktop/Applications --compatibility
 ```
 
 Grant Accessibility to MCMonadCore in the **guest** when prompted. The
@@ -94,8 +95,8 @@ Pass the replacement app directory for Finder, or a trusted flat package
 for macOS Installer. The package runs inside the disposable guest.
 
 ```console
-nix develop -c rust-script tests/tart/smoke.rs new/Applications --minimal --upgrade-from old/Applications
-nix develop -c rust-script tests/tart/smoke.rs desktop.pkg --upgrade-from previous/Applications --ghostty
+nix develop -c rust-script --force tests/tart/smoke.rs new/Applications --minimal --upgrade-from old/Applications
+nix develop -c rust-script --force tests/tart/smoke.rs desktop.pkg --upgrade-from previous/Applications --ghostty
 ```
 
 The second command copies the host's `/Applications/Ghostty.app` into
@@ -109,7 +110,7 @@ pairs with build identifiers. Build the helper from this checkout.
 
 ```console
 nix develop -c rustc --edition=2021 -Dwarnings -O scripts/install/main.rs -o result-activation
-nix develop -c rust-script tests/tart/smoke.rs new/Applications --upgrade-from old/Applications --home-manager ./result-activation
+nix develop -c rust-script --force tests/tart/smoke.rs new/Applications --upgrade-from old/Applications --home-manager ./result-activation
 ```
 
 The guest installs under `~/Applications`. It rejects a bad configuration

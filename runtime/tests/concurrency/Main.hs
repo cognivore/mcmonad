@@ -31,21 +31,21 @@ checks = do
 focusRequests :: IO ()
 focusRequests = do
     start <- Queries.new
-    let register table value = Queries.register value table >>= either (fail . show) pure
+    let register table value = Queries.register Queries.Once value table >>= either (fail . show) pure
     (aborted, _) <- register start (0 :: Int)
     (first, one) <- register start 1
     unless (first > aborted && fst (Queries.finish aborted one) == Nothing) $
         fail "A callback inherited an abandoned request ID"
     full <- foldM (\table n -> snd <$> register table n) one [2..256]
-    extra <- Queries.register 257 full
+    extra <- Queries.register Queries.Once 257 full
     case extra of
         Left Queries.Full -> pure ()
         _ -> fail "The focus request limit failed to protect pending callbacks"
     let (found, remaining) = Queries.finish first full
-    unless (found == Just 1 && fst (Queries.finish first remaining) == Nothing) $
+    unless (found == Just (Queries.Once, 1) && fst (Queries.finish first remaining) == Nothing) $
         fail "An outstanding request must be returned exactly once"
     (next, more) <- register remaining 257
-    unless (next > first && fst (Queries.finish next more) == Just 257) $
+    unless (next > first && fst (Queries.finish next more) == Just (Queries.Once, 257)) $
         fail "Finishing one focus request must admit one new request"
 
 -- Pause a delayed writer just before it can enter the critical section.

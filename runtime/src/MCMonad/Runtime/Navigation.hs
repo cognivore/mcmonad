@@ -1,6 +1,6 @@
 -- | Follow focus across windows, workspaces, displays and macOS Spaces.
 module MCMonad.Runtime.Navigation
-    ( kill, queryFocusedWindow, withFocused, reveal, setFocus
+    ( kill, queryFocusedWindow, requestFocus, withFocused, reveal, setFocus
     , jumpToActiveWindow, revealing
     , screenWorkspace, rescreen, viewWorkspace, focusWindowAnywhere, warpToFocus
     ) where
@@ -34,9 +34,12 @@ kill = queryFocusedWindow $ \w -> do
 -- | Ask for native focus, including windows outside the managed set.
 -- An empty answer retires the request without running the action.
 queryFocusedWindow :: (WindowRef -> M ()) -> M ()
-queryFocusedWindow action = do
+queryFocusedWindow = requestFocus Queries.Once
+
+requestFocus :: Queries.Mode -> (WindowRef -> M ()) -> M ()
+requestFocus mode action = do
     pending <- gets pendingFocusQueries
-    result <- io (Queries.register action pending)
+    result <- io (Queries.register mode action pending)
     case result of
         Left reason -> io $ logTS (show reason)
         Right (ticket, next) -> do

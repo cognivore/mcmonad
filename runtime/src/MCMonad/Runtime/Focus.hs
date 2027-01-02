@@ -6,6 +6,7 @@ module MCMonad.Runtime.Focus
 
 import Control.Monad (forM_, unless, when)
 import Data.Int (Int32)
+import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Word (Word64)
@@ -15,7 +16,7 @@ import qualified XMonad.StackSet as W
 import MCMonad.Core
 import MCMonad.Kernel.Focus (settlingWindow, suppressFocusEcho, suppressAppEcho)
 import MCMonad.Runtime.Display (reassertHiddenWindows, supersedeFocus, windows)
-import MCMonad.Runtime.Navigation (focusWindowAnywhere, queryFocusedWindow)
+import MCMonad.Runtime.Navigation (focusWindowAnywhere, queryFocusedWindow, requestFocus)
 import qualified MCMonad.Runtime.Queries as Queries
 
 changed :: WindowRef -> M ()
@@ -43,7 +44,7 @@ frontApp pid = unlessGuarded $ \now -> do
     intent <- gets focusIntent
     unless (suppressAppEcho now pid intent) $ do
         modify $ \s -> s { focusIntent = Nothing }
-        askNative $ \actual -> when (wrPid actual == pid) $ do
+        askNative (Just pid) $ \actual -> when (wrPid actual == pid) $ do
             ws <- gets windowset
             forM_ (W.findTag actual ws) (consider ws actual)
             reassertHiddenWindows
@@ -78,7 +79,7 @@ consider ws target tag
 confirm :: WorkspaceFocusCheck -> M ()
 confirm check = do
     modify $ \s -> s { pendingWorkspaceFocus = Nothing }
-    unlessGuarded $ \_ -> askNative $ \actual -> do
+    unlessGuarded $ \_ -> askNative Nothing $ \actual -> do
         ws <- gets windowset
         when (actual == checkTarget check && W.member actual ws) $
             focusWindowAnywhere actual
@@ -93,12 +94,17 @@ unlessGuarded action = do
 -- Capture the origin without retaining the entire desktop in a callback.
 -- A newer activation supersedes older reads even when the stack stays
 -- put or the latest native query returns empty.
-askNative :: (WindowRef -> M ()) -> M ()
-askNative follow = do
+askNative :: Maybe Int32 -> (WindowRef -> M ()) -> M ()
+askNative activating follow = do
     modify supersedeFocus
     let origin s = (focusEpoch s, W.currentTag (windowset s), W.peek (windowset s))
     (!epoch, !tag, !focused) <- gets origin
-    queryFocusedWindow $ \actual -> unlessGuarded $ \_ -> do
+    shown <- gets mapped
+    let mode = case activating of
+            Just pid | fmap wrPid focused /= Just pid, any ((== pid) . wrPid) shown ->
+                Queries.RetryEmptyAt epoch
+            _ -> Queries.Once
+    requestFocus mode $ \actual -> unlessGuarded $ \_ -> do
         after <- gets origin
         pending <- gets pendingWorkspaceFocus
         when (after == (epoch, tag, focused) && maybe True ((== actual) . checkTarget) pending)
@@ -110,4 +116,10 @@ answer :: Word64 -> Maybe WindowRef -> M ()
 answer ticket target = do
     (callback, rest) <- gets (Queries.finish ticket . pendingFocusQueries)
     modify $ \s -> s { pendingFocusQueries = rest }
-    forM_ (callback <*> target) (userCodeDef ())
+    forM_ callback $ \(mode, run) -> case (mode, target) of
+        (_, Just actual) -> userCodeDef () (run actual)
+        (Queries.RetryEmptyAt epoch, Nothing) -> unlessGuarded $ \_ -> do
+            current <- gets focusEpoch
+            pending <- gets pendingWorkspaceFocus
+            when (current == epoch && isNothing pending) (queryFocusedWindow run)
+        _ -> pure ()

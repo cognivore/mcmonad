@@ -170,6 +170,37 @@ replay brain = do
     focusEvent "focused-window-changed"
     ev "front-app-changed" ["pid" .= (109 :: Int)]
     quiet
+    -- Some applications activate before their AX focus is available.
+    -- Neither a superseded request nor its duplicate can start a retry.
+    let activate = do
+            ev "user-mouse-down" []
+            ev "front-app-changed" ["pid" .= (100 :: Int)]
+            query
+        empty n = ev "focused-window-query-empty" ["id" .= n]
+        retry = do
+            initial <- activate
+            empty initial
+            ev "menu-toggle-debug" []
+            issued <- before (Cmd "set-debug-overlays")
+            empty initial
+            case issued of
+                [Query again] | again > initial -> pure again
+                _ -> fail ("Expected one fresh activation query, saw " ++ show issued)
+        settle n = ev "focused-window-query-response"
+            ["id" .= n, "windowId" .= (10 :: Int), "pid" .= (100 :: Int)]
+    late <- activate
+    ev "user-mouse-down" [] >> empty late >> quiet
+    retry >>= empty
+    quiet
+    displaced <- retry
+    ev "user-mouse-down" [] >> settle displaced >> quiet
+    retry >>= settle
+    wait (Focus sibling) >> wait overlay
+    quiet
+    click replacement
+    wait (Focus replacement) >> wait overlay
+    putStrLn "An activation retries one empty read while its focus is current."
+
     click sibling
     moves <- before overlay
     unless (elem (Focus sibling) moves && null [() | Query _ <- moves]) $

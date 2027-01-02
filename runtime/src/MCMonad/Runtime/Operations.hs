@@ -23,7 +23,7 @@ import MCMonad.Kernel.Geometry
 import MCMonad.Runtime.Display
     ( windows, reassertHiddenWindows, repairFrame, sendMessage, sendMessageWithNoRefresh )
 import MCMonad.Runtime.Lifecycle
-import MCMonad.Runtime.Navigation
+import MCMonad.Runtime.Navigation hiding (requestFocus)
 import MCMonad.Runtime.StateFile
     ( maybeSaveState, saveNow, saveBeforeRestart, currentSnapshot, saveStateIO
     , loadStateIO, loadExtrasIO, keepStateCopy, getConfigDir, getStateFile, pidAlive )

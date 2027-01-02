@@ -13,15 +13,15 @@ import qualified XMonad.StackSet as W
 import MCMonad.Core
 import MCMonad.Kernel (stackWindows)
 import MCMonad.Kernel.Geometry (absoluteFrame, validFrame)
-import MCMonad.Kernel.Affinity (placeForRoles)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, serialToWindowSet, partitionPending
     , StateExtras(..), noExtras, pruneExtras, restoreLayoutsWith )
 import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Config (MConfig(..))
+import MCMonad.Runtime.Display (placeScreens, screenLayout)
 import MCMonad.Runtime.Profile (Profile)
 import qualified MCMonad.Runtime.Queries as Queries
-import MCMonad.Wire.Event (ScreenInfo(..), WindowInfo, metadataFromInfo, windowRef)
+import MCMonad.Wire.Event (ScreenInfo, WindowInfo, metadataFromInfo, windowRef)
 import MCMonad.Runtime.StateFile (keepStateCopyFor, loadExtrasFor, loadStateFor, pidAlive)
 
 type Initialize = [ScreenInfo] -> [WindowInfo] -> IO (MState, [WindowInfo])
@@ -49,14 +49,12 @@ prepare profile cfg = case tags of
     known = Set.fromList tags
 
     initialize first screens live = do
-        let indexed = zip [0..] screens
-            geometry = [(S i, SD (siFrame si)) | (i, si) <- indexed]
-            roles = Map.fromList [(S i, siRole si) | (i, si) <- indexed]
+        let (geometry, roles, summary) = screenLayout screens
             -- The same assignment algorithm handles first run and restore.
             -- Fresh workspaces occupy the available screens in config order.
             fresh = SerialState
                 { ssVersion = persistenceVersion, ssStacks = [], ssCurrentTag = first
-                , ssFloating = [], ssAffinity = zip tags (map fst indexed)
+                , ssFloating = [], ssAffinity = zip tags (map (fromEnum . fst) geometry)
                 , ssTimers = [], ssNextTimerId = 1
                 }
         checkpoint <- loadStateFor profile
@@ -85,9 +83,6 @@ prepare profile cfg = case tags of
         let pending = Map.filterWithKey (\w _ -> Set.member (wrPid w) alive) absent
             retained = pruneExtras known (Set.union restored (Map.keysSet pending)) extras
             visible = Map.fromList [(tag, S sid) | (tag, sid) <- ssAffinity saved]
-            placed = case viewMode cfg of
-                Affine  -> placeForRoles (affinity cfg) roles Map.empty tags confirmed
-                Classic -> confirmed
 
         when (isJust checkpoint) $ do
             logTS $ "mcmonad: restored " ++ show (Set.size restored)
@@ -97,12 +92,11 @@ prepare profile cfg = case tags of
             when (Set.null restored && not (Map.null pending)) $
                 logTS "mcmonad: the daemon enumerated none of the saved windows; holding every placement until they are reported"
         let mode = case viewMode cfg of Affine -> " (affine)"; Classic -> " (classic)"
-        logTS $ "mcmonad: screens "
-            ++ unwords [show i ++ "=" ++ roleName (siRole si) | (i, si) <- indexed] ++ mode
+        logTS (summary ++ mode)
 
         queries <- Queries.new
         let state = MState
-                { windowset = placed
+                { windowset = confirmed
                 , mapped = Set.empty
                 , learnedAffinity = Map.union visible (seLearnedAffinity retained)
                 , inputMode = "default"
@@ -138,7 +132,7 @@ prepare profile cfg = case tags of
                 , reclaimOrigin = Map.empty
                 , pendingRestore = pending
                 }
-        pure (state, unmatched)
+        pure (placeScreens state, unmatched)
 
 -- A layout can parse successfully but throw on its first save, even
 -- inside a currently inactive branch. Keep the configured default then.

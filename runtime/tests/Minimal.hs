@@ -162,12 +162,12 @@ checkDisplays child previous = withHome $ \dir local -> do
                 pure msg
             frame i = object ["x" .= (1200 * i :: Int), "y" .= (0::Int)
                              , "w" .= (1200::Int), "h" .= (800::Int)]
-            display i role = object ["screenId" .= i, "role" .= role, "frame" .= frame i]
-            screens = zipWith display [0..] ["primary", "secondary", "tertiary" :: Text]
+            display offset i role = object ["screenId" .= (17 + i), "role" .= role, "frame" .= frame (i + offset)]
+            screens offset = zipWith (display offset) [0..] ["primary", "secondary", "tertiary" :: Text]
             win = object ["windowId" .= wrWindowId live, "pid" .= wrPid live, "frame" .= frame 0]
         event "ready" ["protocolVersion" .= protocolVersion]
         void (command "query-screens")
-        send ["response" .= ("screens"::Text), "screens" .= screens]
+        send ["response" .= ("screens"::Text), "screens" .= screens 0]
         mapM_ command ["register-hotkeys", "query-windows"]
         send ["response" .= ("windows"::Text), "windows" .= [win]]
         reply <- command "set-frames"
@@ -176,6 +176,13 @@ checkDisplays child previous = withHome $ \dir local -> do
             assignments o = o .: "frames" >>= traverse assignment
         expect "only the live owner on the assigned screen"
             (Just [(live, 1200 * target :: Int)]) (parseMaybe assignments reply)
+        -- A display change reuses those same positional slots. The IDs
+        -- on the wire need not be the zero-based saved workspace indices.
+        forM_ [-2, 0] $ \offset -> do
+            event "screens-changed" ["screens" .= screens offset]
+            changed <- command "set-frames"
+            expect "the assigned screen moved but the workspace stayed on it"
+                (Just [(live, 1200 * (target + offset))]) (parseMaybe assignments changed)
         awaitSave
     contents <- readFile' path
     expect "saved ownership and pending placement" (Just after) (readMaybe contents)

@@ -3,6 +3,7 @@
 module MCMonad.Runtime.Display
     ( windows, followScreen, warpToFocus, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
     , acceptFrame, sendMessage, sendMessageWithNoRefresh
+    , screenLayout, placeScreens
     ) where
 
 import Control.Exception (Exception(..), evaluate, throwIO)
@@ -17,11 +18,28 @@ import System.Environment (lookupEnv)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (Command(..), FrameAssignment(..), sendToCore)
+import MCMonad.IPC (Command(..), FrameAssignment(..), ScreenInfo(..), sendToCore)
 import qualified MCMonad.Kernel as K
-import MCMonad.Kernel.Affinity (visibleRoles)
+import MCMonad.Kernel.Affinity (placeForRoles, visibleRoles)
 import MCMonad.Kernel.Geometry (RepairStep(..), repairStep, retainRepairs, exhaustRepair)
 import MCMonad.Runtime.StateFile (maybeSaveState)
+
+-- | A saved assignment refers to the position in the display report.
+-- Use the same numbering on startup, after a hotplug and in the log.
+screenLayout :: [ScreenInfo] -> ([(ScreenId, ScreenDetail)], M.Map ScreenId ScreenRole, String)
+screenLayout screens = (geometry, roles, "mcmonad: screens " ++ unwords labels)
+  where
+    indexed = zip [0..] screens
+    geometry = [(S i, SD (siFrame si)) | (i, si) <- indexed]
+    roles = M.fromDistinctAscList [(S i, siRole si) | (i, si) <- indexed]
+    labels = [show i ++ "=" ++ roleName (siRole si) | (i, si) <- indexed]
+
+-- | Apply the same role policy after restoring a session or reconnecting a display.
+placeScreens :: MState -> MState
+placeScreens s = case workspaceViewMode s of
+    Classic -> s
+    Affine -> s { windowset = placeForRoles (affinityRules s) (screenRoles s)
+                                  (lastOnRole s) (workspaceOrder s) (windowset s) }
 
 -- | Apply one edit, then interpret a complete display plan. The user's
 -- layout sees the new workspace and any sticky moves before it runs.
@@ -116,12 +134,9 @@ applyPlan crossed plan = do
             ++ " raise=" ++ show (map wrWindowId (K.raise plan))
             ++ " park=" ++ show (map wrWindowId (K.park plan))
         logTS $ "FRAMES: " ++ show [(wrWindowId w, r) | (w,r) <- frames]
-    unless (null frames) $
-        sendToCore (SetFrames (map toFrameAssignment frames))
-    unless (null (K.raise plan)) $
-        sendToCore (ShowWindows (K.raise plan))
-    unless (null (K.park plan)) $
-        sendToCore (HideWindows (K.park plan))
+    sendBatch SetFrames (map toFrameAssignment frames)
+    sendBatch ShowWindows (K.raise plan)
+    sendBatch HideWindows (K.park plan)
     forM_ (K.focus plan) $ \w -> sendToCore (FocusWindow (wrWindowId w) (wrPid w))
 
     now <- io getCurrentTime
@@ -143,6 +158,9 @@ applyPlan crossed plan = do
         Just (x,y) | warp -> sendToCore (WarpMouse x y)
         _ -> when (crossed && (warp || ffm)) warpToFocus
 
+sendBatch :: ([a] -> Command) -> [a] -> M ()
+sendBatch command items = unless (null items) (sendToCore (command items))
+
 -- | Fall back to the screen centre on an empty workspace or a native float.
 warpToFocus :: M ()
 warpToFocus = do
@@ -162,11 +180,9 @@ supersedeFocus s = s { pendingWorkspaceFocus = Nothing, emptyWorkspaceGuardUntil
 -- the whole hidden set on the next signal. Swift skips unchanged AX writes.
 reassertHiddenWindows :: M ()
 reassertHiddenWindows = do
-    ws <- gets windowset
-    stickySet <- gets sticky
-    shown <- gets mapped
-    let toHide = K.hiddenWindows stickySet ws ++ filter (`S.notMember` shown) (visibleScreenWindows ws)
-    unless (null toHide) $ sendToCore (HideWindows toHide)
+    toHide <- gets $ \s -> K.hiddenWindows (sticky s) (windowset s)
+        ++ filter (`S.notMember` mapped s) (visibleScreenWindows (windowset s))
+    sendBatch HideWindows toHide
 
 -- A completed move, a manual drop and a live native position all end
 -- the previous request. Only an app-owned float records the new frame.

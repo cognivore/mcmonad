@@ -12,10 +12,11 @@ import Data.Time.Clock (getCurrentTime)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (Command(..), ScreenInfo(..), sendToCore)
+import MCMonad.IPC (Command(..), ScreenInfo, sendToCore)
 import MCMonad.Kernel (visibleFocus)
-import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
-import MCMonad.Runtime.Display (followScreen, reassertLayout, windows)
+import MCMonad.Kernel.Affinity (focusByRole, reassignScreens, viewByRole)
+import MCMonad.Kernel.Focus (onHiddenWorkspace)
+import MCMonad.Runtime.Display (followScreen, placeScreens, reassertLayout, screenLayout, windows)
 import qualified MCMonad.Runtime.Queries as Queries
 
 -- | Close the actual macOS focus, including ignored windows. For a managed
@@ -82,16 +83,11 @@ screenWorkspace sc = gets (W.lookupWorkspace sc . windowset)
 rescreen :: [ScreenInfo] -> M ()
 rescreen newScreens = do
     ws <- gets windowset
-    let indexed = zip [0..] newScreens
-        details = [(S i, SD (siFrame si)) | (i, si) <- indexed]
-        roles = M.fromList [(S i, siRole si) | (i, si) <- indexed]
-    io $ logTS $ "mcmonad: screens "
-        ++ unwords [show i ++ "=" ++ roleName (siRole si) | (i, si) <- indexed]
+    let (details, roles, summary) = screenLayout newScreens
+    io (logTS summary)
     forM_ (reassignScreens details ws) $ \assigned -> do
-        modify $ \s -> s
-            { windowset = case workspaceViewMode s of
-                Classic -> assigned
-                Affine  -> placeForRoles (affinityRules s) roles (lastOnRole s) (workspaceOrder s) assigned
+        modify $ \s -> placeScreens $ s
+            { windowset = assigned
             , screenRoles = roles
             , learnedAffinity = M.filter (`M.member` roles) (learnedAffinity s)
             }
@@ -114,9 +110,8 @@ navigate destination = do
     s <- get
     let ws = windowset s
         affine select = select (affinityRules s) (screenRoles s) (lastOnRole s) (workspaceOrder s)
-        hidden w = maybe False (`elem` map W.tag (W.hidden ws)) (W.findTag w ws)
     case (workspaceViewMode s, destination) of
         (Classic, Workspace tag) -> windows (W.greedyView tag)
         (Classic, Window w) -> windows (W.focusWindow w)
         (Affine, Workspace tag) -> followScreen (affine viewByRole tag)
-        (Affine, Window w) -> (if hidden w then followScreen else windows) (affine focusByRole w)
+        (Affine, Window w) -> (if onHiddenWorkspace ws w then followScreen else windows) (affine focusByRole w)

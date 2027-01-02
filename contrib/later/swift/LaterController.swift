@@ -19,19 +19,15 @@ import os
 package final class LaterController: NSObject, NSMenuDelegate {
     private static let logger = Logger(subsystem: "com.mcmonad.core", category: "Later")
 
-    // MARK: Wiring (set by Main)
+    /// Events sent back to the launcher from the menu bar or inbox refresh.
+    package enum Event: Equatable, Sendable {
+        case openLauncher(BeadID?)
+        case openCommand(String)
+        case changed
+    }
 
-    /// The window manager's current windows, to describe the window a note
-    /// is about and to tell whether a bead's window still exists.
-    package var snapshotProvider: (() -> OverlaySnapshot?)?
-    package var onFocusWindow: ((UInt32, Int32) -> Void)?
-    package var onViewWorkspace: ((String) -> Void)?
-    /// Open the launcher on the Later list, at one bead's actions if given.
-    package var onOpenLauncher: ((BeadID?) -> Void)?
-    /// Open the launcher in command mode with this text typed.
-    package var onOpenLauncherWithText: ((String) -> Void)?
-    /// The inbox changed (or could not be read); redraw what shows it.
-    package var onChanged: (() -> Void)?
+    private let desktop: any DesktopActions
+    private let onEvent: (Event) -> Void
 
     // MARK: State
 
@@ -52,15 +48,25 @@ package final class LaterController: NSObject, NSMenuDelegate {
 
     package var isOn: Bool { inbox != nil }
 
-    package override convenience init() { self.init(cli: LaterInbox.inBundle()) }
+    package convenience init(desktop: any DesktopActions, onEvent: @escaping (Event) -> Void) {
+        self.init(cli: LaterInbox.inBundle(), desktop: desktop, onEvent: onEvent)
+    }
 
-    init(cli: String?) {
+    init(cli: String?,
+         desktop: any DesktopActions,
+         onEvent: @escaping (Event) -> Void) {
         inbox = cli.map { LaterInbox(cli: $0) }
+        self.desktop = desktop
+        self.onEvent = onEvent
         super.init()
         Self.logger.info("later: \(cli == nil ? "not in this build" : "on", privacy: .public)")
-        guard isOn else { return }
-        tick = Timer.scheduledTimer(withTimeInterval: Self.refreshEvery, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+    }
+
+    package func startMonitoring() {
+        guard isOn, tick == nil else { return }
+        tick = Timer.scheduledTimer(withTimeInterval: Self.refreshEvery, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.refresh() }
         }
         refresh()
     }
@@ -84,7 +90,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
                 self.fault = f
             }
             self.updateStatusItem()
-            self.onChanged?()
+            self.onEvent(.changed)
             if self.refreshAgain {
                 self.refreshAgain = false
                 self.refresh()
@@ -96,7 +102,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
 
     /// The window `windowId` as the window manager knows it.
     func source(windowId: UInt32, pid: Int32) -> LaterSource? {
-        guard let snap = snapshotProvider?() else { return nil }
+        guard let snap = desktop.snapshot else { return nil }
         guard let (w, tag) = snap.windows.first(where: { $0.window.windowId == windowId && $0.window.pid == pid })
         else { return nil }
         return LaterSource(window: .mac(windowId: w.windowId, pid: w.pid), app: w.appName ?? "?",
@@ -166,9 +172,9 @@ package final class LaterController: NSObject, NSMenuDelegate {
             case .success(let started):
                 self.copyToClipboard(started.prompt)
                 if case .mac(let wid, let pid)? = started.origin?.window, self.originAlive(started.origin) {
-                    self.onFocusWindow?(wid, pid)
+                    self.desktop.focus(wid, pid)
                 } else if let ws = started.origin?.workspace {
-                    self.onViewWorkspace?(ws)
+                    self.desktop.view(ws)
                 }
             case .failure(let f):
                 self.fault = f
@@ -184,7 +190,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
             guard let self else { return }
             switch result {
             case .success(let prompt): self.copyToClipboard(prompt)
-            case .failure(let f): self.fault = f; self.updateStatusItem(); self.onChanged?()
+            case .failure(let f): self.fault = f; self.updateStatusItem(); self.onEvent(.changed)
             }
         }
     }
@@ -248,8 +254,10 @@ package final class LaterController: NSObject, NSMenuDelegate {
             menu.addNote("Later — \(s.readyCount) ready · \(s.startedCount) started · \(waiting) waiting")
             for bead in s.beads.filter({ $0.standing != .waiting }).prefix(20) {
                 let mark = bead.standing == .started ? "▸" : "◆"
-                menu.addAction("\(mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))",
-                               target: self, action: #selector(openBeadClicked(_:)), representedObject: bead.id.raw)
+                let id = bead.id
+                menu.addAction("\(mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))", for: self) {
+                    $0.onEvent(.openLauncher(id))
+                }
             }
             if !s.unreadable.isEmpty {
                 menu.addNote("\(s.unreadable.count) bead(s) could not be read; see `\(Later.cliName) list`")
@@ -260,27 +268,13 @@ package final class LaterController: NSObject, NSMenuDelegate {
         if let fault {
             menu.addItem(.separator())
             menu.addNote("⚠ " + Later.clip(fault.description, 160))
-            menu.addAction("Copy the error", target: self, action: #selector(copyFaultClicked(_:)))
+            menu.addAction("Copy the error", for: self) { controller in
+                if let current = controller.fault { controller.copyToClipboard(current.description) }
+            }
         }
         menu.addItem(.separator())
-        menu.addAction("Open the graph, with screenshots…", target: self, action: #selector(viewClicked(_:)))
-        menu.addAction("Browse in the launcher", target: self, action: #selector(browseClicked(_:)))
-        menu.addAction("Save the focused window for later…", target: self, action: #selector(saveClicked(_:)))
-    }
-
-    @objc private func openBeadClicked(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String else { return }
-        onOpenLauncher?(BeadID(raw: raw))
-    }
-
-    @objc private func viewClicked(_ sender: Any?) { openView() }
-
-    @objc private func browseClicked(_ sender: Any?) { onOpenLauncher?(nil) }
-
-    @objc private func saveClicked(_ sender: Any?) { onOpenLauncherWithText?("later ") }
-
-    @objc private func copyFaultClicked(_ sender: Any?) {
-        guard let fault else { return }
-        copyToClipboard(fault.description)
+        menu.addAction("Open the graph, with screenshots…", for: self) { $0.openView() }
+        menu.addAction("Browse in the launcher", for: self) { $0.onEvent(.openLauncher(nil)) }
+        menu.addAction("Save the focused window for later…", for: self) { $0.onEvent(.openCommand("later ")) }
     }
 }

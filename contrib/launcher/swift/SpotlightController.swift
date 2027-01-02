@@ -14,6 +14,17 @@ import os
 // refresh): model claude-opus-5-5; reasoning effort unavailable (not exposed
 // by the harness).
 
+@MainActor
+package protocol LauncherServices: DesktopActions {
+    var index: ScreenIndex { get }
+    var summaries: WhatsUpCache { get }
+    var ledger: AskLedger { get }
+    var awake: AwakeController? { get }
+    func displays() -> [(AttachedDisplay, ScreenRole)]
+    func setScreenRole(_ uuid: String, _ role: ScreenRole)
+    func startTimer(_ seconds: TimeInterval, _ label: String)
+}
+
 /// The Spotlight-style launcher.
 ///
 /// One floating key panel with switchable **modes**, cycled with `Tab`:
@@ -23,8 +34,8 @@ import os
 ///     app name ("chrome", "librewolf") to launch it, or with a bang before
 ///     it ("!chrome") to open one more window of it on this workspace.
 ///   * `.window` — the fuzzy window search across every workspace; selecting a
-///     row reports `(windowId, pid)` via `onFocusWindow`, wired to the same
-///     `menu-focus-window` IPC path the menubar uses.
+///     row reports `(windowId, pid)` via `DesktopActions.focus`, wired to the
+///     same `menu-focus-window` IPC path the menubar uses.
 ///
 /// `Opt+P` opens it in `.command`, `Ctrl+Opt+P` too but with the bang already
 /// there; `Opt+Shift+P` opens it in `.window`. A mic
@@ -40,53 +51,31 @@ package final class SpotlightController: NSObject, PanelInput,
         category: "Spotlight"
     )
 
-    // MARK: - Public wiring (set by Main)
+    // MARK: - Dependencies
 
-    /// Supplies the freshest workspace/window snapshot at open time.
-    package var snapshotProvider: (() -> OverlaySnapshot?)?
-
-    /// Fires with (windowId, pid) when the user picks a window.
-    package var onFocusWindow: ((UInt32, Int32) -> Void)?
-
-    /// Fires when the user starts a timer (seconds, label).
-    package var onStartTimer: ((TimeInterval, String) -> Void)?
-
-    /// Fires with a workspace tag when the user picks a "what's up" row.
-    package var onViewWorkspace: ((String) -> Void)?
-
-    /// The attached displays with their current roles, for the "screen"
-    /// rows (wired by Main).
-    package var displays: (() -> [(AttachedDisplay, ScreenRole)])?
-    /// Fires when the user gives a display a role.
-    package var onSetScreenRole: ((String, ScreenRole) -> Void)?
-
-    /// The in-memory OCR index of displayed windows (wired by Main). Read
-    /// on every filter pass so a window can be found by what is written in
-    /// it; its text is never copied anywhere else.
-    package var screenIndex: ScreenIndex?
+    private let desktop: any LauncherServices
 
     /// Recency for every list the launcher shows. Focus events touch
-    /// windows (Main); picks here touch whatever was picked.
+    /// windows; picks here touch whatever was picked.
     private let recentUse = RecentUse()
 
     package func noteFocus(_ windowId: UInt32) {
         recentUse.touch(RecentUse.window(windowId))
     }
 
-    /// Cached per-workspace summaries, refreshed by the window manager's own
-    /// reports (wired by Main). "What's up" reads it; it never waits on a call.
-    package var whatsUpCache: WhatsUpCache?
-
-    /// The "later" inbox (wired by Main). Off unless home-manager wrote its
-    /// settings: then there is no Later mode and no later rows.
-    package var later: LaterController?
-
-    /// Keep awake (wired by Main); nil when MCMonadCore.app has no `awake`.
-    package var awake: AwakeController?
+    // The inbox emits UI events back to the launcher. Install it once
+    // the launcher exists so its event handler can borrow us weakly.
+    private lazy var later = LaterController(desktop: desktop) { [weak self] event in
+        switch event {
+        case .openLauncher(let id): self?.showLater(at: id)
+        case .openCommand(let text): self?.showCommand(text)
+        case .changed: self?.laterUpdated()
+        }
+    }
 
     typealias Mode = LauncherMode
 
-    private var laterEnabled: Bool { later?.isOn == true }
+    private var laterEnabled: Bool { later.isOn }
     private var isOpen: Bool { panel?.isVisible == true }
 
     /// The modes Tab cycles through now.
@@ -134,10 +123,11 @@ package final class SpotlightController: NSObject, PanelInput,
 
     private var searchField: NSTextField { view.searchField }
 
-    /// Its questions' receipts go to `askLedger`.
-    package init(askLedger: AskLedger) {
-        askRunner = AskRunner(ledger: askLedger)
+    package init(desktop: any LauncherServices) {
+        self.desktop = desktop
+        askRunner = AskRunner(ledger: desktop.ledger)
         super.init()
+        later.startMonitoring()
         wireQuestions()
         wireVoice()
     }
@@ -155,14 +145,14 @@ package final class SpotlightController: NSObject, PanelInput,
     }
 
     /// Open on the Later list (the menu-bar item), at one bead if given.
-    package func showLater(at id: BeadID?) {
+    private func showLater(at id: BeadID?) {
         guard laterEnabled else { return }
         show(mode: .later)
         if let id { openLaterBead(id) }
     }
 
     /// Open in `mode` with `text` already typed, the caret after it.
-    package func showCommand(_ text: String) {
+    private func showCommand(_ text: String) {
         show(mode: .command, typing: text)
     }
 
@@ -173,16 +163,16 @@ package final class SpotlightController: NSObject, PanelInput,
     private func show(mode: Mode, typing text: String = "") {
         let opening = !isOpen
         if opening {
-            later?.refresh()
+            later.refresh()
             appIndex.refreshIfStale()
             catalog = LauncherCatalog(
-                apps: appIndex.apps, displays: displays?() ?? [],
-                snapshot: snapshotProvider?(), summariesEnabled: whatsUpCache?.isEnabled == true
+                apps: appIndex.apps, displays: desktop.displays(),
+                snapshot: desktop.snapshot, summariesEnabled: desktop.summaries.isEnabled
             )
             // "At a given moment": re-read the displayed windows as the launcher opens.
-            screenIndex?.requestSoon(after: 0)
+            desktop.index.requestSoon(after: 0)
             restoreTarget = WindowFocus.frontmostFocusedWindow()
-            laterSource = restoreTarget.flatMap { later?.describe(windowId: $0.windowId, pid: $0.pid) }
+            laterSource = restoreTarget.flatMap { later.describe(windowId: $0.windowId, pid: $0.pid) }
         } else if approval.isOpen {
             // Menu commands and global shortcuts can replace the search while
             // its confirmation sheet is up, even when the field cannot be edited.
@@ -261,14 +251,14 @@ package final class SpotlightController: NSObject, PanelInput,
     private func updateHint() {
         view.hintLabel.stringValue = state.hint(
             mode: mode, availableModes: availableModes, voiceDenied: permission == .denied,
-            listening: voice.isListening, screenDenied: screenIndex?.availability == .denied, now: Date()
+            listening: voice.isListening, screenDenied: desktop.index.availability == .denied, now: Date()
         )
     }
 
     // MARK: - Filtering
 
     private var inbox: LauncherInbox? {
-        guard let later, later.isOn else { return nil }
+        guard later.isOn else { return nil }
         return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: laterSource, now: Date())
     }
 
@@ -282,10 +272,10 @@ package final class SpotlightController: NSObject, PanelInput,
         case .indexing, .asking, .answered, .summaries:
             return
         case .laterBead(let id, _):
-            rows = inbox?.actions(id) { later?.originAlive($0) == true }
+            rows = inbox?.actions(id) { later.originAlive($0) }
                 ?? [.hint("That bead is no longer open. Esc goes back to the list.")]
         case .browsing:
-            rows = browsingRows(LauncherQuery(raw, summariesEnabled: whatsUpCache?.isEnabled == true))
+            rows = browsingRows(LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled))
         }
         results.replace(rows, preservingSelection: preservingSelection)
     }
@@ -300,7 +290,7 @@ package final class SpotlightController: NSObject, PanelInput,
             rows += query.commands(in: catalog, saved: inbox?.searchable ?? [], recent: recentUse)
         case .window:
             rows += query.ranked(catalog.windows, recent: recentUse) { id in
-                screenIndex?.entry(for: id).map { ($0.text, $0.lower) }
+                desktop.index.entry(for: id).map { ($0.text, $0.lower) }
             }
         case .later:
             rows += inbox?.list(query, recent: recentUse)
@@ -313,7 +303,7 @@ package final class SpotlightController: NSObject, PanelInput,
     /// the length typed (asked in the background; the rows refresh when it
     /// comes). Only a length awake said it would run can be chosen.
     private func awakeItems(_ q: String) -> [LauncherRow] {
-        guard let awake, let length = AwakeVerb.words(in: q) else { return [] }
+        guard let awake = desktop.awake, let length = AwakeVerb.words(in: q) else { return [] }
         if awake.isRunning {
             return [LauncherRow(title: "Stop keeping awake — \(awake.report?.line ?? "starting…")",
                                 action: .stopAwake, haystack: AwakeVerb.verb)]
@@ -339,7 +329,8 @@ package final class SpotlightController: NSObject, PanelInput,
     /// has moved the selection.
     package func screenIndexUpdated() {
         guard isOpen else { return }
-        if case .indexing = state, let left = screenIndex?.passRemaining, left > 0 {
+        let left = desktop.index.passRemaining
+        if case .indexing = state, left > 0 {
             view.appendTranscript("· \(left) windows left\n")
             return
         }
@@ -357,7 +348,7 @@ package final class SpotlightController: NSObject, PanelInput,
 
     /// The inbox changed: redraw whatever shows it, keeping the selection
     /// where it still lands on a row that can be chosen.
-    package func laterUpdated() {
+    private func laterUpdated() {
         guard isOpen else { return }
         let query = searchField.stringValue
         switch state {
@@ -380,15 +371,15 @@ package final class SpotlightController: NSObject, PanelInput,
         switch item.action {
         case .whereIs(let query, let reindex): beginWhereIs(query, reindex: reindex)
         case .whatsUp(let reindex):            requestWhatsUp(force: reindex)
-        case .viewWorkspace(let tag):          dismiss { onViewWorkspace?(tag) }
-        case .setScreenRole(let uuid, let r):  dismiss { onSetScreenRole?(uuid, r) }
+        case .viewWorkspace(let tag):          dismiss { desktop.view(tag) }
+        case .setScreenRole(let uuid, let r):  dismiss { desktop.setScreenRole(uuid, r) }
         case .later(let action, _):            activateLater(action)
-        case .startAwake(let length):          dismiss { awake?.start(length: length) }
-        case .stopAwake:                       dismiss { awake?.stop() }
+        case .startAwake(let length):          dismiss { desktop.awake?.start(length: length) }
+        case .stopAwake:                       dismiss { desktop.awake?.stop() }
         case .launchApp(let app):              dismiss { appIndex.launch(app) }
         case .newWindow(let app):              openNewWindow(of: app)
         case .timer(let command):              activateTimer(command)
-        case .focusWindow(let wid, let pid):   dismiss { onFocusWindow?(wid, pid) }
+        case .focusWindow(let wid, let pid):   dismiss { desktop.focus(wid, pid) }
         case .hint:                            break
         case .screenshot(let command):
             // Restore the previous window before capturing, as on Escape.
@@ -428,7 +419,7 @@ package final class SpotlightController: NSObject, PanelInput,
             enter(.timerPrompt, query: "")
             beginVoice()
         case .start(let countdown):
-            dismiss { onStartTimer?(countdown.seconds, countdown.label) }
+            dismiss { desktop.startTimer(countdown.seconds, countdown.label) }
         }
     }
 
@@ -440,7 +431,6 @@ package final class SpotlightController: NSObject, PanelInput,
     // MARK: - Later (the saved-for-later inbox)
 
     private func activateLater(_ action: LaterAction) {
-        guard let later else { return }
         switch action {
         case .save(let words):
             // The note is about the window the launcher opened over: go back to it.
@@ -508,13 +498,13 @@ package final class SpotlightController: NSObject, PanelInput,
     }
 
     private func reindexThen(_ next: AfterIndex) {
-        guard let index = screenIndex, index.isEnabled else {
+        guard desktop.index.isEnabled else {
             resume(next)
             return
         }
         enter(.indexing(next, started: Date()))
         view.appendTranscript("· reading every window first…\n")
-        index.reindexNow()
+        desktop.index.reindexNow()
     }
 
     package func screenIndexPassEnded(forced: Bool) {
@@ -533,22 +523,20 @@ package final class SpotlightController: NSObject, PanelInput,
     /// Only an explicit typed or spoken request buys more time.
     /// Carry its original interval across an asynchronous index pass.
     private func requestWhatsUp(force: Bool) {
-        let burst = whatsUpCache?.requestIndex()
+        let burst = desktop.summaries.requestIndex()
         if force, let burst { reindexThen(.whatsUp(burst)) }
         else { showWhatsUp() }
     }
 
     private func showWhatsUp(refresh: MonitoringBurst? = nil) {
-        guard let cache = whatsUpCache else { return }
         enter(.summaries)
-        if let refresh { cache.refresh(after: refresh) }
+        if let refresh { desktop.summaries.refresh(after: refresh) }
         renderWhatsUp()
     }
 
     private func renderWhatsUp() {
-        guard let cache = whatsUpCache else { return }
-        let report = cache.report
-        let rows = WorkspaceSummaries.results(report, lastPassEnded: screenIndex?.lastPassEnded)
+        let report = desktop.summaries.report
+        let rows = WorkspaceSummaries.results(report, lastPassEnded: desktop.index.lastPassEnded)
         view.setBusy(report?.isRefreshing == true)
         view.showResults()
         results.replace(rows, preservingSelection: true)
@@ -561,8 +549,8 @@ package final class SpotlightController: NSObject, PanelInput,
 
     private func askWhereIs(_ search: ApprovedQuestion) {
         let start = Date()
-        let snapshot = snapshotProvider?()
-        let manifold = snapshot.map { WindowQuestion.evidence(for: search, snapshot: $0, index: screenIndex) }
+        let snapshot = desktop.snapshot
+        let manifold = snapshot.map { WindowQuestion.evidence(for: search, snapshot: $0, index: desktop.index) }
         let question = WindowQuestion(search.query, snapshot: snapshot, closedWindows: manifold?.closedWindows ?? [])
         enter(.asking(question, engine: LauncherPage.defaultEngine, started: start))
         guard let manifold else {
@@ -596,8 +584,8 @@ package final class SpotlightController: NSObject, PanelInput,
             let ignored = dropped > 0 ? ", \(dropped) id(s) not in the manifold ignored" : ""
             view.appendTranscript("\n\n✓ \(matches.count) match(es)\(ignored)\n")
             view.showResults()
-            results.replace(question.results(matches, snapshot: snapshotProvider?(),
-                                             coverage: screenIndex?.status ?? "screen index unavailable"))
+            results.replace(question.results(matches, snapshot: desktop.snapshot,
+                                             coverage: desktop.index.status))
         case .answered(.workspaces):
             // Workspace summaries come through WhatsUpCache, never this runner.
             break

@@ -71,19 +71,19 @@ struct PendingReplies<Key: Sendable, Value: Sendable>: Sendable {
 package final class QueryServer: Sendable {
     package let control = WorkspaceControl()
     private let path: String
-    private let send: @MainActor @Sendable (IPCEvent) -> Void
+    private let enqueue: @Sendable (IPCEvent) -> Void
     private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
     private let openLink: @MainActor @Sendable (WebLink, [Int32]) -> Bool
     private let waiters = PendingReplies<CGRect, [UInt32]>()
     private let latest = OSAllocatedUnfairLock<OverlaySnapshot?>(initialState: nil)
 
     package init(
-        send: @escaping @MainActor @Sendable (IPCEvent) -> Void,
+        enqueue: @escaping @Sendable (IPCEvent) -> Void,
         readFrame: @escaping @Sendable (UInt32, Int32) -> CGRect?,
         openLink: @escaping @MainActor @Sendable (WebLink, [Int32]) -> Bool,
         path: String? = nil
     ) {
-        self.send = send
+        self.enqueue = enqueue
         self.readFrame = readFrame
         self.openLink = openLink
         self.path = path ?? LinkPaths.socket
@@ -142,9 +142,7 @@ package final class QueryServer: Sendable {
         // Only an array can request control. Additional keys on legacy
         // object messages cannot turn a snapshot query into a command.
         if line.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5B {
-            return control.query(line, fd: fd) { event in
-                Task { @MainActor [send] in send(event) }
-            }
+            return control.query(line, fd: fd, send: enqueue)
         }
         if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: line) {
             return try? JSONEncoder().encode(OpenLinkResponse(accepted: offer(request)))
@@ -197,8 +195,7 @@ package final class QueryServer: Sendable {
             facts.append(IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live)))
         }
         let outcome = waiters.query(frame, timeout: .milliseconds(250)) {
-            let event = IPCEvent.ignoredAttributionQuery(screenFrame: frame, windows: facts)
-            Task { @MainActor [send] in send(event) }
+            enqueue(.ignoredAttributionQuery(screenFrame: frame, windows: facts))
         }
         guard case .received(let reply) = outcome else {
             logger.error("IGNORED-QUERY: no brain reply within 250ms for screen \(frame.debugDescription); omitting ignored windows")

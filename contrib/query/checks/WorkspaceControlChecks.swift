@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import MCQuery
 import MCWindowModel
 import Testing
@@ -163,9 +164,11 @@ enum WorkspaceControlChecks {
 
     @MainActor @Test static func attributionUsesTheEchoedFrame() async throws {
         let target = CGRect(x: 0, y: 0, width: 10, height: 10)
-        weak var server: QueryServer?
+        // Reply inline so tests occupying AppKit cannot consume the real 250 ms budget.
+        let recipient = OSAllocatedUnfairLock(initialState: Optional<QueryServer>.none)
+        defer { recipient.withLock { $0 = nil } }
         let query = QueryServer(
-            send: { event in
+            enqueue: { event in
                 guard case .ignoredAttributionQuery(let frame, let facts) = event else {
                     Issue.record("Expected an attribution request for the ignored window.")
                     return
@@ -173,6 +176,7 @@ enum WorkspaceControlChecks {
                 #expect(frame == target)
                 #expect(facts.map(\.windowId) == [71])
                 #expect(facts.map(\.pid) == [12])
+                let server = recipient.withLock { $0 }
                 server?.deliver(screenFrame: frame.offsetBy(dx: 0.5, dy: 0), windowIds: [9])
                 server?.deliver(screenFrame: frame.offsetBy(dx: 0, dy: 0.49), windowIds: [71])
                 server?.deliver(screenFrame: frame, windowIds: [72])
@@ -180,7 +184,7 @@ enum WorkspaceControlChecks {
             readFrame: { wid, pid in wid == 71 && pid == 12 ? target : nil },
             openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
         )
-        server = query
+        recipient.withLock { $0 = query }
         let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: Data(#"{"windowId":71,"pid":12}"#.utf8))
         query.update(OverlaySnapshot(debugOverlays: false, screens: [
             OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
@@ -197,18 +201,19 @@ enum WorkspaceControlChecks {
         var control: WorkspaceControl?
         var commands: [[String]] = []
         var links: [[Int32]] = []
+        let send: @MainActor @Sendable (IPCEvent) -> Void = { event in
+            guard case .workspaceRequest(let id, _, let pids, let args) = event else {
+                Issue.record("The fixture only expects workspace requests.")
+                return
+            }
+            commands.append(args)
+            #expect(pids.first == getpid())
+            #expect(id != revision)
+            let response = args == guardedStatus ? guardedReply : reply
+            #expect(control?.deliver(id, reply: response, from: nil, workspace: nil) == nil)
+        }
         let query = QueryServer(
-            send: { event in
-                guard case .workspaceRequest(let id, _, let pids, let args) = event else {
-                    Issue.record("The fixture only expects workspace requests.")
-                    return
-                }
-                commands.append(args)
-                #expect(pids.first == getpid())
-                #expect(id != revision)
-                let response = args == guardedStatus ? guardedReply : reply
-                #expect(control?.deliver(id, reply: response, from: nil, workspace: nil) == nil)
-            },
+            enqueue: { event in Task { @MainActor in send(event) } },
             readFrame: { _, _ in nil },
             openLink: { _, pids in links.append(pids); return true }
         )

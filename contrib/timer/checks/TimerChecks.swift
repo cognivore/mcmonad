@@ -13,7 +13,9 @@ struct TimerChecks {
     private static let legacy = #"{"id":8,"label":"","fireAt":60.1,"workspace":"2"}"#
 
     @Test static func menuRoutesSortedTimersByIdentity() throws {
-        let controller = TimerController()
+        _ = NSApplication.shared
+        var events: [TimerEvent] = []
+        let controller = TimerController { events.append($0) }
         let menu = NSMenu()
         menu.autoenablesItems = false
         controller.menuWillOpen(menu)
@@ -26,19 +28,17 @@ struct TimerChecks {
         #expect(rows.map(\.title) == ["Timers", "", "0:01  —  Timer  ·  2",
                                      "1:01:02  —  tea  ·  3", "", "Cancel all"])
         #expect(rows[1].isSeparatorItem && rows[4].isSeparatorItem)
-        var cancelled = [Int]()
-        var all = 0
-        controller.onCancel = { cancelled.append($0) }
-        controller.onCancelAll = { all += 1 }
-        for item in [rows[2], rows[3], rows[5]] {
-            let action = try #require(item.action)
-            try #require(item.target === controller && item.isEnabled)
-            _ = controller.perform(action, with: item)
+        for index in [2, 3, 5] {
+            let item = rows[index]
+            try #require(item.target != nil && item.action != nil && item.isEnabled)
+            menu.performActionForItem(at: index)
         }
-        rows[2].representedObject = nil
+        let single = try #require(rows[2].target as? NSObject)
         let cancel = try #require(rows[2].action)
-        _ = controller.perform(cancel, with: rows[2])
-        #expect(cancelled == [8, 7] && all == 1)
+        _ = single.perform(cancel, with: rows[5])
+        rows[2].representedObject = nil
+        _ = single.perform(cancel, with: rows[2])
+        #expect(events == [.cancel(id: 8), .cancel(id: 7), .cancelAll])
     }
 
     @Test static func timeBoundsAndLastSecond() {
@@ -51,11 +51,8 @@ struct TimerChecks {
 
     @Test static func hiddenCardsKeepOriginsAndIgnoreStaleButtons() throws {
         _ = NSApplication.shared
-        let controller = TimerController()
-        var events = [String]()
-        controller.onJump = { events.append("jump \($0)@\($1)") }
-        controller.onSnooze = { events.append("snooze \($0) \($1)@\($2)") }
-        controller.onDismiss = { events.append("dismiss \($0)@\($1)") }
+        var events: [TimerEvent] = []
+        let controller = TimerController { events.append($0) }
 
         // Exercise the real panel and selectors without ordering it on screen.
         func buttons(_ source: String) throws -> [NSButton] {
@@ -78,10 +75,24 @@ struct TimerChecks {
         #expect(!old[2].isEnabled && fresh[2].isEnabled)
         try invoke(old[2])
         #expect(events.isEmpty)
+        // Merely sharing a card or a selector with the real Dismiss button
+        // does not give a different control authority to consume the timer.
+        let unrelated = NSButton()
+        unrelated.target = controller
+        unrelated.action = fresh[3].action
+        fresh[3].superview?.addSubview(unrelated)
+        try invoke(unrelated)
+        old[2].isEnabled = true
+        try invoke(old[2])
+        #expect(events.isEmpty)
         try invoke(fresh[2])
         try invoke(fresh[3])
         try invoke(old[0])
-        #expect(events == ["jump tea@3", "snooze 120.0 tea@3", "snooze 300.0 @2"])
+        #expect(events == [
+            .jump(label: "tea", workspace: "3"),
+            .snooze(seconds: 120, label: "tea", workspace: "3"),
+            .snooze(seconds: 300, label: "", workspace: "2"),
+        ])
 
         let other = try buttons(current)
         try #require(other.count == 4)
@@ -89,6 +100,40 @@ struct TimerChecks {
         let unknown = try buttons(#"{"id":7,"label":"new","fireAt":1,"workspace":""}"#)
         try #require(unknown.map(\.title) == ["Snooze 5 min", "Dismiss"])
         try invoke(unknown[1])
-        #expect(events.suffix(2) == ["jump tea@3", "dismiss new@"])
+        #expect(events.suffix(2) == [
+            .jump(label: "tea", workspace: "3"),
+            .dismiss(label: "new", workspace: ""),
+        ])
+    }
+
+    @Test static func timerEventsEncodeWireFormatAndControllerReleases() throws {
+        func wire(_ event: TimerEvent) throws -> [String: Any] {
+            let data = try JSONEncoder().encode(IPCEvent.timer(event))
+            return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        let fired = try wire(.fired(id: 5))
+        #expect(fired["event"] as? String == "timer-fired" && fired["id"] as? Int == 5 && fired.count == 2)
+        let cancel = try wire(.cancel(id: 6))
+        #expect(cancel["event"] as? String == "timer-cancel" && cancel["id"] as? Int == 6 && cancel.count == 2)
+        let cancelAll = try wire(.cancelAll)
+        #expect(cancelAll["event"] as? String == "timer-cancel-all" && cancelAll.count == 1)
+        let snooze = try wire(.snooze(seconds: 30, label: "tea", workspace: "3"))
+        #expect(snooze["event"] as? String == "timer-snooze" && snooze["seconds"] as? Double == 30
+            && snooze["label"] as? String == "tea" && snooze["workspace"] as? String == "3" && snooze.count == 4)
+        let jump = try wire(.jump(label: "tea", workspace: "3"))
+        #expect(jump["event"] as? String == "timer-jump" && jump["label"] as? String == "tea"
+            && jump["workspace"] as? String == "3" && jump.count == 3)
+        let dismiss = try wire(.dismiss(label: "tea", workspace: "3"))
+        #expect(dismiss["event"] as? String == "timer-dismiss" && dismiss["label"] as? String == "tea"
+            && dismiss["workspace"] as? String == "3" && dismiss.count == 3)
+
+        weak var released: TimerController?
+        try autoreleasepool {
+            let menu = NSMenu()
+            let transient = TimerController { _ in }
+            transient.rebuild(menu, running: try [timer(legacy)], now: 0)
+            released = transient
+        }
+        #expect(released == nil)
     }
 }

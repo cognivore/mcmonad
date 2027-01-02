@@ -146,6 +146,15 @@ package struct OverlaySnapshot: Codable, Sendable {
     }
 }
 
+/// Shared snapshot lookup and window/workspace navigation for desktop clients.
+/// Keeps each client off the full `IPCEvent` channel.
+@MainActor
+package protocol DesktopActions {
+    var snapshot: OverlaySnapshot? { get }
+    func focus(_ id: UInt32, _ pid: Int32)
+    func view(_ tag: String)
+}
+
 // MARK: - Ignored-window attribution (Swift -> Haskell -> Swift)
 
 /// One ignored window's identity and live AX frame, sent to the brain so it

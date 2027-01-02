@@ -37,24 +37,7 @@ package final class TimerController: NSObject, NSMenuDelegate {
         category: "Timer"
     )
 
-    // MARK: - Callbacks (wired in Main to socket events)
-
-    /// A timer's deadline passed (by id). The brain drops it from state.
-    package var onFired: ((Int) -> Void)?
-    /// The user cancelled one running timer from the menubar (by id).
-    package var onCancel: ((Int) -> Void)?
-    /// The user cancelled every running timer from the menubar.
-    package var onCancelAll: (() -> Void)?
-    /// The user hit Snooze: start a fresh timer (seconds, label, origin
-    /// workspace) — routed back to the brain so it keeps the original origin.
-    package var onSnooze: ((TimeInterval, String, String) -> Void)?
-    /// The user hit "Jump to workspace": switch to the timer's origin tag.
-    /// Carries (label, workspace) so the brain can journal the jump.
-    package var onJump: ((String, String) -> Void)?
-    /// The user hit "Dismiss" on a reminder card: (label, workspace), for
-    /// the journal. (Snooze/Jump close the card too but report their own
-    /// events, so this fires only for an explicit Dismiss.)
-    package var onDismiss: ((String, String) -> Void)?
+    private let send: (TimerEvent) -> Void
 
     // MARK: - State (mirror of the brain's authoritative list)
 
@@ -74,14 +57,18 @@ package final class TimerController: NSObject, NSMenuDelegate {
     /// Relaid out on add/remove so the stack has no gaps.
     // A card can outlive the brain's running timer. Its own panel identifies
     // it and its immutable timer still carries the original workspace.
-    private var reminders: [(panel: NSPanel, timer: TimerSpec)] = []
+    private typealias Binding = (button: NSButton, events: [TimerEvent])
+    private var reminders: [(panel: NSPanel, actions: [Binding])] = []
 
     private static let reminderWidth: CGFloat = 480
     private static let reminderHeight: CGFloat = 92
     private static let reminderGap: CGFloat = 10
     private static let snoozeSeconds: TimeInterval = 5 * 60
 
-    package override init() { super.init() }
+    package init(send: @escaping (TimerEvent) -> Void) {
+        self.send = send
+        super.init()
+    }
 
     // MARK: - Public API (driven by the brain)
 
@@ -98,7 +85,7 @@ package final class TimerController: NSObject, NSMenuDelegate {
         // because the brain was mid-restart). Re-report it so the brain drops
         // it; we don't re-show the reminder (it already fired once).
         for t in list where firedIds.contains(t.id) {
-            onFired?(t.id)
+            send(.fired(id: t.id))
         }
         updateDisplay()
     }
@@ -119,7 +106,7 @@ package final class TimerController: NSObject, NSMenuDelegate {
             prepareReminder(t).orderFrontRegardless()
             // Tell the brain so it drops the timer from persisted state; the
             // brain answers with a fresh setTimers that no longer carries it.
-            onFired?(t.id)
+            send(.fired(id: t.id))
         }
         updateDisplay()
     }
@@ -177,23 +164,12 @@ package final class TimerController: NSObject, NSMenuDelegate {
             let remaining = max(0, t.fireAt - now)
             let name = t.label.isEmpty ? "Timer" : t.label
             let suffix = t.workspace.isEmpty ? "" : "  ·  \(t.workspace)"
-            menu.addAction("\(Self.format(remaining))  —  \(name)\(suffix)", target: self,
-                           action: #selector(cancelClicked(_:)), representedObject: NSNumber(value: t.id))
+            let id = t.id
+            menu.addAction("\(Self.format(remaining))  —  \(name)\(suffix)", for: self) { $0.send(.cancel(id: id)) }
         }
 
         menu.addItem(.separator())
-        menu.addAction("Cancel all", target: self, action: #selector(cancelAllClicked(_:)))
-    }
-
-    @objc private func cancelClicked(_ sender: NSMenuItem) {
-        guard let id = (sender.representedObject as? NSNumber)?.intValue else { return }
-        // The brain owns the list: report the cancel and let the resulting
-        // setTimers update what we render.
-        onCancel?(id)
-    }
-
-    @objc private func cancelAllClicked(_ sender: Any?) {
-        onCancelAll?()
+        menu.addAction("Cancel all", for: self) { $0.send(.cancelAll) }
     }
 
     // MARK: - Feedback (sound + HUD)
@@ -236,34 +212,38 @@ package final class TimerController: NSObject, NSMenuDelegate {
 
         // Snooze · Jump · Peek · Dismiss. Jump and Peek need a recorded origin;
         // the brain always stamps the current tag on new timers.
-        var buttons: [(title: String, action: Selector, toolTip: String?, enabled: Bool)] = [
-            ("Snooze 5 min", #selector(snoozeReminderClicked(_:)), nil, true),
+        func snooze(_ seconds: TimeInterval) -> TimerEvent {
+            .snooze(seconds: seconds, label: timer.label, workspace: workspace)
+        }
+        var buttons: [(title: String, events: [TimerEvent], toolTip: String?)] = [
+            ("Snooze 5 min", [snooze(Self.snoozeSeconds)], nil),
         ]
         if !workspace.isEmpty {
-            let peekSeconds = Self.validDuration(timer.durationSec)
-            let peekTip = peekSeconds.map { "Jump to \(workspace) and restart this timer for \(Self.format($0))" }
-                ?? "This older timer has no saved duration; use Snooze or start a new timer"
-            buttons.append(("Jump to \(workspace)", #selector(jumpReminderClicked(_:)),
-                            "Switch to the workspace this timer was started from", true))
-            buttons.append(("Peek", #selector(peekReminderClicked(_:)), peekTip, peekSeconds != nil))
+            let jump = TimerEvent.jump(label: timer.label, workspace: workspace)
+            let peek = Self.validDuration(timer.durationSec)
+            let tip = peek.map { "Jump to \(workspace) and restart this timer for \(Self.format($0))" }
+                ?? "This older timer has no saved duration. Use Snooze or start a new timer."
+            buttons.append(("Jump to \(workspace)", [jump], "Switch to the workspace this timer was started from"))
+            buttons.append(("Peek", peek.map { [jump, snooze($0)] } ?? [], tip))
         }
-        buttons.append(("Dismiss", #selector(dismissReminderClicked(_:)), nil, true))
+        buttons.append(("Dismiss", [.dismiss(label: timer.label, workspace: workspace)], nil))
 
         let gap: CGFloat = 8
         let buttonW = (Self.reminderWidth - 32 - CGFloat(buttons.count - 1) * gap) / CGFloat(buttons.count)
-        for (i, spec) in buttons.enumerated() {
+        let actions = buttons.enumerated().map { i, spec -> Binding in
             let button = NSButton(frame: NSRect(x: 16 + CGFloat(i) * (buttonW + gap), y: 14,
                                                 width: buttonW, height: 30))
             button.bezelStyle = .rounded
             button.title = spec.title
             button.toolTip = spec.toolTip
-            button.isEnabled = spec.enabled
+            button.isEnabled = !spec.events.isEmpty
             button.target = self
-            button.action = spec.action
+            button.action = #selector(respond(_:))
             container.addSubview(button)
+            return (button, spec.events)
         }
 
-        reminders.append((panel, timer))
+        reminders.append((panel, actions))
         relayoutReminders()
         return panel
     }
@@ -279,36 +259,12 @@ package final class TimerController: NSObject, NSMenuDelegate {
         return seconds
     }
 
-    @objc private func snoozeReminderClicked(_ sender: NSButton) {
-        guard let r = takeReminder(sender) else { return }
-        // Re-arm via the brain so the snoozed copy keeps the original origin
-        // workspace; it fires (and shows a fresh reminder) after the interval.
-        onSnooze?(Self.snoozeSeconds, r.label, r.workspace)
-    }
-
-    @objc private func jumpReminderClicked(_ sender: NSButton) {
-        guard let r = takeReminder(sender) else { return }
-        onJump?(r.label, r.workspace)
-    }
-
-    @objc private func peekReminderClicked(_ sender: NSButton) {
-        guard let r = reminders.first(where: { $0.panel === sender.window })?.timer,
-              let seconds = Self.validDuration(r.durationSec) else { return }
-        _ = takeReminder(sender)
-        onJump?(r.label, r.workspace)
-        onSnooze?(seconds, r.label, r.workspace)
-    }
-
-    @objc private func dismissReminderClicked(_ sender: NSButton) {
-        guard let r = takeReminder(sender) else { return }
-        onDismiss?(r.label, r.workspace)
-    }
-
-    private func takeReminder(_ sender: NSButton) -> TimerSpec? {
-        guard let index = reminders.firstIndex(where: { $0.panel === sender.window }) else { return nil }
-        let (panel, timer) = reminders.remove(at: index)
-        panel.orderOut(nil)
+    @objc private func respond(_ sender: NSButton) {
+        guard sender.isEnabled, let index = reminders.firstIndex(where: { $0.panel === sender.window }),
+              let choice = reminders[index].actions.first(where: { $0.button === sender }),
+              !choice.events.isEmpty else { return }
+        reminders.remove(at: index).panel.orderOut(nil)
         relayoutReminders()
-        return timer
+        for event in choice.events { send(event) }
     }
 }

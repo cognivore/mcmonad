@@ -52,7 +52,7 @@ let desktop: [Target] = [
         name: "mcmonad-core",
         dependencies: [
             "MCWindowServer", "MCWindowModel", "MCLog", "MCOverlay", "MCMenu", "MCQuery",
-            "MCLinks", "MCTimer", "MCLater", "MCAwake", "MCAsk", "MCIndex", "MCLauncher",
+            "MCLinks", "MCTimer", "MCAwake", "MCAsk", "MCIndex", "MCLauncher",
         ],
         path: "Sources/MCDesktop",
         linkerSettings: [
@@ -72,10 +72,10 @@ let desktop: [Target] = [
     checks("Awake"),
     checks("Capture", ["MCIndex", "MCWindowModel"]),
     checks("Index", ["MCCapture", "MCSearch", "MCWindowModel"]),
-    checks("Later", ["MCCapture"]),
+    checks("Later", ["MCCapture", "MCWindowModel"]),
     checks("Launcher", ["MCWindowModel", "MCAsk", "MCLater", "MCNotice"]),
     checks("Links", ["MCLinkWire"]),
-    checks("Menu", ["MCWindowModel"]),
+    checks("Menu", ["MCWindowModel", "MCAsk", "MCAwake"]),
     checks("Query", ["MCWindowModel"]),
     checks("Search"),
     checks("Timer", ["MCWindowModel"]),

@@ -3,6 +3,16 @@ import CoreGraphics
 
 // MARK: - Events (Swift -> Haskell)
 
+/// Events emitted by the timer widget back to the brain.
+package enum TimerEvent: Equatable, Sendable {
+    case fired(id: Int)
+    case cancel(id: Int)
+    case cancelAll
+    case snooze(seconds: Double, label: String, workspace: String)
+    case jump(label: String, workspace: String)
+    case dismiss(label: String, workspace: String)
+}
+
 package enum IPCEvent: Encodable, Sendable {
     case windowCreated(WindowInfo)
     case windowDestroyed(windowId: UInt32)
@@ -32,12 +42,7 @@ package enum IPCEvent: Encodable, Sendable {
     /// by an `IPCCommand.ignoredAttributionReply` echoing that frame.
     case ignoredAttributionQuery(screenFrame: CGRect, windows: [IgnoredAttributionFact])
     case timerStart(seconds: Double, label: String)
-    case timerSnooze(seconds: Double, label: String, workspace: String)
-    case timerFired(id: Int)
-    case timerCancel(id: Int)
-    case timerCancelAll
-    case timerDismiss(label: String, workspace: String)
-    case timerJump(label: String, workspace: String)
+    case timer(TimerEvent)
     case queryWindowsResponse(windows: [WindowInfo])
     case queryScreensResponse(screens: [ScreenInfo])
     case ready
@@ -133,18 +138,21 @@ package enum IPCEvent: Encodable, Sendable {
             try c.encode(windows, forKey: .windows)
         case .timerStart(let seconds, let label):
             try timer("timer-start", seconds: seconds, label: label)
-        case .timerSnooze(let seconds, let label, let workspace):
-            try timer("timer-snooze", seconds: seconds, label: label, workspace: workspace)
-        case .timerFired(let id):
-            try event("timer-fired", .id, id)
-        case .timerCancel(let id):
-            try event("timer-cancel", .id, id)
-        case .timerCancelAll:
-            try event("timer-cancel-all")
-        case .timerDismiss(let label, let workspace):
-            try timer("timer-dismiss", label: label, workspace: workspace)
-        case .timerJump(let label, let workspace):
-            try timer("timer-jump", label: label, workspace: workspace)
+        case .timer(let timerEvent):
+            switch timerEvent {
+            case .snooze(let seconds, let label, let workspace):
+                try timer("timer-snooze", seconds: seconds, label: label, workspace: workspace)
+            case .fired(let id):
+                try event("timer-fired", .id, id)
+            case .cancel(let id):
+                try event("timer-cancel", .id, id)
+            case .cancelAll:
+                try event("timer-cancel-all")
+            case .dismiss(let label, let workspace):
+                try timer("timer-dismiss", label: label, workspace: workspace)
+            case .jump(let label, let workspace):
+                try timer("timer-jump", label: label, workspace: workspace)
+            }
         case .queryWindowsResponse(let windows):
             try response(.windows, windows)
         case .queryScreensResponse(let screens):

@@ -1,18 +1,49 @@
 import AppKit
 @testable import MCMenu
 import MCWindowModel
+import MCAwake
+import MCAsk
 import Testing
 
 @MainActor
 enum StatusBarChecks {
+    private enum Action: Equatable {
+        case setWhatsUpMonitoring(Bool)
+        case searchWindows
+        case toggleDebugOverlays
+    }
+
+    private final class Menu: MenuServices {
+        var current: OverlaySnapshot?
+        var reads = 0
+        var snapshot: OverlaySnapshot? { reads += 1; return current }
+        var awake: AwakeController?
+        var screenIndexStatus: String?
+        var monitoringMinutes: Int?
+        var recentAsks: ([Ask.Receipt], Ask.Retention)?
+        var focused: [UInt32] = []
+        var tags: [String] = []
+        var actions: [Action] = []
+
+        func focus(_ id: UInt32, _ pid: Int32) {
+            #expect(pid == 11)
+            focused.append(id)
+        }
+
+        func view(_ tag: String) { tags.append(tag) }
+        func setMonitoring(_ enabled: Bool) { actions.append(.setWhatsUpMonitoring(enabled)) }
+        func toggleDebug() { actions.append(.toggleDebugOverlays) }
+        func search() { actions.append(.searchWindows) }
+    }
+
     @Test static func menuReplacesTheWaitingStateAndRoutesBothWindowRows() throws {
         // A detached menu. Never install a status item or query the host's grants.
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let bar = StatusBarController()
+        let waiting = StatusBarController(desktop: Menu()) { Issue.record("No search requested") }
         func titles(_ menu: NSMenu) -> [String] { menu.items.map { $0.isSeparatorItem ? "|" : $0.title } }
 
-        bar.menuWillOpen(menu)
+        waiting.menuWillOpen(menu)
         #expect(titles(menu) == ["mcmonad", "Turn on What's up for 1 hour…", "|", "Search windows…", "|",
                                  "Waiting for state…", "|", "Debug frame overlays", "|", "Quit mcmonad-core"])
         let wire = #"""
@@ -22,12 +53,13 @@ enum StatusBarChecks {
                      "appName":"Notes","title":"Draft","isFocused":true,"isFloating":true}]}]}
         """#
         let snapshot = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(wire.utf8))
-        var reads = 0
-        bar.snapshotProvider = { reads += 1; return snapshot }
-        bar.monitoringMinutes = { 9 }
-        bar.screenIndexStatus = { "ready" }
+        let source = Menu()
+        source.current = snapshot
+        source.screenIndexStatus = "ready"
+        source.monitoringMinutes = 9
+        let bar = StatusBarController(desktop: source, searchWindows: source.search)
         bar.rebuild(menu: menu) { [.init(label: "Screen", value: "denied", ok: false)] }
-        #expect(reads == 1)
+        #expect(source.reads == 1)
         #expect(titles(menu) == [
             "mcmonad", "Turn off What's up · 9 min left", "Screen index: ready", "|", "Search windows…", "|",
             "DISPLAYED", "Workspace \"A\"  Screen 2  [900×700 @ (-900,8)]  · 1 win",
@@ -44,33 +76,45 @@ enum StatusBarChecks {
         #expect(rows[16].target == nil && rows[16].keyEquivalent == "q")
         let permissions = try #require(rows[13].submenu)
         #expect(titles(permissions) == ["✗ Screen: denied", "|", "Open Privacy & Security…", "Copy audit"])
-        var tags: [String] = []
-        bar.onViewWorkspace = { tags.append($0) }
         for workspace in [rows[7], rows[11]] {
-            let selector = NSSelectorFromString("viewWorkspaceClicked:")
-            try #require(workspace.target === bar && workspace.action == selector)
-            _ = bar.perform(selector, with: workspace)
+            let handler = try #require(workspace.target as? NSObject)
+            let selector = try #require(workspace.action)
+            _ = handler.perform(selector, with: workspace)
         }
-        #expect(tags == ["A", "B"])
+        let workspaceTarget = try #require(rows[7].target as? NSObject)
+        let view = try #require(rows[7].action)
+        rows[7].representedObject = 1
+        _ = workspaceTarget.perform(view, with: rows[7])
+        #expect(source.tags == ["A", "B"])
         let empty = try #require(rows[11].submenu?.items.first)
         #expect(empty.title == "(no windows)" && !empty.isEnabled)
         let child = try #require(rows[7].submenu?.items.first)
         #expect(child !== rows[8] && child.indentationLevel == 0 && rows[8].indentationLevel == 1)
-        var focused: [UInt32] = []
-        bar.onFocusWindow = { id, pid in #expect(pid == 11); focused.append(id) }
         for row in [child, rows[8]] {
-            #expect(row.target === bar && row.state == .on && row.title == rows[8].title)
-            let selector = NSSelectorFromString("focusWindowClicked:")
-            try #require(row.action == selector)
-            _ = bar.perform(selector, with: row)
+            #expect(row.state == .on && row.title == rows[8].title)
+            let handler = try #require(row.target as? NSObject)
+            let selector = try #require(row.action)
+            _ = handler.perform(selector, with: row)
         }
-        #expect(focused == [.max, .max])
+        let focus = try #require(rows[8].action)
+        let handler = try #require(rows[8].target as? NSObject)
+        _ = handler.perform(focus, with: rows[7])
+        _ = handler.perform(focus, with: nil)
+        rows[8].representedObject = [NSNumber(value: 1)]
+        _ = handler.perform(focus, with: rows[8])
+        #expect(source.focused == [.max, .max])
+        let nested = try #require(child.target as? NSObject)
+        let nestedAction = try #require(child.action)
+        menu.removeAllItems()
+        _ = nested.perform(nestedAction, with: child)
+        #expect(source.focused == [.max, .max])
+        #expect(source.actions.isEmpty)
     }
 
     @Test static func menuRoutesActionsPermissionsWithoutWarningAndModeMarker() throws {
+        _ = NSApplication.shared
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let bar = StatusBarController()
         func titles(_ menu: NSMenu) -> [String] { menu.items.map { $0.isSeparatorItem ? "|" : $0.title } }
 
         let wire = #"""
@@ -78,8 +122,10 @@ enum StatusBarChecks {
          "screens":[{"screenId":1,"workspaceTag":"1","isActive":true,"frame":{"x":0,"y":0,"w":800,"h":600},"windows":[]}]}
         """#
         let snapshot = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(wire.utf8))
-        bar.snapshotProvider = { snapshot }
-        bar.monitoringMinutes = { 12 }
+        let source = Menu()
+        source.current = snapshot
+        source.monitoringMinutes = 12
+        let bar = StatusBarController(desktop: source, searchWindows: source.search)
         bar.rebuild(menu: menu) {
             [.init(label: "Accessibility", value: "granted", ok: true),
              .init(label: "Bundle", value: "/app", ok: nil)]
@@ -98,29 +144,41 @@ enum StatusBarChecks {
         #expect(titles(permissions) == [
             "✓ Accessibility: granted", "   Bundle: /app", "|", "Open Privacy & Security…", "Copy audit",
         ])
-        #expect(permissions.items[3].target === bar
-            && permissions.items[3].action == NSSelectorFromString("openPrivacyClicked:"))
-        #expect(permissions.items[4].target === bar
-            && permissions.items[4].action == NSSelectorFromString("copyAuditClicked:"))
-
-        var monitoring: [Bool] = []
-        var searched = 0
-        var debugToggled = 0
-        bar.onSetWhatsUpMonitoring = { monitoring.append($0) }
-        bar.onSearchWindows = { searched += 1 }
-        bar.onToggleDebugOverlays = { debugToggled += 1 }
-
-        for (row, name) in [(rows[1], "toggleWhatsUpMonitoring:"),
-                            (rows[3], "searchWindowsClicked:"),
-                            (rows[9], "toggleDebugClicked:")] {
-            let selector = NSSelectorFromString(name)
-            try #require(row.target === bar && row.action == selector)
-            _ = bar.perform(selector, with: row)
+        for item in permissions.items.suffix(2) {
+            #expect(item.target != nil && item.action != nil && item.isEnabled)
         }
-        #expect(monitoring == [false] && searched == 1 && debugToggled == 1)
+
+        // A Stop command retains its meaning even when the interval expires while the menu is open.
+        source.monitoringMinutes = nil
+        for index in [1, 3, 9] {
+            let row = rows[index]
+            try #require(row.target != nil && row.action != nil)
+            menu.performActionForItem(at: index)
+        }
+        let retired = try #require(rows[3].target as? NSObject)
+        let selector = try #require(rows[3].action)
+        rows[3].isEnabled = false
+        _ = retired.perform(selector, with: rows[3])
+        rows[3].isEnabled = true
+        bar.rebuild(menu: menu) { [] }
+        _ = retired.perform(selector, with: rows[3])
+        #expect(source.actions == [.setWhatsUpMonitoring(false), .searchWindows, .toggleDebugOverlays])
 
         // Updating the mode marker before setup() stays a no-op without installing a status item.
         bar.updateWorkspace("1 \u{2020}")
         bar.updateWorkspace("1")
+
+        weak var released: StatusBarController?
+        let detached = NSMenu()
+        detached.autoenablesItems = false
+        autoreleasepool {
+            let transient = StatusBarController(desktop: source) {
+                Issue.record("A menu outlived its controller and delivered a command")
+            }
+            transient.rebuild(menu: detached) { [] }
+            released = transient
+        }
+        #expect(released == nil)
+        detached.performActionForItem(at: 3)
     }
 }

@@ -35,8 +35,43 @@ package final class StatusBarSlot {
     }
 }
 
+/// AppKit holds targets weakly. The row owns its action and the
+/// action borrows the controller. A removed row or a different sender
+/// cannot run the command, even if it has the same title or tag.
+@MainActor
+private final class MenuAction: NSObject {
+    private weak var root: NSMenu?
+    private weak var row: NSMenuItem?
+    private let run: () -> Void
+
+    init(_ row: NSMenuItem, run: @escaping () -> Void) {
+        root = row.menu?.menuRoot
+        self.row = row
+        self.run = run
+    }
+
+    @objc func selectRow(_ sender: Any?) {
+        guard let row, let root, row.menu?.menuRoot === root,
+              row.isEnabled, sender as? NSMenuItem === row,
+              row.target === self, row.representedObject as? MenuAction === self else { return }
+        run()
+    }
+}
+
+@MainActor
+extension NSMenuItem {
+    package func addSubmenu() -> NSMenu {
+        let sub = NSMenu()
+        submenu = sub
+        return sub
+    }
+}
+
 @MainActor
 extension NSMenu {
+    // Removed submenus may still hold their own rows.
+    fileprivate var menuRoot: NSMenu { supermenu?.menuRoot ?? self }
+
     @discardableResult
     package func addNote(_ title: String) -> NSMenuItem {
         let item = addItem(withTitle: title, action: nil, keyEquivalent: "")
@@ -45,24 +80,21 @@ extension NSMenu {
     }
 
     @discardableResult
-    package func addAction(_ title: String, target: AnyObject, action: Selector,
-                           representedObject: Any? = nil, checked: Bool = false,
-                           indentation: Int = 0) -> NSMenuItem {
-        let item = addItem(withTitle: title, action: action, keyEquivalent: "")
+    package func addAction<Owner: AnyObject>(_ title: String, for owner: Owner,
+                                             checked: Bool = false, indentation: Int = 0,
+                                             _ action: @escaping (Owner) -> Void) -> NSMenuItem {
+        let item = addItem(withTitle: title, action: #selector(MenuAction.selectRow(_:)), keyEquivalent: "")
+        let target = MenuAction(item) { [weak owner] in
+            if let owner { action(owner) }
+        }
+        item.representedObject = target
         item.target = target
-        item.representedObject = representedObject
         if checked { item.state = .on }
-        if indentation != 0 { item.indentationLevel = indentation }
+        item.indentationLevel = indentation
         return item
     }
 
-    package func addSubmenu(_ title: String, target: AnyObject? = nil,
-                            action: Selector? = nil, representedObject: Any? = nil) -> NSMenu {
-        let item = addItem(withTitle: title, action: action, keyEquivalent: "")
-        item.target = target
-        item.representedObject = representedObject
-        let sub = NSMenu()
-        item.submenu = sub
-        return sub
+    package func addSubmenu(_ title: String) -> NSMenu {
+        addItem(withTitle: title, action: nil, keyEquivalent: "").addSubmenu()
     }
 }

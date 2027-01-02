@@ -388,11 +388,11 @@ enum WindowCommandChecks {
 
         let start = try jsonObject(IPCEvent.timerStart(seconds: 60, label: "tea"))
         #expect(Set(start.keys) == ["event", "seconds", "label"])
-        let snooze = try jsonObject(IPCEvent.timerSnooze(seconds: 30, label: "tea", workspace: "3"))
+        let snooze = try jsonObject(IPCEvent.timer(.snooze(seconds: 30, label: "tea", workspace: "3")))
         #expect(Set(snooze.keys) == ["event", "seconds", "label", "workspace"])
-        let dismiss = try jsonObject(IPCEvent.timerDismiss(label: "tea", workspace: "3"))
+        let dismiss = try jsonObject(IPCEvent.timer(.dismiss(label: "tea", workspace: "3")))
         #expect(Set(dismiss.keys) == ["event", "label", "workspace"])
-        let jump = try jsonObject(IPCEvent.timerJump(label: "tea", workspace: "3"))
+        let jump = try jsonObject(IPCEvent.timer(.jump(label: "tea", workspace: "3")))
         #expect(Set(jump.keys) == ["event", "label", "workspace"])
 
         let rectA = CGRect(x: 1, y: 2, width: 30, height: 40)

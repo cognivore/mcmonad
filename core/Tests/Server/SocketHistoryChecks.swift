@@ -33,7 +33,7 @@ enum SocketHistoryChecks {
             let work = Task { @MainActor in
                 for await _ in waiting {}
                 if id == 1 {
-                    server.send(.timerFired(id: id))
+                    server.send(.timer(.fired(id: id)))
                 } else {
                     server.sendRaw(Data(#"{"event":"timer-fired","id":2}"#.utf8))
                 }
@@ -42,7 +42,7 @@ enum SocketHistoryChecks {
                 gate.finish()
                 await work.value
             }
-            server.send(.timerCancel(id: id))
+            server.send(.timer(.cancel(id: id)))
         }
     }
 
@@ -102,7 +102,7 @@ enum SocketHistoryChecks {
         // Its position fences all earlier sends, so no negative read timeout
         // or guessed callback delay is needed to detect stale replies.
         let replacement = try #require(current)
-        server.send(.timerCancelAll)
+        server.send(.timer(.cancelAll))
         let observed = try await Reply.next(replacement)
         #expect(observed == Reply(event: "timer-cancel-all", id: nil))
         try await replacement.close()
@@ -118,7 +118,7 @@ enum SocketHistoryChecks {
                 return
             }
             admitted.append(id)
-            if id == 255 { server?.send(.timerCancelAll) }
+            if id == 255 { server?.send(.timer(.cancelAll)) }
         }
         let peer = try SocketPeer(server)
         let body = (0..<256).map { "{\"cmd\":\"set-workspace-indicator\",\"tag\":\"\($0)\"}\n" }.joined()
@@ -157,7 +157,7 @@ enum SocketHistoryChecks {
         var admitted = 0
         server.onCommand = { [weak server] _ in
             admitted += 1
-            server?.send(.timerCancelAll)
+            server?.send(.timer(.cancelAll))
         }
         let peer = try SocketPeer(server)
         var full = Data(#"{"cmd":"query-windows"}"#.utf8)
@@ -197,7 +197,7 @@ enum SocketHistoryChecks {
         var payload = Data(#"{"response":"screens","screens":[]}"#.utf8)
         payload.append(Data(repeating: 0x20, count: 1 << 18))
         server.sendRaw(payload)
-        server.send(.timerCancelAll)
+        server.send(.timer(.cancelAll))
         payload.append(0x0a)
         let received = try await peer.read(count: payload.count)
         #expect(received == payload)
@@ -236,12 +236,12 @@ enum SocketHistoryChecks {
         switch limit {
         case .messages:
             server.sendRaw(Data(repeating: 0x20, count: 1 << 20))
-            for _ in 0..<SocketWriter.maxPending { server.send(.timerCancelAll) }
+            for _ in 0..<SocketWriter.maxPending { server.send(.timer(.cancelAll)) }
         case .bytes:
             let line = Data(repeating: 0x20, count: SocketServer.maxLineBytes)
             server.sendRaw(line)
             server.sendRaw(line)
-            server.send(.timerCancelAll)
+            server.send(.timer(.cancelAll))
         }
         try await stalled.waitForDisconnect()
         #expect(start.duration(to: .now) < .seconds(1), "A full queue should disconnect before the write timeout.")

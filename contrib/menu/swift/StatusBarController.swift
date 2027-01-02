@@ -11,6 +11,16 @@ import AppKit
 // Items…" under Permissions): model claude-opus-5-5; reasoning effort
 // unavailable (not exposed by the harness).
 
+@MainActor
+package protocol MenuServices: DesktopActions {
+    var awake: AwakeController? { get }
+    var screenIndexStatus: String? { get }
+    var monitoringMinutes: Int? { get }
+    var recentAsks: ([Ask.Receipt], Ask.Retention)? { get }
+    func setMonitoring(_ enabled: Bool)
+    func toggleDebug()
+}
+
 /// The mcmonad-core menubar item.
 ///
 /// Displays:
@@ -26,38 +36,15 @@ import AppKit
 ///     then a debug-overlays toggle at the bottom.
 @MainActor
 package final class StatusBarController: NSObject, NSMenuDelegate {
-    package override init() { super.init() }
-
     private lazy var statusBar = StatusBarSlot(delegate: self)
+    private let desktop: any MenuServices
+    private let searchWindows: () -> Void
 
-    /// Snapshot read at menu-open time, supplied by the OverlayManager.
-    /// `() -> OverlaySnapshot?` so we always get the freshest value.
-    package var snapshotProvider: (() -> OverlaySnapshot?)?
-    /// The screen index's one-line status, read fresh on every open.
-    package var screenIndexStatus: (() -> String)?
-    /// The receipts of recent questions to the models, newest first, and the
-    /// policy they are kept under.
-    package var recentAsks: (() -> ([Ask.Receipt], Ask.Retention))?
-    package var monitoringMinutes: (() -> Int?)?
-    package var onSetWhatsUpMonitoring: ((Bool) -> Void)?
-    /// Keep awake; nil when this MCMonadCore.app has no `awake`.
-    package var awake: AwakeController?
-
-    /// Fires when the user clicks the "Debug frame overlays" item.
-    /// The main module wires this to send `menuToggleDebug` to Haskell.
-    package var onToggleDebugOverlays: (() -> Void)?
-
-    /// Fires when the user clicks a window entry inside a workspace
-    /// submenu. The main module wires this to send `menuFocusWindow`.
-    package var onFocusWindow: ((UInt32, Int32) -> Void)?
-
-    /// Fires when the user clicks a workspace row. The main module
-    /// wires this to send `menuViewWorkspace`.
-    package var onViewWorkspace: ((String) -> Void)?
-
-    /// Fires when the user clicks "Search windows…". The main module
-    /// wires this to open the fuzzy window-search dropdown.
-    package var onSearchWindows: (() -> Void)?
+    package init(desktop: any MenuServices, searchWindows: @escaping () -> Void) {
+        self.desktop = desktop
+        self.searchWindows = searchWindows
+        super.init()
+    }
 
     package func setup() {
         statusBar.show()
@@ -65,11 +52,10 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     /// Redraws the per-screen tag icon from the latest cached snapshot.
-    /// Call after every overlay-snapshot push and every screen-count
-    /// change (see StatusBarController wiring in Main.swift).
+    /// Call after every overlay-snapshot push and every screen-count change.
     package func refreshIcon() {
         guard let button = statusBar.button else { return }
-        let screens = snapshotProvider?()?.screens ?? []
+        let screens = desktop.snapshot?.screens ?? []
         guard !screens.isEmpty else {
             button.image = Self.fallbackIcon()
             button.title = modeMarker ?? ""
@@ -188,21 +174,21 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
 
     func rebuild(menu: NSMenu, audit: () -> [PermissionAudit.Line]) {
         menu.removeAllItems()
-        let snapshot = snapshotProvider?()
+        let snapshot = desktop.snapshot
 
         menu.addNote("mcmonad")
-        let minutes = monitoringMinutes?()
+        let minutes = desktop.monitoringMinutes
         let title = minutes.map { "Turn off What's up · \($0) min left" } ?? "Turn on What's up for 1 hour…"
-        menu.addAction(title, target: self, action: #selector(toggleWhatsUpMonitoring(_:)), checked: minutes != nil)
-        if let status = screenIndexStatus?() {
+        menu.addAction(title, for: self, checked: minutes != nil) { $0.toggleMonitoring(stopping: minutes != nil) }
+        if let status = desktop.screenIndexStatus {
             menu.addNote("Screen index: \(status)")
         }
-        if let (receipts, retention) = recentAsks?() {
+        if let (receipts, retention) = desktop.recentAsks {
             addAsks(receipts, retention: retention, to: menu)
         }
-        if let awake { addAwake(awake, to: menu) }
+        if let awake = desktop.awake { addAwake(awake, to: menu) }
         menu.addItem(.separator())
-        menu.addAction("Search windows…", target: self, action: #selector(searchWindowsClicked(_:)))
+        menu.addAction("Search windows…", for: self) { $0.searchWindows() }
         menu.addItem(.separator())
 
         if let snapshot {
@@ -224,8 +210,9 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        menu.addAction("Debug frame overlays", target: self, action: #selector(toggleDebugClicked(_:)),
-                       checked: snapshot?.debugOverlays == true)
+        menu.addAction("Debug frame overlays", for: self, checked: snapshot?.debugOverlays == true) {
+            $0.desktop.toggleDebug()
+        }
         menu.addItem(.separator())
         // Quit follows the application responder chain.
         menu.addItem(withTitle: "Quit mcmonad-core", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -270,12 +257,12 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
                 for h in holders { sub.addNote("   \(h.process) (pid \(h.pid)): \(h.what)") }
             }
             sub.addItem(.separator())
-            sub.addAction("Stop (normal sleep comes back)", target: self, action: #selector(stopAwakeClicked(_:)))
+            sub.addAction("Stop (normal sleep comes back)", for: self) { $0.desktop.awake?.stop() }
         } else {
             sub.addNote("Locked and dark with the lid closed; then the Mac sleeps")
             sub.addNote("Or type “awake 2h” in the launcher")
             for choice in AwakeController.choices {
-                sub.addAction(choice.title, target: self, action: #selector(startAwakeClicked(_:)), representedObject: choice.length)
+                sub.addAction(choice.title, for: self) { $0.desktop.awake?.start(length: choice.length) }
             }
             if let outcome = awake.outcome {
                 sub.addItem(.separator())
@@ -287,7 +274,7 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         if AwakeController.guardStatus != .enabled {
             sub.addItem(.separator())
             sub.addNote("⚠ Guard \(AwakeController.guardLine)")
-            sub.addAction("Open Login Items…", target: self, action: #selector(openLoginItemsClicked(_:)))
+            sub.addAction("Open Login Items…", for: self) { _ in AwakeController.openLoginItems() }
         }
     }
 
@@ -303,11 +290,19 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             submenu.addNote("\(mark)\(line.label): \(line.value)")
         }
         submenu.addItem(.separator())
-        submenu.addAction("Open Privacy & Security…", target: self, action: #selector(openPrivacyClicked(_:)))
-        if awake != nil {
-            submenu.addAction("Open Login Items…", target: self, action: #selector(openLoginItemsClicked(_:)))
+        submenu.addAction("Open Privacy & Security…", for: self) { _ in
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+                NSWorkspace.shared.open(url)
+            }
         }
-        submenu.addAction("Copy audit", target: self, action: #selector(copyAuditClicked(_:)))
+        if desktop.awake != nil {
+            submenu.addAction("Open Login Items…", for: self) { _ in AwakeController.openLoginItems() }
+        }
+        submenu.addAction("Copy audit", for: self) { _ in
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(PermissionAudit.report(), forType: .string)
+        }
     }
 
     private enum Workspace {
@@ -335,17 +330,17 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             title = "Workspace \"\(tag)\"  (hidden)  · \(windows.count) win"
         }
 
-        let submenu = menu.addSubmenu(title, target: self, action: #selector(viewWorkspaceClicked(_:)), representedObject: tag)
+        let submenu = menu.addAction(title, for: self) { $0.desktop.view(tag) }.addSubmenu()
         if windows.isEmpty { submenu.addNote("(no windows)") }
         // Each window appears both in the submenu and directly below its workspace.
         for window in windows {
-            // Encode (windowId, pid) in representedObject as an NSArray
-            let ref = [NSNumber(value: window.windowId), NSNumber(value: window.pid)]
-            let rowTitle = titleForWindow(window)
-            submenu.addAction(rowTitle, target: self, action: #selector(focusWindowClicked(_:)),
-                              representedObject: ref, checked: window.isFocused)
-            menu.addAction(rowTitle, target: self, action: #selector(focusWindowClicked(_:)),
-                           representedObject: ref, checked: window.isFocused, indentation: 1)
+            let title = titleForWindow(window)
+            let id = window.windowId, pid = window.pid
+            for (list, depth) in [(submenu, 0), (menu, 1)] {
+                list.addAction(title, for: self, checked: window.isFocused, indentation: depth) {
+                    $0.desktop.focus(id, pid)
+                }
+            }
         }
     }
 
@@ -364,10 +359,10 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func toggleWhatsUpMonitoring(_ sender: NSMenuItem) {
+    private func toggleMonitoring(stopping: Bool) {
         // A menu left open past expiry still offers Stop. It must not start another interval.
-        if sender.state == .on {
-            onSetWhatsUpMonitoring?(false)
+        if stopping {
+            desktop.setMonitoring(false)
             return
         }
         let alert = NSAlert()
@@ -381,54 +376,6 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
             """
         alert.addButton(withTitle: "Start for 1 hour")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { onSetWhatsUpMonitoring?(true) }
-    }
-
-    @objc private func toggleDebugClicked(_ sender: Any?) {
-        onToggleDebugOverlays?()
-    }
-
-    @objc private func openPrivacyClicked(_ sender: Any?) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    @objc private func startAwakeClicked(_ sender: NSMenuItem) {
-        guard let length = sender.representedObject as? String else { return }
-        awake?.start(length: length)
-    }
-
-    @objc private func stopAwakeClicked(_ sender: Any?) {
-        awake?.stop()
-    }
-
-    @objc private func openLoginItemsClicked(_ sender: Any?) {
-        AwakeController.openLoginItems()
-    }
-
-    @objc private func copyAuditClicked(_ sender: Any?) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(PermissionAudit.report(), forType: .string)
-    }
-
-    @objc private func searchWindowsClicked(_ sender: Any?) {
-        onSearchWindows?()
-    }
-
-    @objc private func focusWindowClicked(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem,
-              let arr  = item.representedObject as? [NSNumber],
-              arr.count == 2 else { return }
-        let wid = arr[0].uint32Value
-        let pid = arr[1].int32Value
-        onFocusWindow?(wid, pid)
-    }
-
-    @objc private func viewWorkspaceClicked(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem,
-              let tag = item.representedObject as? String else { return }
-        onViewWorkspace?(tag)
+        if alert.runModal() == .alertFirstButtonReturn { desktop.setMonitoring(true) }
     }
 }

@@ -1,5 +1,6 @@
 @testable import MCLater
 @testable import MCCapture
+import MCWindowModel
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 //
 // The protocol fixtures are what beads-mcmonad's
@@ -200,8 +201,16 @@ enum LaterChecks {
 
     @MainActor
     @Test static func checkMenu() throws {
+        _ = NSApplication.shared
         // Detached menu with cli: nil — never installs a status item or starts a timer.
-        let controller = LaterController(cli: nil)
+        var events: [LaterController.Event] = []
+        struct Desktop: DesktopActions {
+            var snapshot: OverlaySnapshot? { nil }
+            func focus(_ id: UInt32, _ pid: Int32) { Issue.record("Unexpected focus") }
+            func view(_ tag: String) { Issue.record("Unexpected workspace switch") }
+        }
+        let desktop = Desktop()
+        let controller = LaterController(cli: nil, desktop: desktop) { events.append($0) }
         let menu = NSMenu()
         menu.autoenablesItems = false
         func titles(_ menu: NSMenu) -> [String] { menu.items.map { $0.isSeparatorItem ? "|" : $0.title } }
@@ -212,11 +221,7 @@ enum LaterChecks {
             "Open the graph, with screenshots…", "Browse in the launcher", "Save the focused window for later…",
         ])
         #expect(!menu.items[0].isEnabled && menu.items[0].action == nil)
-
-        var opened: [BeadID?] = []
-        var typed: [String] = []
-        controller.onOpenLauncher = { opened.append($0) }
-        controller.onOpenLauncherWithText = { typed.append($0) }
+        #expect(events.isEmpty)
 
         let now = try #require(Date.iso("2026-11-15T23:00:00Z"))
         let fault = LaterFault.missing(cli: "/no/later")
@@ -224,23 +229,31 @@ enum LaterChecks {
         let rows = menu.items
         try #require(rows.count == 9)
         #expect(rows[0].title == "Later — 1 ready · 0 started · 1 waiting" && !rows[0].isEnabled)
-        #expect(rows[1].title.hasPrefix("◆ check pangram API") && rows[1].representedObject as? String == "later-u3r")
+        #expect(rows[1].title.hasPrefix("◆ check pangram API"))
         #expect(rows[2].isSeparatorItem)
         #expect(rows[3].title.hasPrefix("⚠ ") && !rows[3].isEnabled)
-        #expect(rows[4].title == "Copy the error" && rows[4].target === controller
-            && rows[4].action == NSSelectorFromString("copyFaultClicked:"))
+        #expect(rows[4].title == "Copy the error" && rows[4].target != nil && rows[4].action != nil)
         #expect(rows[5].isSeparatorItem)
-        #expect(rows[6].title == "Open the graph, with screenshots…" && rows[6].target === controller
-            && rows[6].action == NSSelectorFromString("viewClicked:"))
+        #expect(rows[6].title == "Open the graph, with screenshots…" && rows[6].target != nil
+                && rows[6].action != nil)
 
-        for (row, name) in [(rows[1], "openBeadClicked:"),
-                            (rows[7], "browseClicked:"),
-                            (rows[8], "saveClicked:")] {
-            let selector = NSSelectorFromString(name)
-            try #require(row.target === controller && row.action == selector)
-            _ = controller.perform(selector, with: row)
+        for index in [1, 7, 8] {
+            try #require(rows[index].target != nil && rows[index].isEnabled && rows[index].action != nil)
+            menu.performActionForItem(at: index)
         }
-        #expect(opened == [BeadID(raw: "later-u3r"), nil])
-        #expect(typed == ["later "])
+        let target = try #require(rows[1].target as? NSObject)
+        let selector = try #require(rows[1].action)
+        rows[1].representedObject = 42
+        _ = target.perform(selector, with: rows[1])
+        #expect(events == [.openLauncher(BeadID(raw: "later-u3r")), .openLauncher(nil), .openCommand("later ")])
+
+        weak var released: LaterController?
+        autoreleasepool {
+            let detached = NSMenu()
+            let transient = LaterController(cli: nil, desktop: desktop) { _ in }
+            transient.rebuild(detached, snapshot: nil, fault: nil, now: now)
+            released = transient
+        }
+        #expect(released == nil)
     }
 }

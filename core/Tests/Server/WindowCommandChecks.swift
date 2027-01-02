@@ -219,19 +219,47 @@ enum WindowCommandChecks {
 
     @Test static func creationAndQueryShareFlatWindowFields() throws {
         let window = WindowInfo(
-            windowId: 3, pid: 7, title: nil, appName: "Editor", bundleId: nil, subrole: nil,
+            windowId: 3, pid: 7, title: "Draft", appName: "Editor", bundleId: "test.editor", subrole: "AXSheet",
             isDialog: true, isFixedSize: false, hasCloseButton: true, hasFullscreenButton: false,
             frame: CGRect(x: -8, y: 3, width: 40, height: 5)
         )
-        let event = try JSONEncoder().encode(IPCEvent.windowCreated(window))
-        var fields = try #require(try JSONSerialization.jsonObject(with: event) as? [String: Any])
+        var fields = try jsonObject(IPCEvent.windowCreated(window))
         #expect(fields.removeValue(forKey: "event") as? String == "window-created")
-        #expect(fields["title"] is NSNull && fields["bundleId"] is NSNull && fields["subrole"] is NSNull)
+        #expect(fields["title"] as? String == "Draft")
+        #expect(fields["appName"] as? String == "Editor")
+        #expect(fields["bundleId"] as? String == "test.editor")
+        #expect(fields["subrole"] as? String == "AXSheet")
         #expect(fields["frame"] as? [String: Int] == ["x": -8, "y": 3, "w": 40, "h": 5])
-        let query = try JSONEncoder().encode(IPCEvent.queryWindowsResponse(windows: [window]))
-        let response = try #require(try JSONSerialization.jsonObject(with: query) as? [String: Any])
+        let response = try jsonObject(IPCEvent.queryWindowsResponse(windows: [window]))
         #expect(response["response"] as? String == "windows")
         #expect(response["windows"] as? NSArray == [fields] as NSArray)
+    }
+
+    @Test static func descriptionsReadLegacyOmissionsAndAlwaysWriteTheirKeys() throws {
+        let common: [String: Any] = [
+            "windowId": 5, "pid": 9, "frame": ["x": -12, "y": 4, "w": 320, "h": 240],
+            "isDialog": false, "isFixedSize": true, "hasCloseButton": true, "hasFullscreenButton": false,
+        ]
+        let keys = ["title", "appName", "bundleId", "subrole"]
+        for key in keys {
+            for value: Any? in [nil, NSNull(), "", "Draft 📂"] {
+                var old = common
+                old[key] = value
+                old["futureField"] = ["ignored": true]
+                let wire = try JSONSerialization.data(withJSONObject: old)
+                let window = try JSONDecoder().decode(WindowInfo.self, from: wire)
+                var expected = common
+                for field in keys { expected[field] = NSNull() }
+                expected[key] = value ?? NSNull()
+                let record = try jsonObject(window)
+                #expect(record as NSDictionary == expected as NSDictionary)
+                var event = try jsonObject(IPCEvent.windowCreated(window))
+                #expect(event.removeValue(forKey: "event") as? String == "window-created")
+                #expect(event as NSDictionary == expected as NSDictionary)
+                let response = try jsonObject(IPCEvent.queryWindowsResponse(windows: [window]))
+                #expect(response["windows"] as? NSArray == [expected] as NSArray)
+            }
+        }
     }
 
     private static func jsonObject(_ value: some Encodable) throws -> [String: Any] {
@@ -372,7 +400,10 @@ enum WindowCommandChecks {
         try check(WindowInfo.self, [
             "windowId": 1, "pid": 2, "frame": rect, "isDialog": false, "isFixedSize": false,
             "hasCloseButton": true, "hasFullscreenButton": true,
-        ], [("title", 1), ("windowId", -1), ("isDialog", "false"), ("frame", badX)])
+        ], [
+            ("title", 1), ("appName", ["Editor"]), ("bundleId", false), ("subrole", ["name": "dialog"]),
+            ("windowId", -1), ("isDialog", "false"), ("frame", badX),
+        ])
         try check(ScreenInfo.self, ["screenId": 0, "frame": rect], [
             ("screenId", "0"), ("screenId", 1.5), ("uuid", 1), ("name", false), ("role", "left"), ("frame", short),
         ])

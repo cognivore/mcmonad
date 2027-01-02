@@ -6,8 +6,7 @@ let windowProtocolVersion = 22
 enum WireKey: String, CodingKey {
     case protocolVersion
     case event, response, cmd, windowId, windowIds, pid, want
-    case title, appName, bundleId, subrole, isDialog, isFixedSize, hasCloseButton, hasFullscreenButton
-    case frame, frames, screens, hotkeyId, hotkeys, tag, x, y, on, snapshot, mode
+    case title, frame, frames, screens, hotkeyId, hotkeys, tag, x, y, on, snapshot, mode
     case seconds, label, workspace, id, timers, screenFrame, windows, bundleIds
     case senderPids, issued, args, reply, retarget, quiet, from
 }

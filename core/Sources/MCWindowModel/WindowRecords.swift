@@ -32,13 +32,30 @@ package struct FlatRect: Codable, Sendable {
 
 // MARK: - WindowInfo
 
+/// Protocol 22 writes unavailable WindowInfo text as JSON null.
+/// A missing key in an older record still reads as nil.
+@propertyWrapper
+package struct NullableText: Codable, Sendable {
+    package let wrappedValue: String?
+
+    fileprivate init(_ text: String?) { wrappedValue = text }
+    package init(from decoder: Decoder) throws { wrappedValue = try Optional<String>(from: decoder) }
+    package func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+private extension KeyedDecodingContainer {
+    func decode(_: NullableText.Type, forKey key: Key) throws -> NullableText {
+        try NullableText(decodeIfPresent(String.self, forKey: key))
+    }
+}
+
 package struct WindowInfo: Codable, Sendable {
     package let windowId: UInt32
     package let pid: Int32
-    package let title: String?
-    package let appName: String?
-    package let bundleId: String?
-    package let subrole: String?
+    @NullableText package var title: String?
+    @NullableText package var appName: String?
+    @NullableText package var bundleId: String?
+    @NullableText package var subrole: String?
     package let isDialog: Bool
     package let isFixedSize: Bool
     package let hasCloseButton: Bool
@@ -52,36 +69,15 @@ package struct WindowInfo: Codable, Sendable {
     ) {
         self.windowId = windowId
         self.pid = pid
-        self.title = title
-        self.appName = appName
-        self.bundleId = bundleId
-        self.subrole = subrole
+        self._title = NullableText(title)
+        self._appName = NullableText(appName)
+        self._bundleId = NullableText(bundleId)
+        self._subrole = NullableText(subrole)
         self.isDialog = isDialog
         self.isFixedSize = isFixedSize
         self.hasCloseButton = hasCloseButton
         self.hasFullscreenButton = hasFullscreenButton
         self._frame = FlatRect(frame)
-    }
-
-    // Explicit encode preserves JSON nulls for absent optional strings on the wire.
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: WireKey.self)
-        try encodeFields(into: &c)
-    }
-
-    // Shared by full queries and the top-level window-created event.
-    func encodeFields(into c: inout KeyedEncodingContainer<WireKey>) throws {
-        try c.encode(windowId, forKey: .windowId)
-        try c.encode(pid, forKey: .pid)
-        try c.encode(title, forKey: .title)
-        try c.encode(appName, forKey: .appName)
-        try c.encode(bundleId, forKey: .bundleId)
-        try c.encode(subrole, forKey: .subrole)
-        try c.encode(isDialog, forKey: .isDialog)
-        try c.encode(isFixedSize, forKey: .isFixedSize)
-        try c.encode(hasCloseButton, forKey: .hasCloseButton)
-        try c.encode(hasFullscreenButton, forKey: .hasFullscreenButton)
-        try c.encode(_frame, forKey: .frame)
     }
 }
 
@@ -128,6 +124,11 @@ package struct WindowTarget: Decodable, Hashable, Sendable {
     package init(from decoder: Decoder) throws {
         self = try decoder.container(keyedBy: WireKey.self).windowTarget()
     }
+
+    func encode(into c: inout KeyedEncodingContainer<WireKey>) throws {
+        try c.encode(windowId, forKey: .windowId)
+        try c.encode(pid, forKey: .pid)
+    }
 }
 
 package struct FrameAssignment: Codable, Sendable {
@@ -154,8 +155,7 @@ package struct FrameAssignment: Codable, Sendable {
 
     package func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: WireKey.self)
-        try c.encode(windowId, forKey: .windowId)
-        try c.encode(pid, forKey: .pid)
+        try target.encode(into: &c)
         try c.encode(_frame, forKey: .frame)
     }
 

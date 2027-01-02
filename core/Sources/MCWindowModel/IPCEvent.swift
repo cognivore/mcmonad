@@ -61,8 +61,8 @@ package enum IPCEvent: Encodable, Sendable {
             try c.encode(entries, forKey: key)
         }
         func window(_ name: String, _ target: WindowTarget) throws {
-            try event(name, .windowId, target.windowId)
-            try c.encode(target.pid, forKey: .pid)
+            try event(name)
+            try target.encode(into: &c)
         }
         func timer(_ name: String, seconds: Double? = nil, label: String, workspace: String? = nil) throws {
             try event(name)
@@ -74,7 +74,7 @@ package enum IPCEvent: Encodable, Sendable {
         switch self {
         case .windowCreated(let info):
             try event("window-created")
-            try info.encodeFields(into: &c)
+            try info.encode(to: encoder)
         case .windowDestroyed(let windowId):
             try event("window-destroyed", .windowId, windowId)
         case .windowTitleChanged(let target, let title):
@@ -106,10 +106,7 @@ package enum IPCEvent: Encodable, Sendable {
             try event("link-opened", .id, id)
             try c.encode(senderPids, forKey: .senderPids)
             try c.encode(retarget, forKey: .retarget)
-            if let lastUsed {
-                try c.encode(lastUsed.windowId, forKey: .windowId)
-                try c.encode(lastUsed.pid, forKey: .pid)
-            }
+            try lastUsed?.encode(into: &c)
         case .workspaceRequest(let id, let issued, let pids, let args):
             try event("workspace-request", .id, id)
             try c.encode(issued, forKey: .issued)

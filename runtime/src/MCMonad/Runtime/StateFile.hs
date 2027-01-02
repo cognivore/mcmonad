@@ -34,7 +34,6 @@ import qualified System.Posix.Files as Posix
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Temp (mkstemps)
 import Text.Read (readMaybe)
-import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.Kernel (ensureUnique, stackWindows)
@@ -131,7 +130,7 @@ writeStateFiles profile snap = do
         snapshot = windowSetToSerial ws (snAffinity snap)
                                      (snTimers snap) (snNextTimerId snap)
         extras = pruneExtras
-            (S.fromList (map W.tag (W.workspaces ws)))
+            (S.fromList (map fst (ssStacks snapshot)))
             (S.fromList (stackWindows ws))
             (StateExtras (snLearned snap) (snNativeFloats snap)
                          (Just (snapshotLayouts (snLayoutDefault snap) ws)))

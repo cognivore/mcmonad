@@ -237,6 +237,37 @@ enum WorkspaceControlChecks {
         }
     }
 
+    @MainActor @Test static func attributionOnlyRemovesSubmittedFacts() async throws {
+        let target = CGRect(x: 0, y: 0, width: 10, height: 10)
+        let screen = OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
+        let ignored = try JSONDecoder().decode([OverlayIgnoredWindow].self, from: Data(
+            #"[{"windowId":70,"pid":12},{"windowId":71,"pid":12},{"windowId":72,"pid":12}]"#.utf8
+        ))
+        for impossible: [UInt32] in [[71, 71], [72, 70]] {
+            let recipient = OSAllocatedUnfairLock(initialState: Optional<QueryServer>.none)
+            defer { recipient.withLock { $0 = nil } }
+            let query = QueryServer(
+                enqueue: { event in
+                    guard case .ignoredAttributionQuery(let frame, let facts) = event else {
+                        Issue.record("Expected an ignored-window query.")
+                        return
+                    }
+                    #expect(facts.map(\.windowId) == [70, 71, 72])
+                    let server = recipient.withLock { $0 }
+                    server?.deliver(screenFrame: frame, windowIds: impossible)
+                    server?.deliver(screenFrame: frame, windowIds: [70, 72])
+                },
+                readFrame: { _, _ in target },
+                openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
+            )
+            recipient.withLock { $0 = query }
+            query.update(OverlaySnapshot(debugOverlays: false, screens: [screen], hiddenWorkspaces: [], ignoredWindows: ignored))
+            let request = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#
+            let response = try await exchange(request + "\n", with: query)
+            #expect(response == "{\"windowIds\":[70,72]}\n")
+        }
+    }
+
     @MainActor @Test static func oneCallPerClientPreservesBothLegacyProtocols() async throws {
         let revision = UUID()
         let guardedStatus = ["v1", "status", "--guarded"]

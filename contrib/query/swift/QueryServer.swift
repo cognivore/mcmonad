@@ -88,7 +88,7 @@ package final class QueryServer: Sendable {
     private let enqueue: @Sendable (IPCEvent) -> Void
     private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
     private let openLink: @MainActor @Sendable (WebLink, [Int32]) -> Bool
-    private let waiters = PendingReplies<(frame: CGRect, count: Int, eligible: Set<UInt32>), [UInt32]>()
+    private let waiters = PendingReplies<(frame: CGRect, offered: [UInt32]), [UInt32]>()
     private let latest = OSAllocatedUnfairLock<OverlaySnapshot?>(initialState: nil)
 
     package init(
@@ -112,13 +112,17 @@ package final class QueryServer: Sendable {
     }
 
     package func deliver(screenFrame: CGRect, windowIds: [UInt32]) {
-        // The brain selects from the facts we sent. Match the oldest
-        // compatible call within half a point. Legacy replies have no ticket,
-        // so equally plausible answers for the same frame are indistinguishable.
-        waiters.deliver(windowIds) { frame, count, eligible in
-            abs(frame.minX - screenFrame.minX) < 0.5 && abs(frame.minY - screenFrame.minY) < 0.5
+        // The brain filters facts in submission order. A reply can skip IDs
+        // but cannot duplicate or reorder them. Wire 22 has no ticket to
+        // distinguish two plausible replies for the same screen.
+        waiters.deliver(windowIds) { frame, offered in
+            var remaining = offered[...]
+            return abs(frame.minX - screenFrame.minX) < 0.5 && abs(frame.minY - screenFrame.minY) < 0.5
                 && abs(frame.width - screenFrame.width) < 0.5 && abs(frame.height - screenFrame.height) < 0.5
-                && windowIds.count <= count && windowIds.allSatisfy(eligible.contains)
+                && windowIds.count <= offered.count && windowIds.allSatisfy { id in
+                    remaining = remaining.drop(while: { $0 != id })
+                    return remaining.popFirst() != nil
+                }
         }
     }
 
@@ -202,8 +206,7 @@ package final class QueryServer: Sendable {
             return IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live))
         }
         guard !facts.isEmpty else { return [] }
-        let eligible = Set(facts.lazy.map(\.windowId))
-        let outcome = waiters.query((frame, facts.count, eligible), timeout: .milliseconds(250)) {
+        let outcome = waiters.query((frame, facts.map(\.windowId)), timeout: .milliseconds(250)) {
             enqueue(.ignoredAttributionQuery(screenFrame: frame, windows: facts))
         }
         guard case .received(let reply) = outcome else {

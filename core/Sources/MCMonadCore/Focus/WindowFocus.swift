@@ -67,8 +67,8 @@ package enum WindowFocus {
     @MainActor package static func focus(_ target: WindowTarget) {
         let windowId = target.windowId, pid = target.pid
         let tHash = TitleHash.hash(target)
-        func record(_ source: FocusLog.Source, _ result: String, extra: String? = nil) {
-            FocusLog.emit(source: source, windowId: windowId, pid: pid, tHash: tHash, result: result, extra: extra)
+        func record(_ source: FocusStep, _ result: String, extra: String? = nil) {
+            trace(.focus(source), .window(target, tHash), result: result, extra: extra)
         }
 
         // Bringing its application to the front would not show a window on

@@ -59,15 +59,14 @@ extension WindowServer {
         guard pid != getpid() else { return }
         if source == .workspace { desktop?.receive(.focusObserved) }
         guard desktop?.isFocusEcho(pid) != true else { return }
-        FocusLog.emit(source: .emitFrontAppChanged, pid: pid, extra: "via=\(source.rawValue)")
+        trace(.focus(.emitFrontAppChanged), .process(pid), extra: "via=\(source.rawValue)")
         socketServer.send(.frontAppChanged(pid: pid))
     }
 
     private func focused(_ target: WindowTarget) {
         desktop?.receive(.focusObserved)
         guard desktop?.isFocusEcho(target.pid) != true else { return }
-        FocusLog.emit(source: .emitFocusedWindowChanged, windowId: target.windowId, pid: target.pid,
-                      extra: "via=axFocusedWindowChanged")
+        trace(.focus(.emitFocusedWindowChanged), .window(target), extra: "via=axFocusedWindowChanged")
         socketServer.send(.focusedWindowChanged(target))
         desktop?.receive(.windowFocused(target.windowId))
     }
@@ -199,7 +198,7 @@ extension WindowServer {
             // somewhere upstream and the sweep is papering over it.
             logStderr(
                 "RECONCILE: adopt wid=\(snap.windowId) pid=\(snap.pid) "
-                    + "tHash=\(digest)\n"
+                    + "tHash=\(digest.value)\n"
             )
         }
     }
@@ -238,11 +237,10 @@ extension WindowServer {
 
         case .frameChanged(let windowId):
             guard let target = managed.target(windowId), let snapshot = target.resolve() else {
-                FrameLog.emit(source: .observed, windowId: windowId, result: "no-bounds")
+                trace(.frame(.observed), .unresolved(windowId), result: "no-bounds")
                 break
             }
-            FrameLog.emit(source: .observed, windowId: windowId, pid: target.pid, rect: snapshot.frame,
-                          tHash: TitleHash.hash(target))
+            trace(.frame(.observed, snapshot.frame), .window(target, TitleHash.hash(target)))
             socketServer.send(.windowFrameChanged(windowId: windowId, frame: snapshot.frame))
 
         case .frontAppChanged(let pid):

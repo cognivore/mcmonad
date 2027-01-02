@@ -156,7 +156,7 @@ func handleRawEvent(
     guard case let .event(event) = DecodedSkyLightEvent.decode(eventType, data: data, length: length)
     else { return }
     if case let .frontAppChanged(pid) = event {
-        FocusLog.emit(source: .skylightFrontmost, pid: pid)
+        trace(.focus(.skylightFrontmost), .process(pid))
     }
     let observer = SkyLightEventObserver.shared
     guard observer.enqueue(event) else { return }

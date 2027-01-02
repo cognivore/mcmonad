@@ -134,7 +134,7 @@ struct AXFrameAttribute {
     let name: String
     let value: AXValue
     let rect: CGRect
-    let source: FrameLog.Source
+    let source: FrameStep
 
     init?(_ write: FramePlan.Write, for target: CGRect) {
         switch write {

@@ -69,7 +69,7 @@ package final class WindowServer {
                                             object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let pid = app.processIdentifier
-            FocusLog.emit(source: .nsWorkspaceActivation, pid: pid, extra: "appBundleId=\(app.bundleIdentifier ?? "-")")
+            trace(.focus(.nsWorkspaceActivation), .process(pid), extra: "appBundleId=\(app.bundleIdentifier ?? "-")")
             Task { @MainActor in self?.activated(pid, via: .workspace) }
         }
 

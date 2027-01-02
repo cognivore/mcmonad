@@ -41,10 +41,10 @@ extension WindowServer {
     private func executeSetFrames(_ frames: [FrameAssignment]) {
         // Keep the legacy "CMD: set-frames count=N" line so prior log
         // analysis tools still grep cleanly. Detailed per-assignment
-        // events come through FrameLog below.
+        // events use the frame trace below.
         logStderr("CMD: set-frames count=\(frames.count)\n")
         for frame in frames { parking.placed(frame.target) }
-        FrameLog.emit(source: .cmdSetFramesBegin, extra: "count=\(frames.count)")
+        trace(.frame(.cmdSetFramesBegin), extra: "count=\(frames.count)")
         let skylight = SkyLight.shared
 
         // Resolve AX elements once. A window in native fullscreen keeps its
@@ -54,12 +54,12 @@ extension WindowServer {
         let resolved: [(FrameAssignment, AXUIElement)] = frames.compactMap { a in
             switch windows.lookup(windowId: a.windowId, pid: a.pid) {
             case .failure(let cause):
-                FrameLog.emit(source: .cmdAxResolveFail, windowId: a.windowId, pid: a.pid,
-                              rect: a.frame, result: AXAccess.classifyAXFailure(cause))
+                trace(.frame(.cmdAxResolveFail, a.frame), .window(a.target),
+                      result: AXAccess.classifyAXFailure(cause))
                 scheduleReverify(a)
             case .success(let ax):
                 if !AXWindowService.isFullscreen(ax) { return (a, ax) }
-                FrameLog.emit(source: .cmdFullscreenSkip, windowId: a.windowId, pid: a.pid, rect: a.frame)
+                trace(.frame(.cmdFullscreenSkip, a.frame), .window(a.target))
             }
             return nil
         }
@@ -71,11 +71,9 @@ extension WindowServer {
         let batch = resolved.map { a, ax in
             let current = a.target.resolve()?.frame
             let digest = TitleHash.hash(a.target) { _, _ in ax.read(kAXTitleAttribute).string }
-            FrameLog.emit(source: .preMove,
-                          windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
-                          tHash: digest,
-                          result: current == nil ? "no-bounds" : nil,
-                          extra: current == nil ? nil : "want=\(a.frame.compactDescription)")
+            trace(.frame(.preMove, current ?? a.frame), .window(a.target, digest),
+                  result: current == nil ? "no-bounds" : nil,
+                  extra: current == nil ? nil : "want=\(a.frame.compactDescription)")
             return (FramePlan(a, current: current, screens: screens), (element: ax, digest: digest))
         }
 
@@ -96,10 +94,9 @@ extension WindowServer {
                     return
                 }
                 let status = attribute.apply(to: window.element)
-                FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
-                              tHash: window.digest,
-                              result: status == .success ? "ok" : "err",
-                              extra: "phase=\(phase) axStatus=\(status.rawValue)")
+                trace(.frame(attribute.source, attribute.rect), .window(a.target, window.digest),
+                      result: status == .success ? "ok" : "err",
+                      extra: "phase=\(phase) axStatus=\(status.rawValue)")
             }
 
             // No raising here. Windows that have just come on screen are
@@ -118,10 +115,9 @@ extension WindowServer {
                 let a = plan.assignment
                 let actual = a.target.resolve()?.frame
                 let delta = actual.map(a.delta)
-                FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
-                              tHash: window.digest,
-                              result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
-                              extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
+                trace(.frame(.verified, actual ?? a.frame), .window(a.target, window.digest),
+                      result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
+                      extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
                 if delta?.matches != true { scheduleReverify(a) }
             }
         }
@@ -137,9 +133,8 @@ extension WindowServer {
             do { try await Task.sleep(nanoseconds: 500_000_000) }
             catch { return }
             @MainActor func report(_ result: String, _ rect: CGRect? = nil) {
-                FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid, rect: rect,
-                              tHash: rect == nil ? nil : TitleHash.hash(a.target),
-                              result: result, extra: "want=\(a.frame.compactDescription) graceMs=500")
+                trace(.frame(.reverified, rect), .window(a.target, rect == nil ? nil : TitleHash.hash(a.target)),
+                      result: result, extra: "want=\(a.frame.compactDescription) graceMs=500")
             }
             guard socketServer.isCurrent, parking.current(watch) != nil else { return report("superseded") }
             guard case .present(let actual) = SkyLightQuery.observe(a.windowId) else { return report("no-bounds") }
@@ -154,8 +149,7 @@ extension WindowServer {
     }
 
     private func logFocus(_ target: WindowTarget, extra: String? = nil) {
-        FocusLog.emit(source: .cmdFocusWindow, windowId: target.windowId, pid: target.pid,
-                      tHash: TitleHash.hash(target), extra: extra)
+        trace(.focus(.cmdFocusWindow), .window(target, TitleHash.hash(target)), extra: extra)
     }
 
     /// Answer a `query-focused-window` by reporting the window macOS
@@ -172,8 +166,7 @@ extension WindowServer {
         if let target {
             logFocus(target, extra: "via=queryFocusedWindow")
         } else {
-            FocusLog.emit(source: .cmdFocusWindow,
-                          result: "no-frontmost-focused-window")
+            trace(.focus(.cmdFocusWindow), result: "no-frontmost-focused-window")
         }
         socketServer.send(.focusedWindowQueryReply(id: id, target: target))
     }
@@ -226,10 +219,9 @@ extension WindowServer {
         var suspended = false
         defer { if suspended { SkyLight.shared.reenableUpdate() } }
         for (window, frame) in windows {
-            let wid = window.windowId
             switch parking.plan(window, from: frame, screens: screens) {
             case .noScreen:
-                FrameLog.emit(source: .cmdHideMove, windowId: wid, pid: window.pid, result: "no-screen")
+                trace(.frame(.cmdHideMove), .window(window), result: "no-screen")
             case .alreadyParked:
                 continue
             case .move(let target, let screen, let stray):
@@ -238,12 +230,10 @@ extension WindowServer {
                     suspended = true
                 }
                 let wrote = AXWindowService.move(window, to: target)
-                FrameLog.emit(source: .cmdHideMove,
-                              windowId: wid, pid: window.pid, rect: target,
-                              tHash: TitleHash.hash(window),
-                              result: wrote.rawValue,
-                              extra: (stray ? "stray " : "") + "corner from=\(frame.origin.compactDescription)"
-                                   + " screen=\(screen.compactDescription)")
+                trace(.frame(.cmdHideMove, target), .window(window, TitleHash.hash(window)),
+                      result: wrote.rawValue,
+                      extra: (stray ? "stray " : "") + "corner from=\(frame.origin.compactDescription)"
+                           + " screen=\(screen.compactDescription)")
                 // An AX timeout can mean the app applied the write late.
                 // Recheck the frame and owner before each bounded retry.
                 switch wrote {
@@ -270,7 +260,7 @@ extension WindowServer {
             guard target.resolve()?.isDocument == true else { continue }
             let result = WindowFocus.raiseWindow(target)
             if result != "ok" {
-                FrameLog.emit(source: .cmdShowRaise, windowId: target.windowId, pid: target.pid, result: result)
+                trace(.frame(.cmdShowRaise), .window(target), result: result)
             }
         }
     }

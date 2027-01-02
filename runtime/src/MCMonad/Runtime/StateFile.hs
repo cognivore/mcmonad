@@ -21,12 +21,10 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
 import Data.Int (Int32)
 import Data.List (partition)
-import Data.Maybe (isJust)
 import qualified Data.Set as S
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock (getCurrentTime)
-import Data.Traversable (for)
 import System.Directory (removeFile)
 import System.FilePath (dropExtension, takeFileName)
 import System.IO (hClose)
@@ -198,34 +196,37 @@ staged path bytes commit = mask $ \restore -> do
 -- synchronous error at the user hook boundary.
 onFailure :: IO a -> IO () -> IO a
 onFailure work cleanup = work `catch` \primary -> do
-    result <- try @IOException cleanup
-    case result of
-        Right () -> throwIO primary
-        Left secondary -> do
-            let failure = CleanupFailed primary secondary
-            case fromException primary :: Maybe SomeAsyncException of
-                Nothing -> throwIO failure
-                Just _ -> reportSave failure >> throwIO primary
+    cleanup `catch` \secondary -> do
+        let failure = CleanupFailed primary secondary
+        case fromException @SomeAsyncException primary of
+            Nothing -> throwIO failure
+            Just _ -> reportSave failure
+    throwIO primary
+
+-- Pair the original bytes with their source once. Recovery always copies
+-- the exact input under a suffix of that file, including for the sidecar.
+data Original = Original FilePath BS.ByteString
 
 -- | Hard links publish a completed copy without replacing an existing
 -- backup. On collision the random suffix of this private file distinguishes
 -- the new copy. A second collision fails closed with the original intact.
-preserve :: FilePath -> BS.ByteString -> IO FilePath
-preserve target bytes = storing Preserve $ staged target (LBS.fromStrict bytes) $ \tmp -> do
+preserve :: String -> Original -> IO FilePath
+preserve suffix (Original path bytes) = storing Preserve $ staged target (LBS.fromStrict bytes) $ \tmp -> do
     let link name = Posix.createLink tmp name >> pure name
     name <- link target `catch` \e ->
         if isAlreadyExistsError e then link (dropExtension tmp) else throwIO e
     removeFile tmp
     pure (takeFileName name)
+  where target = path ++ suffix
 
 -- | Only a missing directory entry means 'first start'. An inaccessible
 -- file, directory, pipe or dangling symlink must not authorize a fresh save.
-readSaved :: FilePath -> IO (Maybe BS.ByteString)
+readSaved :: FilePath -> IO (Maybe Original)
 readSaved path = storing Restore $ do
     status <- tryJust (guard . isDoesNotExistError) (Posix.getSymbolicLinkStatus path)
     case status of
         Left () -> pure Nothing
-        Right st | Posix.isRegularFile st -> Just <$> BS.readFile path
+        Right st | Posix.isRegularFile st -> Just . Original path <$> BS.readFile path
                  | otherwise -> throwIO (NotRegular (takeFileName path))
 
 -- | Called before discarding placements on workspaces the active config
@@ -236,14 +237,13 @@ keepStateCopy suffix = exclusive $ storing Preserve $ do
     when (null suffix || any (`elem` "/\0") suffix
           || map toLower suffix `elem` [".extras", ".prev", ".extras.prev"]) $
         throwIO UnsafeSuffix
-    paths@(sf, ef) <- statePaths Desktop
+    (sf, ef) <- statePaths Desktop
     saved <- readSaved sf >>= maybe (throwIO MissingSource) pure
-    readSaved ef >>= preserveCopy paths suffix saved
+    readSaved ef >>= preserveCopy suffix saved
 
-preserveCopy :: (FilePath, FilePath) -> String -> BS.ByteString -> Maybe BS.ByteString -> IO ()
-preserveCopy (sf, ef) suffix saved extras = do
-    void (preserve (sf ++ suffix) saved)
-    mapM_ (preserve (ef ++ suffix)) extras
+preserveCopy :: String -> Original -> Maybe Original -> IO ()
+preserveCopy suffix saved extras = do
+    mapM_ (preserve suffix) (saved : toList extras)
     report "Saved a recovery copy before dropping workspace assignments."
 
 statePaths :: Profile -> IO (FilePath, FilePath)
@@ -251,12 +251,6 @@ statePaths profile = (\sf -> (sf, sf ++ ".extras")) <$> stateFile profile
 
 writeAtomic :: FilePath -> LBS.ByteString -> IO ()
 writeAtomic path bytes = staged path bytes (`Posix.rename` path)
-
--- | Only the previous-session checkpoint rolls forward. Recovery files
--- (.bak and .unknown-workspaces) are never rotated or overwritten.
-checkpoint :: FilePath -> BS.ByteString -> IO ()
-checkpoint path bytes = storing Preserve $
-    writeAtomic (path ++ ".prev") (LBS.fromStrict bytes)
 
 data Rejection
     = BadEncoding | BadRecord | UnknownVersion Int | BadFraction
@@ -283,9 +277,9 @@ explain InvalidTime = "A timer deadline or interval cannot be rendered as a coun
 explain OrphanedExtras = "There is no usable main snapshot for the extras."
 explain BadExtras = "The extras are malformed or use an unsupported version."
 
-quarantine :: FilePath -> BS.ByteString -> Rejection -> IO ()
-quarantine path bytes reason = storing Preserve $ do
-    name <- preserve (path ++ ".bak") bytes
+quarantine :: Rejection -> Original -> IO ()
+quarantine reason file@(Original path _) = storing Preserve $ do
+    name <- preserve ".bak" file
     removeFile path
     report $ "Cannot restore " ++ takeFileName path
         ++ ". " ++ explain reason ++ " Starting without it. The original bytes are in " ++ name ++ "."
@@ -293,54 +287,56 @@ quarantine path bytes reason = storing Preserve $ do
 -- | Read, admit and checkpoint one state file, returning its value and bytes.
 -- Missing or rejected files run @onUnusable@ first (used to quarantine
 -- orphaned extras before setting aside a bad main file).
-loadFile :: FilePath -> (BS.ByteString -> IO (Either Rejection a)) -> IO () -> IO (Maybe (a, BS.ByteString))
+loadFile :: FilePath -> (BS.ByteString -> IO (Either Rejection a)) -> IO () -> IO (Maybe (a, Original))
 loadFile path decode onUnusable = readSaved path >>= maybe (onUnusable >> pure Nothing) admit
   where
-    admit bytes = decode bytes >>= either reject accept
+    admit file@(Original source bytes) = decode bytes >>= either reject accept
       where
-        accept value = checkpoint path bytes >> pure (Just (value, bytes))
-        reject reason = onUnusable >> quarantine path bytes reason >> pure Nothing
-
-loadMain :: (FilePath, FilePath) -> IO (Maybe (SerialState WindowRef, BS.ByteString))
-loadMain (sf, ef) = loadFile sf parseSnapshot $
-    readSaved ef >>= mapM_ (\extras -> quarantine ef extras OrphanedExtras)
-
-loadExtras :: FilePath -> IO (Maybe (StateExtras, BS.ByteString))
-loadExtras ef = loadFile ef (pure . first (const BadExtras) . decodeExtras . LBS.fromStrict) (pure ())
+        -- Only this checkpoint can replace a previous copy. Backups never do.
+        accept value = do
+            storing Preserve (writeAtomic (source ++ ".prev") (LBS.fromStrict bytes))
+            pure (Just (value, file))
+        reject reason = onUnusable >> quarantine reason file >> pure Nothing
 
 withSaved :: Profile -> ((FilePath, FilePath) -> IO a) -> IO a
 withSaved profile readFiles = exclusive $ storing Restore (statePaths profile >>= readFiles)
 
+-- Only offer an extras path alongside a usable main file, under one lock.
+withMain :: Profile -> (FilePath -> (SerialState WindowRef, Original) -> IO a) -> IO (Maybe a)
+withMain profile use = withSaved profile $ \(sf, ef) -> do
+    let orphan = readSaved ef >>= mapM_ (quarantine OrphanedExtras)
+    loadFile sf parseSnapshot orphan >>= traverse (use ef)
+
+loadExtras :: FilePath -> IO (Maybe (StateExtras, Original))
+loadExtras ef = loadFile ef (pure . first (const BadExtras) . decodeExtras . LBS.fromStrict) (pure ())
+
 loadExtrasIO :: IO StateExtras
 loadExtrasIO = withSaved Desktop $ \(_, ef) -> maybe noExtras fst <$> loadExtras ef
 
--- | Keep the exact bytes before restoring or starting afresh. The launcher
--- skips loadExtrasIO when the main file is missing or unusable, so protect
--- orphaned extras here too. A failed read or backup aborts launch before
--- the first snapshot can replace the user's only copy.
+-- | The standalone reader leaves extras alone when the main file is
+-- usable. With no usable main file it preserves any orphaned extras.
+-- A failed read or backup aborts before the first save.
 loadStateIO :: IO (Maybe (SerialState WindowRef))
-loadStateIO = withSaved Desktop $ \paths -> fmap fst <$> loadMain paths
+loadStateIO = withMain Desktop $ \_ (saved, _) -> pure saved
 
 -- | Read startup state and extras under one lock, sharing their bytes when
 -- a config change would drop windows on workspaces this config lacks.
 loadRestore :: Profile -> S.Set String -> IO (Maybe (SerialState WindowRef, StateExtras))
-loadRestore profile tags = withSaved profile $ \paths@(_, ef) -> do
-    admitted <- loadMain paths
-    for admitted $ \(raw, sfBytes) -> do
-        loadedExtras <- loadExtras ef
-        let known = (`S.member` tags) . fst
-            (kept, removed) = partition known (ssStacks raw)
-            lost = length (filter (isJust . snd) removed)
-            current = case kept of
-                (tag, _):_ | S.notMember (ssCurrentTag raw) tags -> tag
-                _ -> ssCurrentTag raw
-        when (lost > 0) $ do
-            report $ "WARNING: the saved state has windows on " ++ show lost
-                ++ " workspace(s) this config does not define; their windows will be placed as new"
-            preserveCopy paths ".unknown-workspaces" sfBytes (snd <$> loadedExtras)
-        pure (raw { ssStacks = kept, ssCurrentTag = current
-                  , ssAffinity = filter known (ssAffinity raw) }
-             , maybe noExtras fst loadedExtras)
+loadRestore profile tags = withMain profile $ \ef (raw, mainFile) -> do
+    loadedExtras <- loadExtras ef
+    let known = (`S.member` tags) . fst
+        (kept, removed) = partition known (ssStacks raw)
+        lost = length [() | (_, Just _) <- removed]
+        current = case kept of
+            (tag, _):_ | S.notMember (ssCurrentTag raw) tags -> tag
+            _ -> ssCurrentTag raw
+    when (lost > 0) $ do
+        report $ "WARNING: the saved state has windows on " ++ show lost
+            ++ " workspace(s) this config does not define; their windows will be placed as new"
+        preserveCopy ".unknown-workspaces" mainFile (snd <$> loadedExtras)
+    pure (raw { ssStacks = kept, ssCurrentTag = current
+              , ssAffinity = filter known (ssAffinity raw) }
+         , maybe noExtras fst loadedExtras)
 
 -- Check the raw zippers before rebuilding maps or removing absent windows.
 -- Pending placements share the file with live ones. A reused window number

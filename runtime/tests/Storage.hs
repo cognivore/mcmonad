@@ -192,6 +192,9 @@ recovery sf = do
             mapM_ private copies
             mapM BS.readFile copies >>= expect "distinct recovery copies" (sort expected) . sort
     LBS.writeFile ef (encodeExtras noExtras)
+    let suffix = ".unknown-workspaces"
+    refuses "disappeared" (keepStateCopy suffix)
+    doesPathExist (ef ++ suffix) >>= expect "no standalone copy of orphaned extras" False
     loadStateIO >>= expect "extras without main" Nothing
     doesPathExist ef >>= expect "orphan set aside" False
     writeFile sf (show saved ++ " garbage")
@@ -217,14 +220,26 @@ recovery sf = do
         [bytes (show saved ++ " garbage"), BS.pack [255,0,42], bytes (show saved { ssVersion = 5 }), bytes badRect]
     saveStateIO snapshot
     BS.writeFile ef "unusable extras"
+    loadStateIO >>= expect "standalone main load" (Just saved)
+    doesPathExist ef >>= expect "main-only load cannot quarantine extras" True
+    BS.readFile ef >>= expect "main-only load cannot rewrite extras" "unusable extras"
     loadExtrasIO >>= expect "invalid extras" noExtras
     rescue (ef ++ ".bak") [LBS.toStrict (encodeExtras noExtras), "invalid extras", "unusable extras"]
-    let suffix = ".unknown-workspaces"
     keepStateCopy suffix
+    doesPathExist (ef ++ suffix) >>= expect "no copy of missing extras" False
+    let opaque = BS.pack [255, 0, 3]
+    BS.writeFile ef opaque
     writeFile sf "second"
     keepStateCopy suffix
-    rescue (sf ++ suffix) [bytes (show saved), "second"]
-    readFile' sf >>= expect "copy leaves active state alone" "second"
+    BS.writeFile ef "new extras"
+    writeFile sf "third"
+    keepStateCopy suffix
+    rescue (sf ++ suffix) [bytes (show saved), "second", "third"]
+    rescue (ef ++ suffix) [opaque, "new extras"]
+    readFile' (sf ++ suffix) >>= expect "first main copy keeps its name" (show saved)
+    BS.readFile (ef ++ suffix) >>= expect "first extras copy keeps its name" opaque
+    readFile' sf >>= expect "copy leaves active state alone" "third"
+    BS.readFile ef >>= expect "copy leaves active extras alone" "new extras"
 
 refusal :: FilePath -> IO ()
 refusal sf = do
@@ -243,6 +258,7 @@ refusal sf = do
     Posix.createSymbolicLink (ef ++ ".missing") ef
     writeFile sf "malformed"
     refuses "regular file" loadStateIO
+    doesPathExist sf >>= expect "blocked extras recovery must not move the main file" True
     readFile' sf >>= expect "blocked extras recovery retains main" "malformed"
     pathIsSymbolicLink ef >>= expect "dangling extras preserved" True
     forM_ ["", ".extras", ".PREV", "/../unsafe"] $ \suffix ->

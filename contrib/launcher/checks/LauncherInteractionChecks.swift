@@ -328,10 +328,10 @@ enum LauncherInteractionChecks {
             return
         }
         for next in [AfterIndex.whereIs(search), .whatsUp(MonitoringBurst(now: { .now }))] {
-            var page = LauncherPage.indexing(next, started: now)
+            var page = LauncherPage.progress(.indexing(next), started: now)
             let ordinary = page.passEnded(forced: false)
             #expect(ordinary == nil)
-            #expect(page.started == now)
+            #expect(page == .progress(.indexing(next), started: now))
             let forced = page.passEnded(forced: true)
             #expect(forced == next)
             #expect(page == .browsing)
@@ -340,7 +340,7 @@ enum LauncherInteractionChecks {
         }
         let question = WindowQuestion(query, snapshot: nil, closedWindows: [])
         let replaced: [LauncherPage] = [.browsing, .timerPrompt, .answered, .summaries,
-                                        .asking(question, engine: .claude, started: now)]
+                                        .progress(.asking(question, engine: .claude), started: now)]
         for replacement in replaced {
             var page = replacement
             let resumed = page.passEnded(forced: true)
@@ -521,10 +521,10 @@ enum LauncherInteractionChecks {
         let on = LauncherMode.available(laterEnabled: true)
         #expect(off == [.command, .window])
         #expect(on == [.command, .window, .later])
-        #expect(LauncherPage.Search(.later).resolved(laterEnabled: false).mode == .command)
-        #expect(LauncherPage.Search(.later).resolved(laterEnabled: true).mode == .later)
+        #expect(LauncherPage.Search(.later).resolved(in: off).mode == .command)
+        #expect(LauncherPage.Search(.later).resolved(in: on).mode == .later)
         let spoken = LauncherPage.Search(.later, "!later", input: .speech)
-        #expect(spoken.resolved(laterEnabled: false) == .init(.command, "!later", input: .speech))
+        #expect(spoken.resolved(in: off) == .init(.command, "!later", input: .speech))
         #expect(LauncherMode.window.step(forward: true, among: off) == .command)
         #expect(LauncherMode.command.step(forward: false, among: off) == .window)
         #expect(LauncherMode.command.step(forward: false, among: on) == .later)
@@ -550,6 +550,40 @@ enum LauncherInteractionChecks {
         }
     }
 
+    @MainActor @Test static func shortcutsAndTabPresentTheSameModes() throws {
+        _ = NSApplication.shared
+        let view = LauncherPanel(results: LauncherResults())
+        for enabled in [false, true] {
+            let modes = LauncherMode.available(laterEnabled: enabled)
+            let shortcuts: [(String, LauncherMode, String)] = [
+                (#"{"cmd":"show-window-picker"}"#, .window, ""),
+                (#"{"cmd":"show-spotlight"}"#, .command, ""),
+                (#"{"cmd":"show-spotlight","mode":"command"}"#, .command, ""),
+                (#"{"cmd":"show-spotlight","mode":"window"}"#, .window, ""),
+                (#"{"cmd":"show-spotlight","mode":"new-window"}"#, .command, "!"),
+                (#"{"cmd":"show-spotlight","mode":"later"}"#, enabled ? .later : .command, ""),
+                (#"{"cmd":"show-spotlight","mode":"unknown"}"#, .command, "")
+            ]
+            for (wire, expected, query) in shortcuts {
+                let command = try JSONDecoder().decode(IPCCommand.self, from: Data(wire.utf8))
+                guard case .desktop(.showSpotlight(let name)) = command else {
+                    Issue.record("The desktop should deliver a launcher shortcut")
+                    return
+                }
+                let request = try #require(LauncherPage.browsing.toggle(name, current: nil))
+                let page = request.resolved(in: modes)
+                #expect(page.query == query && page.input == .field)
+                view.showHeading(for: .browsing, mode: page.mode)
+                #expect(view.searchField.placeholderString == expected.heading.placeholder)
+                let next = page.mode.step(forward: true, among: modes)
+                #expect(next.step(forward: false, among: modes) == expected)
+            }
+        }
+        let malformed = Data(#"{"cmd":"show-spotlight","mode":7}"#.utf8)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(IPCCommand.self, from: malformed) }
+        #expect(!view.window.isVisible)
+    }
+
     @MainActor @Test static func navigationKeepsTheOriginOfAQuestion() throws {
         let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
         for input in [LauncherQuery.Input.field, .speech] {
@@ -559,7 +593,8 @@ enum LauncherInteractionChecks {
                 let saved = LauncherPage.Search(.later, "!" + text, input: input)
                 let details = LauncherPage.laterBead(id, returning: saved)
                 let restored = try #require(details.parent(.init(.later)))
-                for search in [prefixed, restored] {
+                let fallback = restored.resolved(in: LauncherMode.available(laterEnabled: false))
+                for search in [prefixed, restored, fallback] {
                     let query = LauncherQuery(search.query, summariesEnabled: true, input: search.input)
                     guard let action = query.builtin?.action else {
                         Issue.record("The original question should still be selectable")
@@ -580,8 +615,10 @@ enum LauncherInteractionChecks {
         let query = try #require(WhereIsQuery("where is invoice"))
         let question = WindowQuestion(query, snapshot: nil, closedWindows: [])
         let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
-        let indexing = LauncherPage.indexing(.whatsUp(MonitoringBurst(now: { .now })), started: t0)
-        let asking = LauncherPage.asking(question, engine: .codex, started: t0)
+        let refresh = AfterIndex.whatsUp(MonitoringBurst(now: { .now }))
+        let indexing = LauncherPage.progress(.indexing(refresh), started: t0)
+        let asking = LauncherPage.progress(.asking(question), started: t0)
+        #expect(asking == .progress(.asking(question, engine: .codex), started: t0))
 
         #expect(LauncherPage.browsing.parent(.init(.command)) == nil)
         #expect(LauncherPage.timerPrompt.parent(.init(.window, "20")) == .init(.window))
@@ -599,7 +636,7 @@ enum LauncherInteractionChecks {
         #expect(!active.indexTimedOut(at: t0.addingTimeInterval(121), deadline: 120))
         let routed = active.route(to: .claude)
         #expect(routed)
-        #expect(active == .asking(question, engine: .claude, started: t0))
+        #expect(active == .progress(.asking(question, engine: .claude), started: t0))
         let routedHint = active.hint(mode: .command, availableModes: [.command, .window],
                                      voiceDenied: true, listening: false, screenDenied: false,
                                      now: t0.addingTimeInterval(12))

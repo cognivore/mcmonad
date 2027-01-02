@@ -64,11 +64,11 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     // The inbox emits UI events back to the launcher. Install it once
     // the launcher exists so its event handler can borrow us weakly.
-    private lazy var later = LaterController(desktop: desktop) { [weak self] event in
+    private lazy var later: LaterController = .init(desktop: desktop) { [weak self] event in
         guard let self else { return }
         switch event {
         case .openLauncher(let id):
-            guard self.laterEnabled else { return }
+            guard self.later.isOn else { return }
             self.show(Search(.later), page: id.map { .laterBead($0) } ?? .browsing)
         case .openCommand(let text): self.show(Search(.command, text))
         case .changed: self.refresh(.later)
@@ -77,21 +77,14 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     private typealias Search = LauncherPage.Search
 
-    private var laterEnabled: Bool { later.isOn }
     // Background updates must not construct the panel before the first session.
     private var isOpen: Bool { session != nil && view.window.isVisible }
     private var interactive: Bool { isOpen && !approval.isOpen }
 
-    /// The modes Tab cycles through now.
-    private var availableModes: [LauncherMode] {
-        LauncherMode.available(laterEnabled: laterEnabled)
-    }
+    /// Later is included or omitted when the app is built.
+    private lazy var availableModes = LauncherMode.available(laterEnabled: later.isOn)
 
     // MARK: - State
-
-    private var mode: LauncherMode = .command
-    private var state: LauncherPage = .browsing
-    private var search: Search? { session.map { Search(mode, searchField.stringValue, input: $0.input) } }
 
     private let appIndex = AppIndex()
     private let notice = LinkNotice()
@@ -104,21 +97,33 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var permission = VoicePermission.idle
     private let results = LauncherResults()
 
-    /// The catalog and the window to restore or describe for Later belong to one opening.
+    /// A closing action only needs the original window and its description.
+    private struct Origin {
+        let target: WindowTarget
+        let source: LaterSource
+    }
+
+    /// The page, its input source and any pending continuation belong to
+    /// one opening. AppKit owns the live text, including an in-progress edit.
     private struct Session {
         let catalog: LauncherCatalog
-        let target: WindowTarget?
-        let source: LaterSource?
+        let origin: Origin?
+        var page = LauncherPage.browsing
+        var mode = LauncherMode.command
         var input = LauncherQuery.Input.field
     }
 
     private var session: Session?
+    private var mode: LauncherMode { session?.mode ?? .command }
+    private var state: LauncherPage { session?.page ?? .browsing }
+    private var search: Search? { session.map { Search($0.mode, searchField.stringValue, input: $0.input) } }
+
     private lazy var view: LauncherPanel = {
         let view = LauncherPanel(results: results)
         view.window.delegate = self
         view.searchField.delegate = self
         view.micButton.target = self
-        view.micButton.action = #selector(micClicked(_:))
+        view.micButton.action = #selector(toggleVoice(_:))
         results.table.target = self
         results.table.doubleAction = #selector(rowDoubleClicked(_:))
         return view
@@ -158,12 +163,13 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             )
             // "At a given moment": re-read the displayed windows as the launcher opens.
             desktop.index.requestSoon(after: 0)
-            let target = WindowFocus.frontmostFocusedWindow()
-            let source = target.flatMap { later.describe(windowId: $0.windowId, pid: $0.pid) }
-            session = Session(catalog: catalog, target: target, source: source)
+            let origin = WindowFocus.frontmostFocusedWindow().map { target in
+                Origin(target: target, source: later.describe(windowId: target.windowId, pid: target.pid))
+            }
+            session = Session(catalog: catalog, origin: origin)
         }
         let panel = view.window
-        let next = requested.resolved(laterEnabled: laterEnabled)
+        let next = requested.resolved(in: availableModes)
         enter(page, search: next)
         if opening {
             view.positionAtPointer()
@@ -181,27 +187,24 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     /// Retire the search before ordering out its panel, which can re-enter
     /// through windowDidResignKey. Only its owner may run the selected action.
-    private func dismiss(restoringFocus: Bool = false, then action: (Session) -> Void = { _ in }) {
-        guard let closed = session else { return }
+    private func dismiss(restoringFocus: Bool = false, then action: (Origin?) -> Void = { _ in }) {
+        guard session != nil else { return }
+        let origin = session?.origin
         session = nil
         stopVoice()
         cancelApproval()
         stopQuestion()
-        state = .browsing
         view.window.orderOut(nil)
         searchField.stringValue = ""
         view.showResults()
         results.replace([])
-        if restoringFocus, let target = closed.target { WindowFocus.focus(target) }
-        action(closed)
+        if restoringFocus, let origin { WindowFocus.focus(origin.target) }
+        action(origin)
     }
 
     /// Step back out of a sub-page, or close restoring prior focus from browsing.
     private func cancel() {
-        guard let search, let parent = state.parent(search) else {
-            dismiss(restoringFocus: true)
-            return
-        }
+        guard let search, let parent = state.parent(search) else { return dismiss(restoringFocus: true) }
         let refocus = state != .timerPrompt
         enter(.browsing, search: parent)
         if refocus { view.window.makeFirstResponder(searchField) }
@@ -212,14 +215,14 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     /// A page owns its progress timer and transcript until the next transition.
     private func enter(_ page: LauncherPage, search: Search? = nil) {
         stopQuestion()
-        state = page
+        session?.page = page
         if let search {
-            mode = search.mode
+            session?.mode = search.mode
             session?.input = search.input
             if search.query != searchField.stringValue { searchField.stringValue = search.query }
         }
         applyModeChrome()
-        if page.started != nil {
+        if case .progress = page {
             results.replace([])
             view.beginTranscript()
             askTicker = Timer.repeating(for: self) { $0.askTick() }
@@ -245,7 +248,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     private var inbox: LauncherInbox? {
         guard later.isOn else { return nil }
-        return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: session?.source, now: Date())
+        return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: session?.origin?.source, now: Date())
     }
 
     private func applyFilter(preservingSelection: Bool = false) {
@@ -254,7 +257,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         switch state {
         case .timerPrompt:
             rows = [.countdown(raw)]
-        case .indexing, .asking, .answered:
+        case .progress, .answered:
             return
         case .summaries:
             let report = desktop.summaries.report
@@ -321,7 +324,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         guard interactive else { return }
         let query = searchField.stringValue
         switch (change, state) {
-        case (.index, .indexing):
+        case (.index, .progress(.indexing, _)):
             let left = desktop.index.passRemaining
             if left > 0 { view.appendTranscript("· \(left) windows left\n") }
             return
@@ -347,22 +350,30 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         if let key = item.recentKey { recentUse.touch(key) }
         switch item.action {
         case .whereIs(let query, let reindex): beginWhereIs(query, reindex: reindex)
-        case .whatsUp(let reindex):            requestWhatsUp(force: reindex)
         case .viewWorkspace(let tag):          dismiss { _ in desktop.view(tag) }
         case .setScreenRole(let uuid, let r):  dismiss { _ in desktop.setScreenRole(uuid, r) }
         case .later(let action, _):            activateLater(action)
         case .startAwake(let length):          dismiss { _ in desktop.awake?.start(length: length) }
         case .stopAwake:                       dismiss { _ in desktop.awake?.stop() }
         case .launchApp(let app):              dismiss { _ in AppIndex.launch(app) }
-        case .newWindow(let app):              dismiss { openNewWindow(of: app, restoring: $0.target) }
-        case .timer(let command):              activateTimer(command)
+        case .newWindow(let app):              dismiss { openNewWindow(of: app, restoring: $0?.target) }
         case .focusWindow(let wid, let pid):   dismiss { _ in desktop.focus(wid, pid) }
         case .hint:                            break
+        case .whatsUp(let force):
+            // Only a request from the user extends this monitoring interval.
+            let burst = desktop.summaries.requestIndex()
+            if force, let burst { reindexThen(.whatsUp(burst)) }
+            else { enter(.summaries) }
+        case .timer(.prompt):
+            enter(.timerPrompt, search: Search(mode))
+            beginVoice()
+        case .timer(.start(let countdown)):
+            dismiss { _ in desktop.startTimer(countdown.seconds, countdown.label) }
         case .screenshot(.interactive):
             dismiss(restoringFocus: true) { _ in ScreenshotCommand.interactive.run() }
         case .screenshot(let command):
-            dismiss { closed in
-                screenshotPicker.select { [target = closed.target] region in
+            dismiss { origin in
+                screenshotPicker.select { [target = origin?.target] region in
                     if let target { WindowFocus.focus(target) }
                     if let region { command.run(region: region) }
                 }
@@ -387,23 +398,13 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         }
     }
 
-    private func activateTimer(_ command: TimerCommand) {
-        switch command {
-        case .prompt:
-            enter(.timerPrompt, search: Search(mode))
-            beginVoice()
-        case .start(let countdown):
-            dismiss { _ in desktop.startTimer(countdown.seconds, countdown.label) }
-        }
-    }
-
     // MARK: - Later (the saved-for-later inbox)
 
     private func activateLater(_ action: LaterAction) {
         switch action {
         case .save(let words):
             // The note is about the window the launcher opened over: go back to it.
-            dismiss(restoringFocus: true) { later.save(words: words, source: $0.source) }
+            dismiss(restoringFocus: true) { later.save(words: words, source: $0?.source) }
         case .browse:                 show(Search(.later))
         case .openView:               dismiss { _ in later.openView() }
         case .open(let id):
@@ -452,7 +453,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         askRunner.onNote = { [weak self] in self?.view.appendTranscript("\n· \($0)\n") }
         askRunner.onFinished = { [weak self] in self?.finishAsk($0) }
         askRunner.onRoute = { [weak self] engine, cli, arguments in
-            guard let self, self.state.route(to: engine) else { return }
+            guard let self, self.session?.page.route(to: engine) == true else { return }
             self.updateHint()
             let quoted = arguments.map(Self.shellQuoted).joined(separator: " ")
             self.view.appendTranscript("→ \(engine.rawValue): \(cli) \(quoted)\n\n← ")
@@ -460,17 +461,14 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     }
 
     private func reindexThen(_ next: AfterIndex) {
-        guard desktop.index.isEnabled else {
-            resume(next)
-            return
-        }
-        enter(.indexing(next, started: Date()))
+        guard desktop.index.isEnabled else { return resume(next) }
+        enter(.progress(.indexing(next), started: Date()))
         view.appendTranscript("· reading every window first…\n")
         desktop.index.reindexNow()
     }
 
     package func screenIndexPassEnded(forced: Bool) {
-        guard isOpen, let next = state.passEnded(forced: forced) else { return }
+        guard isOpen, let next = session?.page.passEnded(forced: forced) else { return }
         resume(next)
     }
 
@@ -483,23 +481,14 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         }
     }
 
-    /// Only an explicit typed or spoken request buys more time.
-    /// Carry its original interval across an asynchronous index pass.
-    private func requestWhatsUp(force: Bool) {
-        let burst = desktop.summaries.requestIndex()
-        if force, let burst { reindexThen(.whatsUp(burst)) }
-        else { enter(.summaries) }
-    }
-
     private func askWhereIs(_ search: ApprovedQuestion) {
         let start = Date()
         let snapshot = desktop.snapshot
         let manifold = snapshot.map { WindowQuestion.evidence(for: search, snapshot: $0, index: desktop.index) }
         let question = WindowQuestion(search.query, snapshot: snapshot, closedWindows: manifold?.closedWindows ?? [])
-        enter(.asking(question, engine: LauncherPage.defaultEngine, started: start))
+        enter(.progress(.asking(question), started: start))
         guard let manifold else {
-            finishAsk(.unavailable("The brain has not sent a window snapshot yet."))
-            return
+            return finishAsk(.unavailable("The brain has not sent a window snapshot yet."))
         }
         let request = WhereIs.request(for: manifold)
         let coverage = manifold.coverage
@@ -510,7 +499,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     }
 
     private func askTick() {
-        guard state.started != nil else { return }
+        guard case .progress = state else { return }
         if state.indexTimedOut(at: Date(), deadline: Self.indexDeadline) {
             finishAsk(.failed("screen indexing did not finish within \(Int(Self.indexDeadline)) s. No question was sent."))
             return
@@ -519,7 +508,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     }
 
     private func finishAsk(_ outcome: Ask.Outcome) {
-        guard let done = state.finish(at: Date()) else { return }
+        guard let done = session?.page.finish(at: Date()) else { return }
         stopQuestion()
         if case .answered(.windows(let matches, _)) = outcome, let question = done.question {
             view.showResults()
@@ -570,11 +559,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         if final { activateSelection() }
     }
 
-    @objc private func micClicked(_ sender: Any?) {
-        toggleVoice()
-    }
-
-    private func toggleVoice() {
+    @objc private func toggleVoice(_ sender: Any? = nil) {
         if voice.isListening || permission.isWaiting {
             stopVoice()
             updateHint()
@@ -664,11 +649,8 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         guard interactive else { return }
         stopVoice()
         session?.input = .field
-        if state.acceptsTyping {
-            applyFilter()
-        } else {
-            enter(.browsing)
-        }
+        guard state.acceptsTyping else { return enter(.browsing) }
+        applyFilter()
     }
 
     package func control(_ control: NSControl,

@@ -42,6 +42,10 @@ final class MouseDragChecks {
             bad[key as String] = NSNumber(value: key != kCGWindowLayer)
             #expect(MouseDragHandler.hit(at: initial.origin, in: [bad], excluding: 99) == nil)
         }
+        var backToFront = row(7, 41)
+        let negative = CGRect(x: 30, y: 20, width: -40, height: 20)
+        backToFront[kCGWindowBounds as String] = negative.dictionaryRepresentation
+        #expect(MouseDragHandler.hit(at: .init(x: 5, y: 25), in: [backToFront], excluding: 99) == nil)
         let outside = CGPoint(x: initial.maxX, y: initial.midY)
         #expect(MouseDragHandler.hit(at: outside, in: windows, excluding: 99) == nil)
     }

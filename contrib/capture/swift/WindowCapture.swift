@@ -29,9 +29,8 @@ package struct WindowCapture {
 
     static func size(for target: WindowTarget, owner: pid_t?, frame: CGRect,
                      displays: [CaptureGeometry.Display]) -> (width: Int, height: Int)? {
-        guard target.pid == owner, frame.size.width >= 8, frame.size.height >= 8,
-              frame.origin.x.isFinite, frame.origin.y.isFinite, frame.maxX.isFinite, frame.maxY.isFinite
-        else { return nil }
+        guard target.pid == owner, frame.hasOrderedFiniteEdges,
+              frame.width >= 8, frame.height >= 8 else { return nil }
         let scale = CaptureGeometry.scale(for: frame, displays: displays)
         guard let width = Int(exactly: (frame.width * scale).rounded(.towardZero)),
               let height = Int(exactly: (frame.height * scale).rounded(.towardZero)),

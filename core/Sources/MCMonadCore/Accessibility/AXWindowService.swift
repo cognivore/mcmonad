@@ -262,13 +262,7 @@ package enum AXWindowService {
     @discardableResult
     static func move(_ target: WindowTarget, to targetFrame: CGRect, resizeFrom previous: CGRect? = nil) -> FrameWrite {
         let windowId = target.windowId, pid = target.pid
-        guard targetFrame.size.width > 0,
-              targetFrame.size.height > 0,
-              targetFrame.origin.x.isFinite,
-              targetFrame.origin.y.isFinite,
-              targetFrame.width.isFinite,
-              targetFrame.height.isFinite
-        else {
+        guard targetFrame.hasOrderedFiniteEdges, !targetFrame.isEmpty else {
             logger.warning(
                 "Invalid target frame for wid=\(windowId): \(String(describing: targetFrame))"
             )
@@ -345,7 +339,8 @@ package enum AXWindowService {
               AXValueGetValue(sizeValue, .cgSize, &dimensions)
         else { return nil }
 
-        return CGRect(origin: pos, size: dimensions)
+        let frame = CGRect(origin: pos, size: dimensions)
+        return frame.hasOrderedFiniteEdges ? frame : nil
     }
 
     // MARK: - Internal: AXEnhancedUserInterface

@@ -110,7 +110,7 @@ final class MouseDragHandler {
                   let target = WindowTarget(record: info), target.pid != myPid,
                   let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  frame.contains(point)
+                  frame.hasOrderedFiniteEdges, frame.contains(point)
             else { continue }
 
             return (target, frame)

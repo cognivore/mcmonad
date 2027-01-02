@@ -170,9 +170,7 @@ package struct FrameAssignment: Codable, Sendable {
         target = try c.windowTarget()
         let rect = try c.decode(FlatRect.self, forKey: .frame)
         // Match Kernel.Geometry.validFrame before CGRect can normalise a negative size.
-        guard rect.w >= 0, rect.h >= 0,
-              rect.x.isFinite, rect.y.isFinite, rect.w.isFinite, rect.h.isFinite,
-              (rect.x + rect.w).isFinite, (rect.y + rect.h).isFinite else {
+        guard rect.cgRect.hasOrderedFiniteEdges else {
             throw DecodingError.dataCorruptedError(
                 forKey: .frame, in: c,
                 debugDescription: "Cannot place this window. Its frame has a negative size or a non-finite coordinate or edge."
@@ -183,6 +181,13 @@ package struct FrameAssignment: Codable, Sendable {
 }
 
 extension CGRect {
+    // A snapshot or layout may contain a zero extent. CGRect.width
+    // normalizes reversed edges, so test the stored size instead.
+    package var hasOrderedFiniteEdges: Bool {
+        size.width >= 0 && size.height >= 0 && origin.x.isFinite && origin.y.isFinite
+            && (origin.x + size.width).isFinite && (origin.y + size.height).isFinite
+    }
+
     package var center: CGPoint { CGPoint(x: midX, y: midY) }
 
     package func centerDistance(to point: CGPoint) -> CGFloat {

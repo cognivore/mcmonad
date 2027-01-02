@@ -224,6 +224,24 @@ enum AXWindowChecks {
         #expect(!fixed.hasFullscreenButton && fixed.isFixedSize)
     }
 
+    @Test static func nonfiniteOrReversedWindowEdgesNeverReachConsumers() throws {
+        for frame in [
+            CGRect(x: 0, y: 1, width: -2, height: 3),
+            CGRect(x: 0, y: 1, width: 3, height: -2),
+            CGRect(x: CGFloat.nan, y: 1, width: 2, height: 3),
+            CGRect(x: 1, y: -CGFloat.infinity, width: 2, height: 3),
+            CGRect(x: 1, y: 0, width: CGFloat.infinity, height: 3),
+            CGRect(x: 1, y: 0, width: 3, height: CGFloat.nan),
+            CGRect(x: 1e308, y: 0, width: 1e308, height: 2),
+            CGRect(x: 0, y: 1e308, width: 2, height: 1e308),
+        ] {
+            var point = frame.origin, size = frame.size
+            let p = try #require(AXValueCreate(.cgPoint, &point))
+            let s = try #require(AXValueCreate(.cgSize, &size))
+            #expect(AXWindowService.decodeFrame(position: p, size: s) == nil)
+        }
+    }
+
     @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {
         var point = CGPoint(x: -12.5, y: 9), size = CGSize(width: 8, height: 0)
         var error = AXError.cannotComplete

@@ -359,6 +359,9 @@ enum LauncherInteractionChecks {
         let actions = inbox.actions(id) { _ in false }
         #expect(actions.count == 3)
         #expect(actions.first?.activatable == false)
+        #expect(actions.first?.detail?.text.contains("b1 · P1 · ready") == true)
+        let missing = try JSONDecoder().decode(BeadID.self, from: Data(#""missing""#.utf8))
+        #expect(inbox.actions(missing) { _ in false }.map(\.title) == [LauncherInbox.missingBeadHint])
         let page = LauncherPage.laterBead(id, returnQuery: "Stargaze")
         #expect(page.transcript("done", field: "") == nil)
         #expect(LauncherPage.answered.transcript("timer 5", field: "") == nil)

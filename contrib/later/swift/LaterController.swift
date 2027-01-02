@@ -34,15 +34,17 @@ package final class LaterController: NSObject, NSMenuDelegate {
     /// The `later` this build has; nil means the inbox is not part of it.
     private let inbox: LaterInbox?
     package private(set) var snapshot: LaterSnapshot?
-    /// The last call that failed, until one succeeds.
-    private var fault: LaterFault?
+    // A successful background read cannot settle a failed user command.
+    private var readFault: LaterFault?
+    private var commandFault: LaterFault?
+    private var fault: LaterFault? { commandFault ?? readFault }
     package var problem: String? { fault?.description }
     /// Saves started and not yet answered.
     private var saving = 0
     private var refreshing = false
     private var refreshAgain = false
     private var tick: Timer?
-    private lazy var statusBar = StatusBarSlot(delegate: self)
+    private var statusBar: StatusBarSlot?
 
     static let refreshEvery: TimeInterval = 60
 
@@ -64,6 +66,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
 
     package func startMonitoring() {
         guard isOn, tick == nil else { return }
+        statusBar = StatusBarSlot(delegate: self)
         tick = Timer.scheduledTimer(withTimeInterval: Self.refreshEvery, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated { self.refresh() }
@@ -84,10 +87,10 @@ package final class LaterController: NSObject, NSMenuDelegate {
             switch result {
             case .success(let s):
                 self.snapshot = s
-                self.fault = nil
+                self.readFault = nil
             case .failure(let f):
                 // The last good snapshot stays on screen with the fault beside it.
-                self.fault = f
+                self.readFault = f
             }
             self.updateStatusItem()
             self.onEvent(.changed)
@@ -130,31 +133,19 @@ package final class LaterController: NSObject, NSMenuDelegate {
     /// to `later save`. Returns at once; the menu-bar count shows the save
     /// in flight and then its result.
     package func save(words: String, source: LaterSource?) {
-        guard let inbox else { return }
-        let displays = CaptureGeometry.attachedDisplays()
-        saving += 1
-        updateStatusItem()
-        Task { @MainActor [weak self] in
+        run(.save, { inbox in
             var taken = LaterCapture.Taken(screenshot: nil, text: nil, missing: [])
             if case .mac(let id, let pid)? = source?.window {
-                taken = await LaterCapture.take(windowId: id, pid: pid, displays: displays)
+                taken = await LaterCapture.take(windowId: id, pid: pid, displays: CaptureGeometry.attachedDisplays())
             }
-            let request = LaterSaveRequest(words: words, source: source, screenshot: taken.screenshot,
-                                           text: taken.text, missing: taken.missing)
-            let result = await inbox.save(request)
-            // `later` moved the picture in; if it did not, it is ours to remove.
-            if let shot = taken.screenshot { try? FileManager.default.removeItem(atPath: shot) }
-            guard let self else { return }
-            self.saving -= 1
-            switch result {
-            case .success(let saved):
-                Self.logger.info("later: saved \(saved.id.raw, privacy: .public)")
-                self.fault = nil
-            case .failure(let f):
-                self.fault = f
+            // The helper normally moves the PNG. Remove it if it stayed behind.
+            defer {
+                if let shot = taken.screenshot { try? FileManager.default.removeItem(atPath: shot) }
             }
-            self.refresh()
-            self.updateStatusItem()
+            return await inbox.save(LaterSaveRequest(words: words, source: source, screenshot: taken.screenshot,
+                                                     text: taken.text, missing: taken.missing))
+        }) { _, saved in
+            Self.logger.info("later: saved \(saved.id.raw, privacy: .public)")
         }
     }
 
@@ -164,35 +155,18 @@ package final class LaterController: NSObject, NSMenuDelegate {
     /// prompt; put that on the clipboard and go back to the window it was
     /// saved from, or to its workspace if that window has closed.
     package func start(_ id: BeadID) {
-        guard let inbox else { return }
-        Task { @MainActor [weak self] in
-            let result = await inbox.start(id)
-            guard let self else { return }
-            switch result {
-            case .success(let started):
-                self.copyToClipboard(started.prompt)
-                if case .mac(let wid, let pid)? = started.origin?.window, self.originAlive(started.origin) {
-                    self.desktop.focus(wid, pid)
-                } else if let ws = started.origin?.workspace {
-                    self.desktop.view(ws)
-                }
-            case .failure(let f):
-                self.fault = f
+        run(.change, { await $0.start(id) }) { controller, started in
+            controller.copyToClipboard(started.prompt)
+            if case .mac(let wid, let pid)? = started.origin?.window, controller.originAlive(started.origin) {
+                controller.desktop.focus(wid, pid)
+            } else if let ws = started.origin?.workspace {
+                controller.desktop.view(ws)
             }
-            self.refresh()
         }
     }
 
     package func copyPrompt(_ id: BeadID) {
-        guard let inbox else { return }
-        Task { @MainActor [weak self] in
-            let result = await inbox.prompt(id)
-            guard let self else { return }
-            switch result {
-            case .success(let prompt): self.copyToClipboard(prompt)
-            case .failure(let f): self.fault = f; self.updateStatusItem(); self.onEvent(.changed)
-            }
-        }
+        run(.read, { await $0.prompt(id) }) { $0.copyToClipboard($1) }
     }
 
     package func openScreenshot(_ id: BeadID) {
@@ -201,22 +175,37 @@ package final class LaterController: NSObject, NSMenuDelegate {
     }
 
     /// The inbox as a page: its graph, screenshots and everything saved.
-    package func openView() {
-        mutate { await $0.view() }
-    }
+    package func openView() { run(.change) { await $0.view() } }
 
     package func change(_ change: LaterChange, _ id: BeadID) {
-        mutate { await $0.change(change, id) }
+        run(.change) { await $0.change(change, id) }
     }
 
-    /// Run one call, keep its fault if it failed, then read the inbox.
-    private func mutate(_ call: @escaping @Sendable (LaterInbox) async -> Result<Void, LaterFault>) {
+    private enum Command { case read, change, save }
+
+    private func run<T: Sendable>(
+        _ command: Command,
+        _ call: @escaping @MainActor (LaterInbox) async -> Result<T, LaterFault>,
+        onSuccess: @escaping @MainActor (LaterController, T) -> Void = { _, _ in }
+    ) {
         guard let inbox else { return }
+        if command == .save {
+            saving += 1
+            updateStatusItem()
+        }
         Task { @MainActor [weak self] in
             let result = await call(inbox)
             guard let self else { return }
-            if case .failure(let f) = result { self.fault = f }
-            self.refresh()
+            if command == .save { saving -= 1 }
+            switch result {
+            case .success(let value):
+                commandFault = nil
+                onSuccess(self, value)
+            case .failure(let cause):
+                commandFault = cause
+            }
+            updateStatusItem()
+            if command == .read { onEvent(.changed) } else { refresh() }
         }
     }
 
@@ -231,8 +220,9 @@ package final class LaterController: NSObject, NSMenuDelegate {
     /// Shown while anything is ready, being saved, or wrong; otherwise gone,
     /// like the timer's item, so an empty inbox costs no menu-bar space.
     private func updateStatusItem() {
+        guard let statusBar else { return }
         let ready = snapshot?.readyCount ?? 0
-        guard isOn, ready > 0 || saving > 0 || fault != nil else {
+        guard ready > 0 || saving > 0 || fault != nil else {
             statusBar.hide()
             return
         }
@@ -253,9 +243,8 @@ package final class LaterController: NSObject, NSMenuDelegate {
             let waiting = s.beads.count - s.readyCount - s.startedCount
             menu.addNote("Later — \(s.readyCount) ready · \(s.startedCount) started · \(waiting) waiting")
             for bead in s.beads.filter({ $0.standing != .waiting }).prefix(20) {
-                let mark = bead.standing == .started ? "▸" : "◆"
                 let id = bead.id
-                menu.addAction("\(mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))", for: self) {
+                menu.addAction("\(bead.standing.mark) \(Later.clip(bead.title, 70))   ·  P\(bead.priority) · \(Later.age(from: bead.createdAt, to: now))", for: self) {
                     $0.onEvent(.openLauncher(id))
                 }
             }
@@ -269,7 +258,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
             menu.addNote("⚠ " + Later.clip(fault.description, 160))
             menu.addAction("Copy the error", for: self) { controller in
-                if let current = controller.fault { controller.copyToClipboard(current.description) }
+                if controller.fault == fault { controller.copyToClipboard(fault.description) }
             }
         }
         menu.addItem(.separator())

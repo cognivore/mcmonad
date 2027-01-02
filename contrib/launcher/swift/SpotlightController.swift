@@ -66,10 +66,14 @@ package final class SpotlightController: NSObject, PanelInput,
     // The inbox emits UI events back to the launcher. Install it once
     // the launcher exists so its event handler can borrow us weakly.
     private lazy var later = LaterController(desktop: desktop) { [weak self] event in
+        guard let self else { return }
         switch event {
-        case .openLauncher(let id): self?.showLater(at: id)
-        case .openCommand(let text): self?.showCommand(text)
-        case .changed: self?.laterUpdated()
+        case .openLauncher(let id):
+            guard self.laterEnabled else { return }
+            self.show(mode: .later)
+            if let id { self.openLaterBead(id) }
+        case .openCommand(let text): self.show(mode: .command, typing: text)
+        case .changed: self.laterUpdated()
         }
     }
 
@@ -142,18 +146,6 @@ package final class SpotlightController: NSObject, PanelInput,
         case .show(let target, let typing): show(mode: target, typing: typing)
         case .cancel: cancel()
         }
-    }
-
-    /// Open on the Later list (the menu-bar item), at one bead if given.
-    private func showLater(at id: BeadID?) {
-        guard laterEnabled else { return }
-        show(mode: .later)
-        if let id { openLaterBead(id) }
-    }
-
-    /// Open in `mode` with `text` already typed, the caret after it.
-    private func showCommand(_ text: String) {
-        show(mode: .command, typing: text)
     }
 
     package func showWindowSearch() {
@@ -271,8 +263,7 @@ package final class SpotlightController: NSObject, PanelInput,
         case .indexing, .asking, .answered, .summaries:
             return
         case .laterBead(let id, _):
-            rows = inbox?.actions(id) { later.originAlive($0) }
-                ?? [.hint("That bead is no longer open. Esc goes back to the list.")]
+            rows = inbox?.actions(id) { later.originAlive($0) } ?? [.hint(LauncherInbox.missingBeadHint)]
         case .browsing:
             rows = browsingRows(LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled, input: input))
         }

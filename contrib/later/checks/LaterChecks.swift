@@ -120,9 +120,19 @@ enum LaterChecks {
                               deferUntil: nil, labels: [], origin: nil, waitsFor: [], actions: ["wake", "prompt", "done", "teleport"])
         expect(Later.actionRows(woken, originAlive: false).map(\.action) == [.change(.wake, blocked), .copyPrompt(blocked), .change(.done, blocked)],
                "a snoozed bead is woken; an action this launcher does not know is left out")
+        let started = LaterBead(id: ready, title: "in flight", status: "in_progress", standing: .started, priority: 1,
+                                createdAt: now, deferUntil: nil, labels: [], origin: nil, waitsFor: [],
+                                actions: ["start", "putBack"])
+        expect(Later.beadRow(started, now: now).title == "▸ in flight", "started bead mark")
+        let startedActions = Later.actionRows(started, originAlive: false)
+        expect(startedActions.map(\.action) == [.start(ready), .change(.putBack, ready)], "started bead actions")
+        expect(startedActions.first?.title == "Continue: copy the prompt", "started bead uses Continue")
 
         let src = LaterSource(window: .mac(windowId: 1, pid: 1), app: "Ghostty", title: "codex", workspace: "3")
         expect(Later.saveRow(words: "x", source: src, snapshot: s).title == "Save for later: “x” — with Ghostty — codex", "save with window")
+        let noteOnly = Later.saveRow(words: "x", source: nil, snapshot: s)
+        expect(noteOnly.title == "Save for later: “x”" && noteOnly.detail == "no window was focused: the note alone is saved",
+               "save without window")
         expect(Later.saveRow(words: "", source: src, snapshot: s).action == .save(""), "save the window itself")
         expect(Later.saveRow(words: "", source: nil, snapshot: s).action == .browse, "nothing to save: browse")
         expect(Later.viewRow.action == .openView && Later.viewRow.haystack.contains("graph"), "the page is findable as a graph")
@@ -141,7 +151,7 @@ enum LaterChecks {
     // MARK: `later`, through the real process code
 
     static func standIn() -> String {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("later-checks-\(getpid())")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("later-checks-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let path = dir.appendingPathComponent("later").path
         let snapshot = snapshotJSON.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "'", with: "")
@@ -164,6 +174,7 @@ enum LaterChecks {
 
     @Test static func checkInbox() async {
         let cli = standIn()
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: cli).deletingLastPathComponent()) }
         let inbox = LaterInbox(cli: cli, deadline: 1)
 
         guard case .success(let s) = await inbox.snapshot() else { expect(false, "snapshot"); return }
@@ -199,16 +210,48 @@ enum LaterChecks {
         } else { expect(false, "a missing later is a fault") }
     }
 
+    private struct Desktop: DesktopActions {
+        var snapshot: OverlaySnapshot? { nil }
+        func focus(_ id: UInt32, _ pid: Int32) { Issue.record("Unexpected focus") }
+        func view(_ tag: String) { Issue.record("Unexpected workspace switch") }
+    }
+
+    @MainActor
+    @Test static func refreshCannotReportAFailedChangeAsSuccessful() async throws {
+        let path = standIn()
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        var changes = 0
+        let controller = LaterController(cli: path, desktop: Desktop()) { if $0 == .changed { changes += 1 } }
+        func waitForRefresh(after count: Int) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while changes <= count, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try #require(changes > count)
+        }
+        let id = BeadID(raw: "later-x")
+        controller.change(.done, id)
+        try await waitForRefresh(after: 0)
+        #expect(controller.snapshot?.beads.count == 2)
+        #expect(controller.problem?.contains("bd close failed") == true)
+        let count = changes
+        controller.refresh()
+        try await waitForRefresh(after: count)
+        #expect(controller.problem?.contains("bd close failed") == true)
+
+        let beforeSave = changes
+        controller.save(words: "a note without a window", source: nil)
+        try await waitForRefresh(after: beforeSave)
+        #expect(controller.problem == nil)
+        let sent = try String(contentsOfFile: path + ".save.stdin", encoding: .utf8)
+        #expect(sent.contains("a note without a window") && !sent.contains("screenshot"))
+    }
+
     @MainActor
     @Test static func checkMenu() throws {
         _ = NSApplication.shared
         // Detached menu with cli: nil — never installs a status item or starts a timer.
         var events: [LaterController.Event] = []
-        struct Desktop: DesktopActions {
-            var snapshot: OverlaySnapshot? { nil }
-            func focus(_ id: UInt32, _ pid: Int32) { Issue.record("Unexpected focus") }
-            func view(_ tag: String) { Issue.record("Unexpected workspace switch") }
-        }
         let desktop = Desktop()
         let controller = LaterController(cli: nil, desktop: desktop) { events.append($0) }
         let menu = NSMenu()

@@ -96,6 +96,14 @@ package struct LaterOrigin: Decodable, Equatable, Sendable {
 
 enum LaterStanding: String, Decodable, Sendable {
     case started, ready, waiting
+
+    var mark: String {
+        switch self {
+        case .started: "▸"
+        case .ready: "◆"
+        case .waiting: "◇"
+        }
+    }
 }
 
 package struct LaterBead: Decodable, Equatable, Sendable {
@@ -250,18 +258,17 @@ package enum Later {
     package static let cliName = "later"
 
     package static func saveRow(words: String, source: LaterSource?, snapshot: LaterSnapshot?) -> LaterRow {
-        if words.isEmpty {
-            guard let source else { return browseRow(snapshot: snapshot, haystack: "") }
-            return LaterRow(title: "Save “\(clip(source.name, 120))” for later",
-                            detail: "a screenshot and the window's text are saved with it, on this Mac",
-                            action: .save(words), haystack: "", symbol: "tray.and.arrow.down")
+        let title: String, detail: String
+        if let source {
+            title = words.isEmpty ? "Save “\(clip(source.name, 120))” for later"
+                : "Save for later: “\(words)” — with \(clip(source.name, 60))"
+            detail = "a screenshot and the window's text are saved with it, on this Mac"
+        } else {
+            guard !words.isEmpty else { return browseRow(snapshot: snapshot, haystack: "") }
+            title = "Save for later: “\(words)”"
+            detail = "no window was focused: the note alone is saved"
         }
-        let with = source.map { " — with \(clip($0.name, 60))" } ?? ""
-        let detail = source == nil
-            ? "no window was focused: the note alone is saved"
-            : "a screenshot and the window's text are saved with it, on this Mac"
-        return LaterRow(title: "Save for later: “\(words)”\(with)", detail: detail,
-                        action: .save(words), haystack: "", symbol: "tray.and.arrow.down")
+        return LaterRow(title: title, detail: detail, action: .save(words), haystack: "", symbol: "tray.and.arrow.down")
     }
 
     package static func browseRow(snapshot: LaterSnapshot?, haystack: String = "later todo inbox beads saved") -> LaterRow {
@@ -274,25 +281,21 @@ package enum Later {
                                   detail: nil, action: .openView, haystack: "later graph view page",
                                   symbol: "point.3.connected.trianglepath.dotted")
 
-    package static func beadRows(_ snapshot: LaterSnapshot, now: Date) -> [LaterRow] {
-        snapshot.beads.map { bead in
-            let mark: String
-            switch bead.standing {
-            case .started: mark = "▸ "
-            case .ready: mark = "◆ "
-            case .waiting: mark = "◇ "
-            }
-            var bits = ["\(bead.id)", "P\(bead.priority)", standingLabel(bead, now: now)]
-            if let o = bead.origin {
-                bits.append(o.title.isEmpty ? o.app : "\(o.app) — \(clip(o.title, 48))")
-                if let ws = o.workspace { bits.append("ws \(ws)") }
-            }
-            bits.append(age(from: bead.createdAt, to: now))
-            let haystack = ([bead.title, bead.id.raw] + bead.labels + [bead.origin?.app ?? "", bead.origin?.title ?? ""])
-                .joined(separator: " ").lowercased()
-            return LaterRow(title: mark + bead.title, detail: bits.joined(separator: " · "),
-                            action: .open(bead.id), haystack: haystack, symbol: "tray.full")
+    package static func beadRow(_ bead: LaterBead, now: Date) -> LaterRow {
+        var bits = ["\(bead.id)", "P\(bead.priority)", standingLabel(bead, now: now)]
+        if let o = bead.origin {
+            bits.append(o.title.isEmpty ? o.app : "\(o.app) — \(clip(o.title, 48))")
+            if let ws = o.workspace { bits.append("ws \(ws)") }
         }
+        bits.append(age(from: bead.createdAt, to: now))
+        let haystack = ([bead.title, bead.id.raw] + bead.labels + [bead.origin?.app ?? "", bead.origin?.title ?? ""])
+            .joined(separator: " ").lowercased()
+        return LaterRow(title: "\(bead.standing.mark) \(bead.title)", detail: bits.joined(separator: " · "),
+                        action: .open(bead.id), haystack: haystack, symbol: "tray.full")
+    }
+
+    package static func beadRows(_ snapshot: LaterSnapshot, now: Date) -> [LaterRow] {
+        snapshot.beads.map { beadRow($0, now: now) }
     }
 
     /// The actions `later` allows on one bead, as rows; opening its
@@ -300,43 +303,30 @@ package enum Later {
     /// open. An action this launcher does not know is left out.
     package static func actionRows(_ bead: LaterBead, originAlive: Bool) -> [LaterRow] {
         let id = bead.id
-        var rows: [LaterRow] = []
-        for action in bead.actions {
+        func row(_ title: String, _ action: LaterAction, _ symbol: String, detail: String? = nil) -> LaterRow {
+            LaterRow(title: title, detail: detail, action: action, haystack: "", symbol: symbol)
+        }
+        return bead.actions.flatMap { action -> [LaterRow] in
             switch action {
             case "start":
-                let goTo: String
-                if let o = bead.origin {
-                    goTo = originAlive ? ", and go back to \(o.title.isEmpty ? o.app : clip(o.title, 60))"
+                let goTo = bead.origin.map { o in
+                    originAlive ? ", and go back to \(o.title.isEmpty ? o.app : clip(o.title, 60))"
                         : (o.workspace.map { ", and go to workspace \($0) (its window has closed)" } ?? "")
-                } else { goTo = "" }
+                } ?? ""
                 let verb = bead.standing == .started ? "Continue" : "Start"
-                rows.append(LaterRow(title: "\(verb): copy the prompt\(goTo)",
-                                     detail: "marks \(id) started; paste the prompt where the work is done",
-                                     action: .start(id), haystack: "", symbol: "play.circle"))
+                return [row("\(verb): copy the prompt\(goTo)", .start(id), "play.circle",
+                            detail: "marks \(id) started; paste the prompt where the work is done")]
             case "prompt":
-                rows.append(LaterRow(title: "Copy the prompt only", detail: nil,
-                                     action: .copyPrompt(id), haystack: "", symbol: "doc.on.clipboard"))
-                if bead.origin?.screenshot != nil {
-                    rows.append(LaterRow(title: "Open the screenshot", detail: nil,
-                                         action: .openScreenshot(id), haystack: "", symbol: "photo"))
-                }
-            case "putBack":
-                rows.append(LaterRow(title: "Put it back: not started after all", detail: nil,
-                                     action: .change(.putBack, id), haystack: "", symbol: "arrow.uturn.backward"))
-            case "snooze":
-                rows.append(LaterRow(title: "Snooze until tomorrow", detail: "hidden from ready until then",
-                                     action: .change(.snooze, id), haystack: "", symbol: "moon.zzz"))
-            case "wake":
-                rows.append(LaterRow(title: "Wake it: ready again now", detail: nil,
-                                     action: .change(.wake, id), haystack: "", symbol: "sun.max"))
-            case "done":
-                rows.append(LaterRow(title: "Done: close \(id)", detail: nil,
-                                     action: .change(.done, id), haystack: "", symbol: "checkmark.circle"))
-            default:
-                continue
+                return [row("Copy the prompt only", .copyPrompt(id), "doc.on.clipboard")]
+                    + (bead.origin?.screenshot == nil ? [] : [row("Open the screenshot", .openScreenshot(id), "photo")])
+            case "putBack": return [row("Put it back: not started after all", .change(.putBack, id), "arrow.uturn.backward")]
+            case "snooze":  return [row("Snooze until tomorrow", .change(.snooze, id), "moon.zzz",
+                                        detail: "hidden from ready until then")]
+            case "wake":    return [row("Wake it: ready again now", .change(.wake, id), "sun.max")]
+            case "done":    return [row("Done: close \(id)", .change(.done, id), "checkmark.circle")]
+            default:        return []
             }
         }
-        return rows
     }
 
     private static func standingLabel(_ bead: LaterBead, now: Date) -> String {

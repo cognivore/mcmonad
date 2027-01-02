@@ -3,6 +3,8 @@ import MCLater
 
 /// One view of the inbox for a single pass through the filter.
 struct LauncherInbox {
+    static let missingBeadHint = "That bead is no longer open. Esc goes back to the list."
+
     let snapshot: LaterSnapshot?
     let problem: String?
     let source: LaterSource?
@@ -53,10 +55,9 @@ struct LauncherInbox {
 
     func actions(_ id: BeadID, originAlive: (LaterOrigin?) -> Bool) -> [LauncherRow] {
         guard let snapshot, let bead = snapshot.bead(id) else {
-            return [.hint("That bead is no longer open. Esc goes back to the list.")]
+            return [.hint(Self.missingBeadHint)]
         }
-        let detail = Later.beadRows(snapshot, now: now)
-            .first { $0.action == .open(id) }?.detail.map { LauncherRow.Detail($0) }
+        let detail = Later.beadRow(bead, now: now).detail.map { LauncherRow.Detail($0) }
         let actions = Later.actionRows(bead, originAlive: originAlive(bead.origin))
         return [.hint(bead.title, detail: detail)] + actions.map(LauncherRow.later)
     }

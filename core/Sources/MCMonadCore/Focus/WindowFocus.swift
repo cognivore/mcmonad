@@ -116,7 +116,7 @@ package enum WindowFocus {
 
     /// Both focus and workspace restoration log the outcome at their call site.
     static func raiseWindow(pid: pid_t, windowId: UInt32) -> String {
-        raise(AXWindowService.lookup(windowId: windowId, pid: pid)) {
+        raise(AXWindowService().lookup(windowId: windowId, pid: pid)) {
             AXUIElementPerformAction($0, kAXRaiseAction as CFString)
         }
     }

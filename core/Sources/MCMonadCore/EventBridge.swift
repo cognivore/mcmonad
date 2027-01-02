@@ -10,7 +10,7 @@ extension WindowTarget {
         describe: (UInt32) -> [String: Any]? = {
             (CGWindowListCopyWindowInfo(.optionIncludingWindow, $0) as? [[String: Any]])?.first
         },
-        read: (UInt32, pid_t) -> AXBatch? = { AXWindowService.read([kAXTitleAttribute], windowId: $0, pid: $1) }
+        read: (UInt32, pid_t) -> AXBatch? = { AXWindowService().read([kAXTitleAttribute], windowId: $0, pid: $1) }
     ) -> IPCEvent? {
         if let record = describe(windowId) {
             guard WindowTarget(record: record) == self else { return nil }
@@ -34,7 +34,7 @@ extension WindowServer {
             for attempt in 1...attempts {
                 guard socketServer.isCurrent else { return }
                 let snapshots = SkyLightQuery.clientWindows()
-                let windows = snapshots.compactMap(AXWindowService.info)
+                let windows = snapshots.compactMap(AXWindowService().info)
                 let retry = windows.isEmpty && attempt < attempts
                 let verdict = retry ? "retry" : (windows.isEmpty ? "empty" : "ok")
                 logStderr("ENUM: attempt=\(attempt) skylight=\(snapshots.count) "
@@ -157,19 +157,21 @@ extension WindowServer {
     }
 
     private func adoptOrphanWindows() {
+        let batch = AXWindowService()
         for snap in SkyLightQuery.clientWindows() {
             guard managed[snap.windowId] == nil, !admission.settling(snap) else { continue }
             guard admission.due(snap) else { continue }
-            adoptWindow(snap, found: .bySweep)
+            adoptWindow(snap, found: .bySweep, batch: batch)
         }
     }
 
     private enum Found { case appearing, bySweep }
 
     /// The event and sweep paths must agree on when an AX reading is final.
-    private func adoptWindow(_ snap: WindowSnapshot, found: Found, reads: Int = 1) {
+    private func adoptWindow(_ snap: WindowSnapshot, found: Found, reads: Int = 1,
+                             batch: AXWindowService = AXWindowService()) {
         guard snap.pid != getpid() else { return }
-        let reading = AXWindowService.info(snap)
+        let reading = batch.info(snap)
         let info: WindowInfo
         switch admission.inspect(snap, reading, reads: reads) {
         case .deferred(let reason, let sweeps):
@@ -193,11 +195,12 @@ extension WindowServer {
         setOwner(snap.pid, for: snap.windowId)
         socketServer.send(.windowCreated(info))
         if case .bySweep = found, let target = managed.target(snap.windowId) {
+            let digest = TitleHash.hash(target) { _, _ in info.title }
             // Should be rare. A run of these means windows are being lost
             // somewhere upstream and the sweep is papering over it.
             logStderr(
                 "RECONCILE: adopt wid=\(snap.windowId) pid=\(snap.pid) "
-                    + "tHash=\(TitleHash.hash(target))\n"
+                    + "tHash=\(digest)\n"
             )
         }
     }

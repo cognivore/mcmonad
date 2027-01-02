@@ -170,9 +170,9 @@ struct AXFrameAttribute {
 
 // MARK: - AXWindowService
 
-/// AXUIElement wrapper for window metadata reads and frame writes.
-/// All operations are static, safe: errors are logged, never crash.
-package enum AXWindowService {
+/// One synchronous read or placement batch. Never reuse a list across
+/// commands or suspension points. A new operation needs fresh AX handles.
+package final class AXWindowService {
     private static let logger = Logger(
         subsystem: "com.mcmonad.core",
         category: "AXWindowService"
@@ -186,24 +186,24 @@ package enum AXWindowService {
         kAXFullScreenButtonAttribute, kAXZoomButtonAttribute, kAXFullScreen,
     ]
 
-    static func read(_ names: [String], windowId: UInt32, pid: pid_t) -> AXBatch? {
-        guard let window = findAXWindow(windowId: windowId, pid: pid) else {
-            logger.debug("AX window not found: wid=\(windowId) pid=\(pid)")
+    func read(_ names: [String], windowId: UInt32, pid: pid_t) -> AXBatch? {
+        guard let window = try? lookup(windowId: windowId, pid: pid).get() else {
+            Self.logger.debug("AX window not found: wid=\(windowId) pid=\(pid)")
             return nil
         }
         guard let batch = AXBatch.read(names, from: window) else {
-            logger.debug("Failed to batch-fetch AX attributes for wid=\(windowId)")
+            Self.logger.debug("Failed to batch-fetch AX attributes for wid=\(windowId)")
             return nil
         }
         return batch
     }
 
-    static func info(_ snapshot: WindowSnapshot) -> WindowInfo? {
+    func info(_ snapshot: WindowSnapshot) -> WindowInfo? {
         let pid = snapshot.pid
-        guard let batch = read(metadata, windowId: snapshot.windowId, pid: pid) else { return nil }
+        guard let batch = read(Self.metadata, windowId: snapshot.windowId, pid: pid) else { return nil }
         let name = AXUIElementCreateApplication(pid).read(kAXTitleAttribute).string
         let app = NSRunningApplication(processIdentifier: pid)
-        return describe(batch, windowId: snapshot.windowId, pid: pid,
+        return Self.describe(batch, windowId: snapshot.windowId, pid: pid,
                         appName: name ?? app?.localizedName, bundleId: app?.bundleIdentifier)
     }
 
@@ -328,7 +328,7 @@ package enum AXWindowService {
 
     /// Read frame from AX for a given window.
     package static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
-        read(geometry, windowId: windowId, pid: pid)?.frame
+        AXWindowService().read(geometry, windowId: windowId, pid: pid)?.frame
     }
 
     static func decodeFrame(position: Any?, size: Any?) -> CGRect? {
@@ -386,34 +386,57 @@ package enum AXWindowService {
     }
 
     static func findAXWindow(windowId: UInt32, pid: pid_t) -> AXUIElement? {
-        try? lookup(windowId: windowId, pid: pid).get()
+        try? AXWindowService().lookup(windowId: windowId, pid: pid).get()
     }
 
     /// Read the owner's current list once. An unreadable sibling does not rule
     /// out a later match, but an incomplete search cannot establish absence.
-    static func lookup(
+    // Each synchronous operation owns one list per process. Stop at
+    // the first match. Later lookups reuse the prefix before continuing.
+    private struct List {
+        var rest: LazyMapSequence<[AnyObject], AXUIElement>.Iterator?
+        var known: [UInt32: AXUIElement] = [:]
+        var missing: LookupFailure
+
+        init(_ pid: pid_t, _ copy: (pid_t, inout CFTypeRef?) -> AXError) {
+            var raw: CFTypeRef?
+            let status = copy(pid, &raw)
+            if status != .success {
+                missing = .unavailable(status)
+            } else if let windows = AXAttribute.elements(in: raw) {
+                rest = windows.makeIterator()
+                missing = .noMatch(count: windows.count)
+            } else {
+                missing = .malformedList
+            }
+        }
+
+        mutating func find(_ wanted: UInt32, _ identify: (AXUIElement, inout CGWindowID) -> AXError)
+            -> Result<AXUIElement, LookupFailure> {
+            if let match = known[wanted] { return .success(match) }
+            while let element = rest?.next() {
+                var id: CGWindowID = 0
+                let status = identify(element, &id)
+                if status == .success {
+                    if known[id] == nil { known[id] = element }
+                    if id == wanted { return .success(element) }
+                } else if case .noMatch(let total) = missing {
+                    missing = .unreadableID(status, count: total)
+                }
+            }
+            return .failure(missing)
+        }
+    }
+
+    private var lists: [pid_t: List] = [:]
+
+    func lookup(
         windowId: UInt32, pid: pid_t,
         copyWindows: (pid_t, inout CFTypeRef?) -> AXError = { pid, list in
             AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &list)
         },
         identifier: (AXUIElement, inout CGWindowID) -> AXError = _AXUIElementGetWindow
     ) -> Result<AXUIElement, LookupFailure> {
-        var list: CFTypeRef?
-        let status = copyWindows(pid, &list)
-        guard status == .success else { return .failure(.unavailable(status)) }
-        guard let windows = AXAttribute.elements(in: list) else { return .failure(.malformedList) }
-
-        var firstError: AXError?
-        for window in windows {
-            var id: CGWindowID = 0
-            let result = identifier(window, &id)
-            if result == .success {
-                if id == windowId { return .success(window) }
-            } else if firstError == nil {
-                firstError = result
-            }
-        }
-        if let firstError { return .failure(.unreadableID(firstError, count: windows.count)) }
-        return .failure(.noMatch(count: windows.count))
+        lists[pid, default: List(pid, copyWindows)].find(windowId, identifier)
     }
 }

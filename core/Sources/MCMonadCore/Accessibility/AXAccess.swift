@@ -44,11 +44,12 @@ enum AXAccess {
             return
         }
 
+        let batch = AXWindowService()
         var bridged = 0
         var failureCounts: [String: Int] = [:]
 
         for snap in snapshots {
-            switch AXWindowService.lookup(windowId: snap.windowId, pid: snap.pid) {
+            switch batch.lookup(windowId: snap.windowId, pid: snap.pid) {
             case .success: bridged += 1
             case .failure(let error): failureCounts[classifyAXFailure(error), default: 0] += 1
             }

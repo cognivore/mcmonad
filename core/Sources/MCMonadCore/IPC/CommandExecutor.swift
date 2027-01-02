@@ -50,8 +50,9 @@ extension WindowServer {
         // Resolve AX elements once. A window in native fullscreen keeps its
         // place in the brain's layout but is not written to: the layout is
         // what it comes back to.
+        let windows = AXWindowService()
         let resolved: [(FrameAssignment, AXUIElement)] = frames.compactMap { a in
-            switch AXWindowService.lookup(windowId: a.windowId, pid: a.pid) {
+            switch windows.lookup(windowId: a.windowId, pid: a.pid) {
             case .failure(let cause):
                 FrameLog.emit(source: .cmdAxResolveFail, windowId: a.windowId, pid: a.pid,
                               rect: a.frame, result: AXAccess.classifyAXFailure(cause))
@@ -69,12 +70,13 @@ extension WindowServer {
         let screens = displayManager.currentScreens()
         let batch = resolved.map { a, ax in
             let current = a.target.resolve()?.frame
+            let digest = TitleHash.hash(a.target) { _, _ in ax.read(kAXTitleAttribute).string }
             FrameLog.emit(source: .preMove,
                           windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
-                          tHash: TitleHash.hash(a.target),
+                          tHash: digest,
                           result: current == nil ? "no-bounds" : nil,
                           extra: current == nil ? nil : "want=\(a.frame.compactDescription)")
-            return (FramePlan(a, current: current, screens: screens), ax)
+            return (FramePlan(a, current: current, screens: screens), (element: ax, digest: digest))
         }
 
         // Suppress AXEnhancedUserInterface on every involved app for the
@@ -92,14 +94,14 @@ extension WindowServer {
         defer { AXWindowService.restoreEnhancedUserInterface(suppressedEUI) }
 
         skylight.disableUpdate()
-        FramePlan.forEachWrite(in: batch) { a, ax, phase, write in
+        FramePlan.forEachWrite(in: batch) { a, window, phase, write in
             guard let attribute = AXFrameAttribute(write, for: a.frame) else {
                 logStderr("AXValueCreate failed for wid=\(a.windowId) phase=\(phase)\n")
                 return
             }
-            let status = attribute.apply(to: ax)
+            let status = attribute.apply(to: window.element)
             FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
-                          tHash: TitleHash.hash(a.target),
+                          tHash: window.digest,
                           result: status == .success ? "ok" : "err",
                           extra: "phase=\(phase) axStatus=\(status.rawValue)")
         }
@@ -116,12 +118,12 @@ extension WindowServer {
         // observer (which is coalesced and silenced for moves inside the
         // disableUpdate bracket above). Tells us per assignment whether
         // the window actually ended up where we asked.
-        for (plan, _) in batch {
+        for (plan, window) in batch {
             let a = plan.assignment
             let actual = a.target.resolve()?.frame
             let delta = actual.map(a.delta)
             FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
-                          tHash: TitleHash.hash(a.target),
+                          tHash: window.digest,
                           result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
                           extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
             if delta?.matches != true { scheduleReverify(a) }

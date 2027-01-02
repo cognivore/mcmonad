@@ -267,7 +267,7 @@ enum AXWindowChecks {
         ]
         for (status, payload, expected, tag) in cases {
             var reads = 0
-            let lookup = AXWindowService.lookup(windowId: 7, pid: 11, copyWindows: { pid, list in
+            let lookup = AXWindowService().lookup(windowId: 7, pid: 11, copyWindows: { pid, list in
                 #expect(pid == 11)
                 reads += 1
                 list = payload
@@ -282,13 +282,68 @@ enum AXWindowChecks {
         }
     }
 
+    @Test static func oneScanPerOwnerWithinASynchronousRead() throws {
+        let elements = (0..<6).map { _ in AXUIElementCreateApplication(getpid()) }
+        let rows: [(UInt32, AXError)] = [
+            (0, .invalidUIElement), (2, .success), (3, .success),
+            (2, .success), (1, .cannotComplete), (1, .success)
+        ]
+        var copies: [pid_t] = []
+        var scanned: [pid_t: Int] = [:]
+        func read(_ batch: AXWindowService, _ pid: pid_t, _ id: UInt32)
+            -> Result<AXUIElement, AXWindowService.LookupFailure> {
+            batch.lookup(windowId: id, pid: pid, copyWindows: { owner, value in
+                copies.append(owner)
+                value = elements as CFArray
+                return owner == 33 ? .apiDisabled : .success
+            }, identifier: { item, found in
+                let index = scanned[pid, default: 0]
+                guard index < rows.count, item === elements[index] else {
+                    Issue.record("The request rescanned or changed the order of the app's windows")
+                    return .failure
+                }
+                scanned[pid] = index + 1
+                found = rows[index].0
+                return rows[index].1
+            })
+        }
+        let batch = AXWindowService()
+        #expect(try read(batch, 11, 3).get() === elements[2])
+        #expect(try read(batch, 22, 2).get() === elements[1])
+        #expect(try read(batch, 11, 2).get() === elements[1])
+        #expect(scanned == [11: 3, 22: 2])
+        #expect(try read(batch, 11, 1).get() === elements[5])
+        #expect(try read(batch, 11, 2).get() === elements[1])
+        for id: UInt32 in [4, 5] {
+            #expect(throws: AXWindowService.LookupFailure.unreadableID(.invalidUIElement, count: 6)) {
+                try read(batch, 11, id).get()
+            }
+            #expect(throws: AXWindowService.LookupFailure.unavailable(.apiDisabled)) {
+                try read(batch, 33, id).get()
+            }
+        }
+        #expect(scanned == [11: 6, 22: 2])
+        #expect(copies == [11, 22, 33])
+
+        // A later operation cannot use an earlier match.
+        let fresh = AXWindowService()
+        #expect(throws: AXWindowService.LookupFailure.noMatch(count: 0)) {
+            try fresh.lookup(windowId: 2, pid: 11, copyWindows: { owner, value in
+                copies.append(owner)
+                value = [] as CFArray
+                return .success
+            }).get()
+        }
+        #expect(copies == [11, 22, 33, 11])
+    }
+
     @Test static func eachRaiseNeedsAFreshMatchDespiteUnreadableSiblings() {
         // An inert AX reference for this test process. No AX reads or actions reach macOS.
         let element = AXUIElementCreateApplication(getpid())
         var reads = 0, raises = 0
         func attempt(listedID: UInt32, action: AXError) -> String {
             var ids = 0
-            let lookup = AXWindowService.lookup(windowId: .max, pid: getpid(), copyWindows: { _, list in
+            let lookup = AXWindowService().lookup(windowId: .max, pid: getpid(), copyWindows: { _, list in
                 reads += 1
                 list = [element, element] as CFArray
                 return .success

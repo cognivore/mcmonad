@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name:          mcmonad-runtime
-version:       0.1.1.0
+version:       0.1.1.1
 build-type:    Simple
 synopsis:      A tiling window manager for the mcmonad macOS daemon
 

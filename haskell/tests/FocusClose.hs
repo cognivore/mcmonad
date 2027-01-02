@@ -212,4 +212,10 @@ replay brain = do
     offscreen <- confirm [Hide [hidden]] hidden "r1"
     unless (elem sibling offscreen && elem replacement offscreen && notElem other offscreen) $
         fail ("Expected only the displaced primary workspace to be parked, saw " ++ show offscreen)
+    -- The confirmation can match its request even after the hidden
+    -- window closes. The current workspace and focus have not changed.
+    click sibling
+    pending <- query
+    destroy 10 >> wait overlay
+    settle pending >> quiet
     putStrLn "Focus replay passed across displays, hidden workspaces and recycled window IDs."

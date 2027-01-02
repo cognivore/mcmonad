@@ -186,6 +186,9 @@ checkRevisions brain = do
     reject brain (move ++ ["--if-current"]) C.InvalidRequest
     reject brain (move ++ ["--if-current","bad"]) C.InvalidRequest
     readAt first first
+    -- A stale menu item has no effect on a pending agent selection.
+    event brain "menu-focus-window" ["windowId" .= (11 :: Int), "pid" .= (999 :: Int)]
+    event brain "menu-view-workspace" ["tag" .= ("removed" :: T.Text)]
     readAt later first
     accepted (view "1")
     event brain "menu-view-workspace" ["tag" .= ("o8"::T.Text)]

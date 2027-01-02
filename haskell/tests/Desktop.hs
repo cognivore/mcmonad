@@ -189,6 +189,10 @@ testDesktop brain = do
     event brain "timer-fired" ["id" .= (2::Int)]
     sync []
     event brain "timer-dismiss" reminder
+    -- A reminder may outlive its workspace. Keep the click in the journal
+    -- without sending a layout, workspace indicator or Space switch.
+    event brain "timer-jump" ["label" .= label, "workspace" .= ("removed" :: Text)]
+    barrier
     event brain "timer-jump" reminder
     jumped <- waitFor "reveal"
     expect "timer jump order" ["set-workspace-indicator","set-overlay-state","reveal"]
@@ -205,8 +209,11 @@ testDesktop brain = do
     bytes <- BS.readFile (home </> ".local/state/mcmonad/timers.jsonl")
     rows <- traverse (either fail pure . eitherDecodeStrict') (BS.lines bytes)
     expect "journal event order"
-        ["started","snoozed","cancelled","fired","dismissed","jumped","started","cancelled"::Text]
+        ["started","snoozed","cancelled","fired","dismissed","jumped","jumped","started","cancelled"::Text]
         (mapMaybe (parseMaybe (.: "event")) rows)
+    expect "timer jump destinations" ["removed", "2" :: Text]
+        [tag | row <- rows, parseMaybe (.: "event") row == Just ("jumped" :: Text)
+             , Just tag <- [parseMaybe (.: "workspace") row]]
 
     -- Drive the real key map. A count alone would not detect exchanged
     -- palette columns or commands connected to the wrong launcher mode.

@@ -79,10 +79,8 @@ consider ws target tag
 confirm :: WorkspaceFocusCheck -> M ()
 confirm check = do
     modify $ \s -> s { pendingWorkspaceFocus = Nothing }
-    unlessGuarded $ \_ -> askNative Nothing $ \actual -> do
-        ws <- gets windowset
-        when (actual == checkTarget check && W.member actual ws) $
-            focusWindowAnywhere actual
+    unlessGuarded $ \_ -> askNative Nothing $ \actual ->
+        when (actual == checkTarget check) (focusWindowAnywhere actual)
 
 unlessGuarded :: (UTCTime -> M ()) -> M ()
 unlessGuarded action = do

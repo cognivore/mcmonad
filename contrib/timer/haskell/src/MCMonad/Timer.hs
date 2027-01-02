@@ -9,7 +9,6 @@ module MCMonad.Timer
     ) where
 
 import Control.Exception (IOException, catch)
-import Control.Monad (when)
 import Data.Aeson ((.=))
 import qualified Data.Aeson as Aeson
 import Data.Aeson.Types (Pair)
@@ -41,8 +40,7 @@ timerEvent event = case event of
     TimerDismiss label workspace -> Just (journalDismissed label workspace)
     TimerJump label workspace -> Just $ do
         journalJumped label workspace
-        known <- gets (W.tagMember workspace . windowset)
-        when known $ revealing $ viewWorkspace workspace
+        revealing $ viewWorkspace workspace
     _ -> Nothing
 
 removeTimer :: (Timer -> M ()) -> Int -> M ()

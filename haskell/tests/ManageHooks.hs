@@ -19,7 +19,7 @@ import MCMonad
     , composeOne, composeAll, defaultConfig, doFloat, doFloatNative, doIgnore, doShift
     , gets, idHook, ignoredWindows, io, modify, (<+>)
     , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata
-    , pendingRestore, pendingScratchpad, scratchpads, showSpotlight )
+    , pendingRestore, pendingScratchpad, reveal, scratchpads, showSpotlight )
 
 import Replay
 
@@ -30,7 +30,8 @@ main = replayWith config "manage hooks" replay
         { layoutHook = Layout Full
         , manageHook = hook
         , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report), ((0,2), arm),
-                                        ((0,3), inspect), ((0,4), reserve)])
+                                        ((0,3), inspect), ((0,4), reserve),
+                                        ((0,5), reveal (WindowRef 3 42))])
         }
     hook = composeOne
         [ pure Nothing
@@ -105,6 +106,23 @@ replay brain = do
     case mapMaybe (parseMaybe (.: "snapshot")) opened of
         [snap] | parseMaybe startup snap == Just (visible, ignoredAtStartup) -> pure ()
         _ -> fail "The startup overlay lost a placement or attributed one window's metadata to another."
+
+    -- Ignored windows are outside workspace navigation. A config can still
+    -- explicitly raise one, and a managed native float remains selectable.
+    let waitFor name = through brain (\o -> parseMaybe (.: "cmd") o == Just (name :: Text))
+    event brain "menu-focus-window" (window 3 "ignored")
+    event brain "hotkey-pressed" ["hotkeyId" .= (5 :: Int)]
+    shown <- waitFor "show-windows"
+    unless (map (parseMaybe (.: "windows")) shown == [Just [WindowRef 3 42]]) $
+        fail "Expected only the explicit raise of ignored window 3."
+    event brain "menu-view-workspace" ["tag" .= ("2" :: Text)]
+    _ <- waitFor "reveal"
+    event brain "menu-focus-window" (window 2 "native")
+    selected <- waitFor "reveal"
+    let target o = (,) <$> o .: "cmd" <*> parseJSON (Object o)
+        nativeFocus = [(cmd, WindowRef 2 42) | cmd <- ["focus-window", "reveal" :: Text]]
+    unless (mapMaybe (parseMaybe target) selected == nativeFocus) $
+        fail "Expected focus and Space reveal for the managed native float."
 
     event brain "window-created" (window 4 "broken")
     -- A dropped event still reaches this barrier without a layout pass.

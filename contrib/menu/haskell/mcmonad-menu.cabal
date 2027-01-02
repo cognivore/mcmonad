@@ -12,5 +12,5 @@ library
     MCMonad.Menu
   build-depends:
     base >= 4.16 && < 5,
-    mcmonad-runtime ^>= 0.1,
+    mcmonad-runtime ^>= 0.1.1.1,
     xmonad >= 0.18

@@ -11,11 +11,14 @@ import Data.Aeson.Types (Parser)
 import qualified Data.Map as Map
 import Data.Text (Text)
 import Data.Word (Word64)
-import MCMonad (Full(..), Layout(..), MConfig(..), defaultConfig, io, kill, queryFocusedWindow)
+import MCMonad
+    ( Full(..), Layout(..), MConfig(..), WindowRef(..), defaultConfig, focusWindowAnywhere
+    , io, jumpToActiveWindow, kill, queryFocusedWindow, viewWorkspace, xmonadClassic )
 import Replay
 
 main :: IO ()
-main = replayWith config "focus requests" replay
+main = replayCases ("focus requests", config, replay)
+    [("classic focus requests", xmonadClassic config, replay)]
   where
     failure = io (fail "Synthetic hook failure")
     config = defaultConfig
@@ -24,23 +27,27 @@ main = replayWith config "focus requests" replay
             [ ((0,0), queryFocusedWindow (const (pure ())) >> failure)
             , ((0,1), kill)
             , ((0,2), queryFocusedWindow (const failure))
+            , ((0,3), jumpToActiveWindow)
+            , ((0,4), viewWorkspace "removed")
+            , ((0,5), focusWindowAnywhere (WindowRef 11 999))
             ]
         }
 
-data Effect = Query Word64 | Close Int Int | Barrier | Other deriving (Eq, Show)
+data Effect = Query Word64 | Close Int Int | Barrier | Other Text deriving (Eq, Show)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> (o .: "cmd" :: Parser Text) >>= \case
         "query-focused-window" -> Query <$> o .: "id"
         "close-window" -> Close <$> o .: "windowId" <*> o .: "pid"
         "set-debug-overlays" -> pure Barrier
-        _ -> pure Other
+        cmd -> pure (Other cmd)
 
 replay :: Brain -> IO ()
 replay brain = do
     void $ startEmpty brain
-    let press key = do
-            event brain "hotkey-pressed" ["hotkeyId" .= (key :: Int)]
+    let hotkey key = event brain "hotkey-pressed" ["hotkeyId" .= (key :: Int)]
+        press key = do
+            hotkey key
             batch <- through brain (\case Query _ -> True; _ -> False)
             case [n | Query n <- batch] of
                 [n] -> pure n
@@ -81,4 +88,13 @@ replay brain = do
     reply first 12
     reply first 11
     expect "Empty and repeated replies cannot transfer between requests" [Close 12 101]
+
+    -- Both windows still belong to 101. A stale selection must not even
+    -- republish the layout, which would invalidate a guarded desktop revision.
+    press 3 >>= \ticket -> reply ticket 99
+    expect "A Dock activation for an unmanaged window" []
+    hotkey 5
+    expect "A configured binding for an earlier window owner" []
+    hotkey 4
+    expect "A configured binding for a removed workspace" []
     putStrLn "Focus queries survive aborted hooks, callback failures and delayed replies."

@@ -15,7 +15,7 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), ScreenInfo, sendToCore)
 import MCMonad.Kernel (visibleFocus)
 import MCMonad.Kernel.Affinity (focusByRole, reassignScreens, viewByRole)
-import MCMonad.Kernel.Focus (onHiddenWorkspace)
+import MCMonad.Kernel.Focus (confirmedFocusTarget, onHiddenWorkspace)
 import MCMonad.Runtime.Display (followScreen, placeScreens, reassertLayout, screenLayout, windows)
 import qualified MCMonad.Runtime.Queries as Queries
 
@@ -60,9 +60,7 @@ setFocus w = sendToCore (FocusWindow (wrWindowId w) (wrPid w))
 
 -- | Follow a Dock activation even when its window is on a hidden workspace.
 jumpToActiveWindow :: M ()
-jumpToActiveWindow = queryFocusedWindow $ \wr -> do
-    ws <- gets windowset
-    when (W.member wr ws) $ focusWindowAnywhere wr
+jumpToActiveWindow = queryFocusedWindow focusWindowAnywhere
 
 -- | Only a user action that changed focus or workspace should switch Spaces.
 revealing :: M () -> M ()
@@ -111,6 +109,10 @@ navigate destination = do
     let ws = windowset s
         affine select = select (affinityRules s) (screenRoles s) (lastOnRole s) (workspaceOrder s)
     case (workspaceViewMode s, destination) of
+        -- A stale selection must stop before even a no-op layout can
+        -- publish a desktop snapshot and invalidate a guarded revision.
+        (_, Workspace tag) | not (W.tagMember tag ws) -> pure ()
+        (_, Window w) | Nothing <- confirmedFocusTarget w ws -> pure ()
         (Classic, Workspace tag) -> windows (W.greedyView tag)
         (Classic, Window w) -> windows (W.focusWindow w)
         (Affine, Workspace tag) -> followScreen (affine viewByRole tag)

@@ -416,7 +416,7 @@ package final class SpotlightController: NSObject, PanelInput,
             case .asked: return
             case .noWindow: return appIndex.launch(app)
             case .noCommand: notice.show("\(app.name) has no New Window command")
-            case .failed: notice.show("\(app.name) did not open a new window")
+            case .failed, .malformedMenu: notice.show("\(app.name) did not open a new window")
             }
             if let target { WindowFocus.focus(windowId: target.windowId, pid: target.pid) }
         }

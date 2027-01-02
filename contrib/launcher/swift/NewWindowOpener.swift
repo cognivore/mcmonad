@@ -1,4 +1,5 @@
 import AppKit
+import MCWindowServer
 @preconcurrency import ApplicationServices
 
 /// Opens another window of a running application by choosing the command for
@@ -18,6 +19,7 @@ enum NewWindowOpener {
         case noWindow
         /// Accessibility refused; the raw `AXError`.
         case failed(Int32)
+        case malformedMenu
     }
 
     /// The application's own menu and the one after it (File, Shell).
@@ -42,50 +44,40 @@ enum NewWindowOpener {
     static func open(pid: pid_t) -> Outcome {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, answerSeconds)
-        var bar: CFTypeRef?
-        let read = AXUIElementCopyAttributeValue(application, kAXMenuBarAttribute as CFString, &bar)
-        guard read == .success, let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else {
-            return .failed(read.rawValue)
+        let bar = application.read(kAXMenuBarAttribute)
+        guard let element = bar.element else {
+            return bar.status == .success ? .malformedMenu : .failed(bar.status.rawValue)
         }
-        var elements: [AXUIElement] = []
-        var commands: [MenuCommand] = []
-        for (i, menu) in children(unsafeDowncast(bar as AnyObject, to: AXUIElement.self)).enumerated()
-        where menus.contains(i) {
-            collect(menu, inside: [], into: &elements, &commands)
+        let items = element.read(kAXChildrenAttribute)
+        guard let roots = items.children else {
+            return items.status == .success ? .malformedMenu : .failed(items.status.rawValue)
         }
-        guard let chosen = newWindowCommand(among: commands) else {
-            return (value(application, kAXWindowsAttribute) as? [AXUIElement])?.isEmpty == true ? .noWindow : .noCommand
+        var choice = NewWindowCommand<AXUIElement>()
+        for (index, menu) in roots.enumerated() where menus.contains(index) {
+            collect(menu.read(kAXChildrenAttribute).children ?? [], parent: nil, into: &choice)
         }
-        let pressed = AXUIElementPerformAction(elements[chosen], kAXPressAction as CFString)
+        guard let chosen = choice.selection else {
+            return application.read(kAXWindowsAttribute).elements?.isEmpty == true ? .noWindow : .noCommand
+        }
+        let pressed = AXUIElementPerformAction(chosen, kAXPressAction as CFString)
         // An application busy making the window may not answer in time.
         return pressed == .success || pressed == .cannotComplete ? .asked : .failed(pressed.rawValue)
     }
 
     /// The commands of a menu, and of its submenus named "New …".
-    private static func collect(_ holder: AXUIElement, inside: [String],
-                                into elements: inout [AXUIElement], _ commands: inout [MenuCommand]) {
-        for item in children(holder).flatMap(children) {
-            guard let title = value(item, kAXTitleAttribute) as? String, !title.isEmpty else { continue }
-            if !children(item).isEmpty {
-                if inside.isEmpty, title.lowercased().hasPrefix("new") {
-                    collect(item, inside: [title], into: &elements, &commands)
-                }
-                continue
+    private static func collect(_ menus: [AXUIElement], parent: String?,
+                                into choice: inout NewWindowCommand<AXUIElement>) {
+        for item in menus.flatMap({ $0.read(kAXChildrenAttribute).children ?? [] }) {
+            guard let title = item.read(kAXTitleAttribute).string, !title.isEmpty,
+                  let children = item.read(kAXChildrenAttribute).children else { continue }
+            if children.isEmpty {
+                // Modifiers zero means Command alone.
+                choice.consider(item, title: title, parent: parent,
+                    commandN: item.read(kAXMenuItemCmdCharAttribute).string?.uppercased() == "N"
+                        && item.read(kAXMenuItemCmdModifiersAttribute).number == 0)
+            } else if parent == nil, title.lowercased().hasPrefix("new") {
+                collect(children, parent: title, into: &choice)
             }
-            // Modifiers 0 is Command alone.
-            let isCommandN = (value(item, kAXMenuItemCmdCharAttribute) as? String)?.uppercased() == "N"
-                && (value(item, kAXMenuItemCmdModifiersAttribute) as? Int) == 0
-            elements.append(item)
-            commands.append(MenuCommand(inside: inside, title: title, isCommandN: isCommandN))
         }
-    }
-
-    private static func children(_ element: AXUIElement) -> [AXUIElement] {
-        value(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
-    }
-
-    private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-        var out: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, attribute as CFString, &out) == .success ? out : nil
     }
 }

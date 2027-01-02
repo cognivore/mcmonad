@@ -17,11 +17,12 @@ enum LauncherLogicChecks {
 
     @Test static func checkNewWindowCommand() {
         func picks(_ commands: [(String, Bool)], _ title: String?) {
-            let menu = commands.map { c -> MenuCommand in
-                let path = c.0.components(separatedBy: " > ")
-                return MenuCommand(inside: Array(path.dropLast()), title: path.last!, isCommandN: c.1)
+            var choice = NewWindowCommand<String>()
+            for (name, shortcut) in commands {
+                let path = name.components(separatedBy: " > ")
+                choice.consider(name, title: path.last!, parent: path.dropLast().first, commandN: shortcut)
             }
-            let got = newWindowCommand(among: menu).map { commands[$0].0 }
+            let got = choice.selection
             precondition(got == title, "\(got ?? "nothing") instead of \(title ?? "nothing")")
         }
         // browsers: never the private one, wherever it is listed
@@ -38,5 +39,18 @@ enum LauncherLogicChecks {
         picks([("New Note", true)], nil)
         picks([("New", false)], nil)
         picks([], nil)
+        picks([("New", true), ("New Finder Window", false), ("New Window > Basic", true)], "New Window > Basic")
+        picks([("New Window > Basic", true), ("New > Window", false), ("New Window", false)], "New Window")
+        picks([("New InPrivate Window", true), ("New Guest Window", true), ("New Tor Window", true)], nil)
+        picks([("New Document...", true), ("NEW > WINDOW…", false)], "NEW > WINDOW…")
+        var same = NewWindowCommand<Int>()
+        var reads = 0
+        func shortcut() -> Bool { reads += 1; return true }
+        for item in [17, 21] {
+            same.consider(item, title: "New Window", parent: nil, commandN: shortcut())
+        }
+        same.consider(1, title: "Open File", parent: nil, commandN: shortcut())
+        #expect(same.selection == 17)
+        #expect(reads == 0)
     }
 }

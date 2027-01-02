@@ -27,9 +27,9 @@ private func boxedValue(_ raw: Any?) -> AXValue? {
     return unsafeDowncast(raw, to: AXValue.self)
 }
 
-struct AXAttribute {
+package struct AXAttribute {
     /// A failed copy takes precedence over any individual slot error.
-    let status: AXError
+    package let status: AXError
     fileprivate let value: CFTypeRef?
 
     init(_ raw: CFTypeRef?, status: AXError = .success) {
@@ -44,9 +44,30 @@ struct AXAttribute {
         }
     }
 
-    var string: String? { value as? String }
+    package var string: String? { value as? String }
 
-    var element: AXUIElement? {
+    package var number: NSNumber? {
+        guard let value, CFGetTypeID(value) == CFNumberGetTypeID() else { return nil }
+        return value as? NSNumber
+    }
+
+    /// The Swift array bridge alone can accept NSNull as an AXUIElement.
+    /// Check the entire list before using even its first item.
+    static func elements(in value: CFTypeRef?) -> LazyMapSequence<[AnyObject], AXUIElement>? {
+        guard let list = value as? [AnyObject],
+              list.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
+        return list.lazy.map { unsafeDowncast($0, to: AXUIElement.self) }
+    }
+
+    package var elements: [AXUIElement]? { Self.elements(in: value).map(Array.init) }
+
+    /// AX leaf items may omit the children attribute. An invalid
+    /// value or a busy owner cannot establish that an item is a leaf.
+    package var children: [AXUIElement]? {
+        status == .attributeUnsupported || status == .noValue ? [] : elements
+    }
+
+    package var element: AXUIElement? {
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeDowncast(value, to: AXUIElement.self)
     }
@@ -68,7 +89,7 @@ struct AXAttribute {
 }
 
 extension AXUIElement {
-    func read(_ name: String) -> AXAttribute {
+    package func read(_ name: String) -> AXAttribute {
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(self, name as CFString, &value)
         return AXAttribute(value, status: status)
@@ -393,15 +414,10 @@ package enum AXWindowService {
         var list: CFTypeRef?
         let status = copyWindows(pid, &list)
         guard status == .success else { return .failure(.unavailable(status)) }
-        // Swift's array cast can accept NSNull as an AXUIElement. Validate
-        // the complete list before passing any entry to the private bridge.
-        guard let windows = list as? [AnyObject],
-              windows.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
-        else { return .failure(.malformedList) }
+        guard let windows = AXAttribute.elements(in: list) else { return .failure(.malformedList) }
 
         var firstError: AXError?
-        for entry in windows {
-            let window = unsafeDowncast(entry, to: AXUIElement.self)
+        for window in windows {
             var id: CGWindowID = 0
             let result = identifier(window, &id)
             if result == .success {

@@ -2,17 +2,18 @@
 -- a late enumeration, a Space transition or a destroy and recreate pair.
 module MCMonad.Runtime.Lifecycle
     ( manage, manageSilent, restorePlacement, forgetPending, unmanage
-    , handleManagedReplacement
+    , handleManagedReplacement, tryManagedReplacement
     , unmanagedOriginTTL, chooseOriginTag
     , reclaimOriginTTL, reclaimOriginCap, pruneReclaims, freshReclaim
     ) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (evaluate)
-import Control.Monad (forM_, guard, unless, when)
+import Control.Monad (forM_, guard, unless, void, when)
 import Data.Int (Int32)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as M
+import Data.Maybe (isNothing)
 import Data.Monoid (Endo(..))
 import Data.Ord (Down(..), comparing)
 import qualified Data.Set as S
@@ -149,15 +150,20 @@ manageWith arrival wi hook = do
             origins <- gets unmanagedOrigin
             pure (chooseOriginTag now (map W.tag (W.workspaces ws)) (wiPid wi) origins)
 
+-- Both a live create and a suspected identity swap must consult the
+-- same two histories before letting a sibling donate its placement.
+historyFor :: WindowRef -> M (Maybe (PendingWindow WindowRef), Maybe Departed)
+historyFor w = do
+    now <- io getCurrentTime
+    gets $ \s -> (M.lookup w (pendingRestore s), freshReclaim now w (reclaimOrigin s))
+
 -- | A pending restore takes priority over an exact reclaim. Consume both
 -- records on the first offer. Fall back to normal management if the
 -- recorded workspace no longer exists.
 restorePlacement :: WindowInfo -> M Bool
 restorePlacement wi = do
     let wr = windowRef wi
-    now <- io getCurrentTime
-    pend <- gets (M.lookup wr . pendingRestore)
-    back <- gets (freshReclaim now wr . reclaimOrigin)
+    (pend, back) <- historyFor wr
     let known = fmap (\pw -> (pw, Nothing, "enumerated late; restored")) pend
             <|> fmap (\d -> (dpPlace d, dpNative d, "was still there; returned")) back
     ws <- gets windowset
@@ -231,11 +237,19 @@ unmanage w = do
 -- | The caller paired a single destroy and create from one process.
 -- Preserve the slot in one layout pass. A native float still needs its hook.
 handleManagedReplacement :: WindowRef -> WindowInfo -> M ()
-handleManagedReplacement old winfo = do
-    ws <- gets windowset
+handleManagedReplacement old = void . tryManagedReplacement old
+
+-- A burst is only a guess. An exact identity takes precedence, so let
+-- both observations reach normal dispatch if this window already has a home.
+tryManagedReplacement :: WindowRef -> WindowInfo -> M Bool
+tryManagedReplacement old winfo = do
     let new = windowRef winfo
-    isNative <- gets (M.member old . nativeFloats)
-    when (not isNative && canReplace ws old new) $ do
+    (pend, back) <- historyFor new
+    replace <- gets $ \s -> isNothing pend && isNothing back
+                          && S.notMember new (ignoredWindows s)
+                          && M.notMember old (nativeFloats s)
+                          && canReplace (windowset s) old new
+    when replace $ do
         modify $ \s -> s
             { sticky = if S.member old (sticky s)
                            then S.insert new (S.delete old (sticky s))
@@ -246,3 +260,4 @@ handleManagedReplacement old winfo = do
                                    (M.delete old (windowMetadata s))
             }
         windows (replaceWindowIdentity old new)
+    pure replace

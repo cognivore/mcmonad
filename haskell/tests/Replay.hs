@@ -6,7 +6,7 @@
 module Replay
     ( replayMain, replayWith, replayCases
     , Brain, brainHome
-    , event
+    , event, burst
     , sendMessage
     , through
     , screenFrame
@@ -100,7 +100,12 @@ sendMessage (Brain h _) = BL.hPutStrLn h . encode . object
 
 -- | Send one event to the brain.
 event :: Brain -> Text -> [Pair] -> IO ()
-event brain name fields = sendMessage brain (("event" .= name) : fields)
+event brain name fields = burst brain [(name, fields)]
+
+-- Put a burst in one write so a delay between sends cannot split the pair.
+burst :: Brain -> [(Text, [Pair])] -> IO ()
+burst (Brain h _) messages = BS.hPut h . BL.toStrict . BL.unlines $
+    [encode (object (("event" .= name) : fields)) | (name,fields) <- messages]
 
 -- | Read the brain's commands up to and including the first that satisfies
 -- the predicate, oldest first.

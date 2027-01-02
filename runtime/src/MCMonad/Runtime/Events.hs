@@ -21,6 +21,7 @@ import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Runtime.Config (MConfig(..))
 import MCMonad.Runtime.Display (acceptFrame)
 import qualified MCMonad.Runtime.Focus as Focus
+import MCMonad.Runtime.Lifecycle (tryManagedReplacement)
 import MCMonad.Runtime.Operations
 import MCMonad.Wire.Event (windowRef)
 
@@ -60,10 +61,10 @@ tryCollapseBurst reader event = do
         Just pid -> do
             batch <- io $ threadDelay 30_000 >> drainReadyEvents reader
             let events = event : batch
-            natives <- gets nativeFloats
             case pairBurst ws pid events of
-                Just (old, new, rest) | Map.notMember old natives ->
-                    userCodeDef events (handleManagedReplacement old new >> pure rest)
+                Just (old, new, rest) -> userCodeDef events $ do
+                    replaced <- tryManagedReplacement old new
+                    pure (if replaced then rest else events)
                 _ -> pure events
 
 -- | Only the first two stateful events can become one replacement.

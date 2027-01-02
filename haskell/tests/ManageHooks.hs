@@ -19,7 +19,7 @@ import MCMonad
     , composeOne, composeAll, defaultConfig, doFloat, doFloatNative, doIgnore, doShift
     , gets, idHook, ignoredWindows, io, modify, (<+>)
     , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata
-    , pendingScratchpad, scratchpads, showSpotlight )
+    , pendingRestore, pendingScratchpad, scratchpads, showSpotlight )
 
 import Replay
 
@@ -29,7 +29,8 @@ main = replayWith config "manage hooks" replay
     config = defaultConfig
         { layoutHook = Layout Full
         , manageHook = hook
-        , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report), ((0,2), arm), ((0,3), inspect)])
+        , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report), ((0,2), arm),
+                                        ((0,3), inspect), ((0,4), reserve)])
         }
     hook = composeOne
         [ pure Nothing
@@ -47,6 +48,8 @@ main = replayWith config "manage hooks" replay
                 Query $ modify (\s -> s { debugOverlays = True })
                 pure (Endo (\_ -> error "The user transform failed."))
 
+    reserve = modify $ \s -> s { pendingRestore = Map.singleton (WindowRef 9 42)
+                                       (PendingWindow "3" [] True Nothing) }
     arm = modify $ \s -> s { pendingScratchpad = Just "test" }
     inspect = do
         waiting <- gets pendingScratchpad
@@ -176,6 +179,33 @@ replay brain = do
     next <- inspect
     unless (receipt next == [show (Nothing :: Maybe String, Just (WindowRef 8 42))] && snapshots next == 1) $
         fail "The next fresh arrival must consume the pending scratchpad exactly once."
+
+    -- A returning document and a closing sibling share a process, not a
+    -- placement. The broken hook cannot put the document back on its own.
+    let close n = ("window-destroyed", ["windowId" .= (n :: Int)])
+        back n = ("window-created", window n "broken")
+        depart n = burst brain [close n] >> inspect
+        checkHome order expected steps = do
+            burst brain steps
+            replies <- inspect
+            let rows = mapMaybe (parseMaybe entries) replies :: [[(Word32, Text, Bool)]]
+            case reverse rows of
+                final:_ | expected `elem` final -> pure ()
+                _ -> fail ("Lost the window's workspace after " ++ order ++ ". Observed " ++ show rows)
+    _ <- depart 5
+    checkHome "close then create" (5,"2",True) [close 1, back 5]
+    _ <- depart 5
+    checkHome "create then close" (5,"2",True) [back 5, close 6]
+    event brain "hotkey-pressed" ["hotkeyId" .= (4 :: Int)]
+    _ <- inspect
+    checkHome "a delayed enumeration" (9,"3",False) [back 9, close 8]
+    checkHome "a real replacement" (10,"2",True) [close 5, back 10]
+
+    burst brain [close 10, ("window-created", window 7 "ignored")]
+    stillIgnored <- inspect
+    let hiddenRows = concat (mapMaybe (parseMaybe entries) stillIgnored) :: [(Word32, Text, Bool)]
+    unless (snapshots stillIgnored == 2 && all (\(n,_,_) -> n /= 7) hiddenRows) $
+        fail ("An ignored window took a managed sibling's slot. Observed " ++ show hiddenRows)
   where
     whole = Rectangle 0 0 1200 800
 

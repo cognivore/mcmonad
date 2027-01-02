@@ -84,7 +84,7 @@ import qualified Data.Aeson.Types as Aeson
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isSpace)
 import Data.Functor.Identity (runIdentity)
-import Data.List (find)
+import qualified Data.List as List
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -296,22 +296,7 @@ placePending
 placePending w pw ws
     | W.member w ws = Just ws
     | not (W.tagMember (pwTag pw) ws) = Nothing
-    | otherwise = Just (withFloat (W.mapWorkspace place ws))
-  where
-    place wsp
-        | W.tag wsp == pwTag pw = wsp { W.stack = Just (insertBack (W.stack wsp)) }
-        | otherwise             = wsp
-    insertBack Nothing   = W.Stack w [] []
-    insertBack (Just st) =
-        let order  = W.integrate st
-            order' = case find (`elem` order) (pwBefore pw) of
-                Nothing -> w : order
-                Just a  -> let (before, rest) = break (== a) order
-                           in before ++ a : w : drop 1 rest
-            focus' = if pwFocused pw then w else W.focus st
-            (up', rest') = break (== focus') order'
-        in W.Stack focus' (reverse up') (drop 1 rest')
-    withFloat = maybe id (W.float w . toRect) (pwFloat pw)
+    | otherwise = Just (mergePending (Map.singleton w pw) ws)
 
 -- | Fold every pending window back onto its workspace. Used by the save
 -- path so the persisted snapshot carries pending windows where they
@@ -321,9 +306,37 @@ mergePending
     => Map.Map a (PendingWindow a)
     -> W.StackSet String l a sid sd
     -> W.StackSet String l a sid sd
-mergePending pend ws = Map.foldrWithKey step ws pend
+mergePending pend ws
+    | Map.null pend = ws
+    | otherwise = (W.mapWorkspace place ws) { W.floating = Map.union floats (W.floating ws) }
   where
-    step w pw acc = fromMaybe acc (placePending w pw acc)
+    tags = Set.fromList (map W.tag (W.workspaces ws))
+    absent = List.foldl' (flip Map.delete) pend (stackWindows ws)
+    fresh = Map.filter ((`Set.member` tags) . pwTag) absent
+    floats = Map.mapMaybe (fmap toRect . pwFloat) fresh
+    -- Prepending in ascending key order reproduces the descending insertions
+    -- of the old right fold, even when the user has since reordered a stack.
+    returning = Map.fromListWith (++) [(pwTag pw, [(w,pw)]) | (w,pw) <- Map.toAscList fresh]
+    -- Record each insertion under its nearest surviving predecessor, with
+    -- Nothing for the head of the stack. Only earlier insertions are visible,
+    -- so the chains cannot cycle. Rebuild the zipper once per workspace.
+    place wsp = case Map.lookup (W.tag wsp) returning of
+        Nothing -> wsp
+        Just edits -> wsp { W.stack = finish <$> focused }
+          where
+            old = W.integrate' (W.stack wsp)
+            start = (W.focus <$> W.stack wsp, Set.fromList old, Map.singleton Nothing old)
+            (focused, _, tree) = List.foldl' attach start edits
+            flatten key rest = foldr (\w more -> w : flatten (Just w) more) rest
+                                     (Map.findWithDefault [] key tree)
+            finish w = let (up, down) = break (== w) (flatten Nothing [])
+                       in W.Stack w (reverse up) (drop 1 down)
+    attach (Nothing, _, _) (w, _) = (Just w, Set.singleton w, Map.singleton Nothing [w])
+    attach (Just focus, seen, tree) (w, pw) =
+        (Just selected, Set.insert w seen, Map.insertWith (++) nearest [w] tree)
+      where
+        nearest = List.find (`Set.member` seen) (pwBefore pw)
+        selected = if pwFocused pw then w else focus
 
 -- ---------------------------------------------------------------------------
 -- State kept beside the main file

@@ -359,6 +359,34 @@ prop_pending_place_unknown_tag_refused = forAll genPendingCase $ \(ws, live) ->
         | (w, pw) <- Map.toList pend
         ]
 
+-- Existing windows may have moved during a partial restore. A stale record
+-- cannot reclaim one, add a float for a removed workspace, or use an owner
+-- on a different workspace as the anchor. Two insertions after the same
+-- anchor keep the inner chain together.
+prop_pending_after_edits :: Property
+prop_pending_after_edits = once $
+    let w n = WindowRef n 100
+        rect = (0,0,1/2,1/2)
+        home i before focused = (w i, PendingWindow "L" before focused Nothing)
+        returned = Map.fromList
+            [ home 9 [leftOther,leftFocus] False
+            , home 8 [w 9] False
+            , home 7 [leftFocus] True
+            , (w 6, PendingWindow "L" [w 8] False (Just rect))
+            , home 5 [w 4] False
+            , home 4 [w 5] False
+            , (leftOther, PendingWindow "L" [w 5] True (Just rect))
+            , (w 10, PendingWindow "gone" [] True (Just rect))
+            ]
+        edited = restored savedState { ssStacks =
+            [ ("L", Just (SerStack rightFocus [leftFocus] []))
+            , ("R", Just (SerStack leftOther [] [])) ] }
+        expected = restored savedState
+            { ssStacks = [ ("L", Just (SerStack (w 7) [leftFocus,w 4,w 5] [w 9,w 8,w 6,rightFocus]))
+                         , ("R", Just (SerStack leftOther [] [])) ]
+            , ssFloating = [(w 6, rect)] }
+    in mergePending returned edited === expected
+
 -- Pending placements survive a save/load cycle: the snapshot written
 -- with pending windows merged in re-derives the identical pending set
 -- when it is loaded against the same enumeration.
@@ -472,6 +500,7 @@ properties =
     , ("pending: return order is irrelevant", prop_pending_place_order_independent)
     , ("pending: placing a member is identity", prop_pending_place_member_is_identity)
     , ("pending: unknown workspace is refused", prop_pending_place_unknown_tag_refused)
+    , ("pending: changed stacks and stale claims", prop_pending_after_edits)
     , ("pending: survives save/load", prop_pending_survives_save_load)
     , ("timer persistence + legacy snapshot", property prop_timer_persistence)
     , ("state extras: JSON round trip", property prop_extras_round_trip)

@@ -479,7 +479,7 @@ enum LauncherInteractionChecks {
         #expect(actions.first?.detail?.text.contains("b1 · P1 · ready") == true)
         let missing = try JSONDecoder().decode(BeadID.self, from: Data(#""missing""#.utf8))
         #expect(inbox.actions(missing) { _ in false }.map(\.title) == [LauncherInbox.missingBeadHint])
-        let page = LauncherPage.laterBead(id, returnQuery: "Stargaze")
+        let page = LauncherPage.laterBead(id, returning: .init(.later, "Stargaze"))
         #expect(page.transcript("done", field: "") == nil)
         #expect(LauncherPage.answered.transcript("timer 5", field: "") == nil)
         for fragment in [" \t", "!", " !  ", "!!", "!?!"] {
@@ -505,6 +505,15 @@ enum LauncherInteractionChecks {
         }
         #expect(timer.minutes == 5)
         #expect(speech("timer").builtin?.recentKey == nil)
+
+        // The new-window shortcut modifies the text but does not type it for us.
+        let spokenLater = LauncherPage.Search(.command, "later", input: .speech)
+        let next = try #require(LauncherPage.browsing.toggle("new-window", current: spokenLater))
+        let prefixed = LauncherQuery(next.query, summariesEnabled: false, input: next.input)
+        guard case .later(.browse, _)? = prefixed.suggestions(in: overWindow).first?.action else {
+            Issue.record("Adding a bang to spoken Later must not offer to save the foreground window")
+            return
+        }
     }
 
     @Test static func toggleAndModeSequencing() throws {
@@ -512,30 +521,57 @@ enum LauncherInteractionChecks {
         let on = LauncherMode.available(laterEnabled: true)
         #expect(off == [.command, .window])
         #expect(on == [.command, .window, .later])
-        #expect(LauncherMode.later.resolved(laterEnabled: false) == .command)
-        #expect(LauncherMode.later.resolved(laterEnabled: true) == .later)
+        #expect(LauncherPage.Search(.later).resolved(laterEnabled: false).mode == .command)
+        #expect(LauncherPage.Search(.later).resolved(laterEnabled: true).mode == .later)
+        let spoken = LauncherPage.Search(.later, "!later", input: .speech)
+        #expect(spoken.resolved(laterEnabled: false) == .init(.command, "!later", input: .speech))
         #expect(LauncherMode.window.step(forward: true, among: off) == .command)
         #expect(LauncherMode.command.step(forward: false, among: off) == .window)
         #expect(LauncherMode.command.step(forward: false, among: on) == .later)
         #expect(LauncherMode.later.step(forward: true, among: on) == .command)
 
         let browsing = LauncherPage.browsing
-        #expect(browsing.toggle("command", isOpen: false, mode: .window, query: "") == .show(.command, typing: ""))
-        #expect(browsing.toggle("window", isOpen: false, mode: .command, query: "") == .show(.window, typing: ""))
-        #expect(browsing.toggle("later", isOpen: false, mode: .command, query: "") == .show(.later, typing: ""))
-        #expect(browsing.toggle("new-window", isOpen: false, mode: .command, query: "chr") == .show(.command, typing: "!"))
+        #expect(browsing.toggle("command", current: nil) == .init(.command))
+        #expect(browsing.toggle("window", current: nil) == .init(.window))
+        #expect(browsing.toggle("later", current: nil) == .init(.later))
+        #expect(browsing.toggle("new-window", current: nil) == .init(.command, "!"))
 
-        #expect(browsing.toggle("command", isOpen: true, mode: .command, query: "chr") == .cancel)
-        #expect(browsing.toggle("window", isOpen: true, mode: .command, query: "chr") == .show(.window, typing: ""))
-        #expect(browsing.toggle("new-window", isOpen: true, mode: .command, query: "chr") == .show(.command, typing: "!chr"))
-        #expect(browsing.toggle("new-window", isOpen: true, mode: .command, query: "!chr") == .cancel)
-        #expect(browsing.toggle("new-window", isOpen: true, mode: .window, query: "chr") == .show(.command, typing: "!"))
+        #expect(browsing.toggle("command", current: .init(.command, "chr")) == nil)
+        #expect(browsing.toggle("window", current: .init(.command, "chr")) == .init(.window))
+        #expect(browsing.toggle("new-window", current: .init(.command, "chr")) == .init(.command, "!chr"))
+        #expect(browsing.toggle("new-window", current: .init(.command, "!chr")) == nil)
+        #expect(browsing.toggle("new-window", current: .init(.window, "chr")) == .init(.command, "!"))
 
         let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
-        let subpages: [LauncherPage] = [.timerPrompt, .answered, .summaries, .laterBead(id, returnQuery: "q")]
+        let subpages: [LauncherPage] = [.timerPrompt, .answered, .summaries, .laterBead(id, returning: .init(.later, "q"))]
         for page in subpages {
-            #expect(page.toggle("window", isOpen: true, mode: .command, query: "x") == .cancel)
-            #expect(page.toggle("new-window", isOpen: true, mode: .command, query: "x") == .show(.command, typing: "!"))
+            #expect(page.toggle("window", current: .init(.command, "x")) == nil)
+            #expect(page.toggle("new-window", current: .init(.command, "x")) == .init(.command, "!"))
+        }
+    }
+
+    @MainActor @Test static func navigationKeepsTheOriginOfAQuestion() throws {
+        let id = try JSONDecoder().decode(BeadID.self, from: Data(#""b1""#.utf8))
+        for input in [LauncherQuery.Input.field, .speech] {
+            for text in ["what's up", "where is draft"] {
+                let question = LauncherPage.Search(.command, text, input: input)
+                let prefixed = try #require(LauncherPage.browsing.toggle("new-window", current: question))
+                let saved = LauncherPage.Search(.later, "!" + text, input: input)
+                let details = LauncherPage.laterBead(id, returning: saved)
+                let restored = try #require(details.parent(.init(.later)))
+                for search in [prefixed, restored] {
+                    let query = LauncherQuery(search.query, summariesEnabled: true, input: search.input)
+                    guard let action = query.builtin?.action else {
+                        Issue.record("The original question should still be selectable")
+                        return
+                    }
+                    switch action {
+                    case .whereIs(_, let fresh), .whatsUp(let fresh):
+                        #expect(fresh == (input == .field))
+                    default: Issue.record("The restored text no longer asks a question")
+                    }
+                }
+            }
         }
     }
 
@@ -547,15 +583,15 @@ enum LauncherInteractionChecks {
         let indexing = LauncherPage.indexing(.whatsUp(MonitoringBurst(now: { .now })), started: t0)
         let asking = LauncherPage.asking(question, engine: .codex, started: t0)
 
-        #expect(LauncherPage.browsing.parent(mode: .command, query: "") == nil)
-        #expect(LauncherPage.timerPrompt.parent(mode: .window, query: "20") == .init(mode: .window, query: ""))
+        #expect(LauncherPage.browsing.parent(.init(.command)) == nil)
+        #expect(LauncherPage.timerPrompt.parent(.init(.window, "20")) == .init(.window))
         for qPage in [indexing, asking, .answered, .summaries] {
-            #expect(qPage.parent(mode: .window, query: "work") == .init(mode: .window, query: "work"))
+            #expect(qPage.parent(.init(.window, "work")) == .init(.window, "work"))
             #expect(!qPage.acceptsTyping)
         }
-        #expect(LauncherPage.laterBead(id, returnQuery: "Stargaze").parent(mode: .later, query: "")
-            == .init(mode: .later, query: "Stargaze"))
-        #expect(!LauncherPage.laterBead(id, returnQuery: "").acceptsTyping)
+        #expect(LauncherPage.laterBead(id, returning: .init(.later, "Stargaze")).parent(.init(.later))
+            == .init(.later, "Stargaze"))
+        #expect(!LauncherPage.laterBead(id, returning: .init(.later)).acceptsTyping)
         #expect(LauncherPage.browsing.acceptsTyping && LauncherPage.timerPrompt.acceptsTyping)
 
         // Route switches preserve elapsed time. Only the runner can time a question out.

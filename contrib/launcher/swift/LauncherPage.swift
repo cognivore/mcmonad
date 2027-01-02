@@ -12,10 +12,6 @@ enum LauncherMode: Int, CaseIterable {
         laterEnabled ? allCases : [.command, .window]
     }
 
-    func resolved(laterEnabled: Bool) -> LauncherMode {
-        self == .later && !laterEnabled ? .command : self
-    }
-
     var heading: (glyph: String, placeholder: String, label: String) {
         switch self {
         case .command: return ("command", "Run command or app…", "Run")
@@ -46,21 +42,29 @@ enum LauncherPage: Equatable {
     case asking(WindowQuestion, engine: Ask.Engine, started: Date)
     case answered
     case summaries
-    case laterBead(BeadID, returnQuery: String)
+    case laterBead(BeadID, returning: Search = .init(.later))
 
+    /// Carry the origin through navigation. Restoring a spoken query as typed
+    /// can turn a browse into a save, or request a fresh screen pass.
     struct Search: Equatable {
         let mode: LauncherMode
         let query: String
+        let input: LauncherQuery.Input
+
+        init(_ mode: LauncherMode, _ query: String = "", input: LauncherQuery.Input = .field) {
+            self.mode = mode
+            self.query = query
+            self.input = input
+        }
+
+        func resolved(laterEnabled: Bool) -> Self {
+            mode == .later && !laterEnabled ? Self(.command, query, input: input) : self
+        }
     }
 
     struct Finished: Equatable {
         let question: WindowQuestion?
         let elapsed: Int
-    }
-
-    enum ToggleOutcome: Equatable {
-        case show(LauncherMode, typing: String)
-        case cancel
     }
 
     static let defaultEngine = Ask.Engine.allCases[0]
@@ -81,29 +85,31 @@ enum LauncherPage: Equatable {
     }
 
     /// The search to restore on Escape. No parent means close the panel.
-    func parent(mode: LauncherMode, query: String) -> Search? {
+    func parent(_ current: Search) -> Search? {
         switch self {
         case .browsing: return nil
-        case .timerPrompt: return Search(mode: mode, query: "")
-        case .indexing, .asking, .answered, .summaries: return Search(mode: mode, query: query)
-        case .laterBead(_, let saved): return Search(mode: .later, query: saved)
+        case .timerPrompt: return Search(current.mode)
+        case .indexing, .asking, .answered, .summaries: return current
+        case .laterBead(_, let saved): return saved
         }
     }
 
-    /// Decide what a global toggle command does from the current panel state.
-    func toggle(_ command: String, isOpen: Bool, mode: LauncherMode, query: String) -> ToggleOutcome {
+    /// The search to show on a global shortcut. No replacement means cancel.
+    func toggle(_ command: String, current: Search?) -> Search? {
         if command == "new-window" {
-            if isOpen, self == .browsing, mode == .command {
-                return query.hasPrefix("!") ? .cancel : .show(.command, typing: "!" + query)
+            guard let current, self == .browsing, current.mode == .command else {
+                return Search(.command, "!")
             }
-            return .show(.command, typing: "!")
+            guard !current.query.hasPrefix("!") else { return nil }
+            return Search(.command, "!" + current.query, input: current.input)
         }
         let target: LauncherMode = switch command {
         case "window": .window
         case "later": .later
         default: .command
         }
-        return isOpen && (self != .browsing || target == mode) ? .cancel : .show(target, typing: "")
+        if let current, self != .browsing || target == current.mode { return nil }
+        return Search(target)
     }
 
     mutating func passEnded(forced: Bool) -> AfterIndex? {

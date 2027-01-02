@@ -69,13 +69,13 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         switch event {
         case .openLauncher(let id):
             guard self.laterEnabled else { return }
-            self.show(mode: .later, page: id.map { .laterBead($0, returnQuery: "") } ?? .browsing)
-        case .openCommand(let text): self.show(mode: .command, typing: text)
+            self.show(Search(.later), page: id.map { .laterBead($0) } ?? .browsing)
+        case .openCommand(let text): self.show(Search(.command, text))
         case .changed: self.refresh(.later)
         }
     }
 
-    typealias Mode = LauncherMode
+    private typealias Search = LauncherPage.Search
 
     private var laterEnabled: Bool { later.isOn }
     // Background updates must not construct the panel before the first session.
@@ -83,14 +83,15 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var interactive: Bool { isOpen && !approval.isOpen }
 
     /// The modes Tab cycles through now.
-    private var availableModes: [Mode] {
-        Mode.available(laterEnabled: laterEnabled)
+    private var availableModes: [LauncherMode] {
+        LauncherMode.available(laterEnabled: laterEnabled)
     }
 
     // MARK: - State
 
-    private var mode: Mode = .command
+    private var mode: LauncherMode = .command
     private var state: LauncherPage = .browsing
+    private var search: Search? { session.map { Search(mode, searchField.stringValue, input: $0.input) } }
 
     private let appIndex = AppIndex()
     private let notice = LinkNotice()
@@ -136,21 +137,17 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     // MARK: - Public entry points
 
-    /// Open in `mode`. If already open: switch to `mode` when it differs from
-    /// the current one, otherwise close (pressing the same hotkey is a cancel).
+    /// Pass an editor snapshot only while that search is open.
     package func toggle(_ command: String) {
-        let query = isOpen ? searchField.stringValue : ""
-        switch state.toggle(command, isOpen: isOpen, mode: mode, query: query) {
-        case .show(let target, let typing): show(mode: target, typing: typing)
-        case .cancel: cancel()
-        }
+        guard let next = state.toggle(command, current: isOpen ? search : nil) else { return cancel() }
+        show(next)
     }
 
     package func showWindowSearch() {
-        show(mode: .window)
+        show(Search(.window))
     }
 
-    private func show(mode: Mode, page: LauncherPage = .browsing, typing text: String = "") {
+    private func show(_ requested: Search, page: LauncherPage = .browsing) {
         let opening = !isOpen
         cancelApproval()
         if opening {
@@ -166,16 +163,16 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             session = Session(catalog: catalog, target: target, source: source)
         }
         let panel = view.window
-        self.mode = mode.resolved(laterEnabled: laterEnabled)
-        enter(page, query: text)
+        let next = requested.resolved(laterEnabled: laterEnabled)
+        enter(page, search: next)
         if opening {
             view.positionAtPointer()
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
         panel.makeFirstResponder(searchField)
-        if !text.isEmpty {
-            let end = (text as NSString).length
+        if !next.query.isEmpty {
+            let end = next.query.utf16.count
             searchField.currentEditor()?.selectedRange = NSRange(location: end, length: 0)
         }
         // Voice starts on open and stays live across mode switches.
@@ -201,25 +198,25 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     /// Step back out of a sub-page, or close restoring prior focus from browsing.
     private func cancel() {
-        guard let parent = state.parent(mode: mode, query: searchField.stringValue) else {
+        guard let search, let parent = state.parent(search) else {
             dismiss(restoringFocus: true)
             return
         }
         let refocus = state != .timerPrompt
-        mode = parent.mode
-        enter(.browsing, query: parent.query)
+        enter(.browsing, search: parent)
         if refocus { view.window.makeFirstResponder(searchField) }
     }
 
     // MARK: - Page transitions & chrome
 
     /// A page owns its progress timer and transcript until the next transition.
-    private func enter(_ page: LauncherPage, query: String? = nil) {
+    private func enter(_ page: LauncherPage, search: Search? = nil) {
         stopQuestion()
         state = page
-        if let query, query != searchField.stringValue {
-            session?.input = .field
-            searchField.stringValue = query
+        if let search {
+            mode = search.mode
+            session?.input = search.input
+            if search.query != searchField.stringValue { searchField.stringValue = search.query }
         }
         applyModeChrome()
         if page.started != nil {
@@ -393,7 +390,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private func activateTimer(_ command: TimerCommand) {
         switch command {
         case .prompt:
-            enter(.timerPrompt, query: "")
+            enter(.timerPrompt, search: Search(mode))
             beginVoice()
         case .start(let countdown):
             dismiss { _ in desktop.startTimer(countdown.seconds, countdown.label) }
@@ -407,12 +404,11 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         case .save(let words):
             // The note is about the window the launcher opened over: go back to it.
             dismiss(restoringFocus: true) { later.save(words: words, source: $0.source) }
-        case .browse:                 show(mode: .later)
+        case .browse:                 show(Search(.later))
         case .openView:               dismiss { _ in later.openView() }
         case .open(let id):
-            let query = state == .browsing && mode == .later ? searchField.stringValue : ""
-            mode = .later
-            enter(.laterBead(id, returnQuery: query), query: "")
+            let back = state == .browsing && mode == .later ? search : nil
+            enter(.laterBead(id, returning: back ?? Search(.later)), search: Search(.later))
             view.window.makeFirstResponder(searchField)
         case .start(let id):          dismiss { _ in later.start(id) }
         case .copyPrompt(let id):
@@ -650,7 +646,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         case .activate: activateSelection()
         case .cancel: cancel()
         case .move(let direction): results.move(direction)
-        case .cycle(let forward): show(mode: mode.step(forward: forward, among: availableModes))
+        case .cycle(let forward): show(Search(mode.step(forward: forward, among: availableModes)))
         }
     }
 

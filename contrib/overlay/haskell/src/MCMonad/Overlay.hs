@@ -34,35 +34,40 @@ overlayEvent _ = Nothing
 -- We do not log them to disk; that path runs through
 -- mcmonad-core's salted 'TitleHash'.
 buildOverlaySnapshot :: M OverlaySnapshot
-buildOverlaySnapshot = do
-    ws    <- gets windowset
-    meta  <- gets windowMetadata
-    rects <- gets windowRects
-    dbg   <- gets debugOverlays
-    let focused = W.peek ws
-        mkScreen scr = OverlayScreenEntry
-            { oseScreenId     = let S s = W.screen scr in s
-            , oseFrame        = screenRect (W.screenDetail scr)
-            , oseWorkspaceTag = W.tag (W.workspace scr)
-            , oseIsActive     = W.screen scr == W.screen (W.current ws)
-            , oseWindows      = workspaceWindows ws meta rects focused (W.workspace scr)
-            }
-        mkHidden wsp = OverlayHiddenWorkspace
-            { ohwTag     = W.tag wsp
-            , ohwWindows = workspaceWindows ws meta rects focused wsp
-            }
-        screens = map mkScreen (W.screens ws)
-        hidden  = map mkHidden (W.hidden ws)
-    ignored <- gets ignoredWindows
-    return OverlaySnapshot
-        { osDebugOverlays    = dbg
-        , osScreens          = screens
-        , osHiddenWorkspaces = hidden
-        , osIgnoredWindows   = map (\wr -> OverlayIgnoredWindow
-                                        { oiwWindowId = wrWindowId wr
-                                        , oiwPid      = wrPid wr
-                                        }) (S.toList ignored)
+buildOverlaySnapshot = gets snapshot
+
+snapshot :: MState -> OverlaySnapshot
+snapshot MState{windowset = ws, windowMetadata = meta, windowRects = rects,
+                debugOverlays = debug, ignoredWindows = ignored} = OverlaySnapshot
+    { osDebugOverlays    = debug
+    , osScreens          = map screen (W.screens ws)
+    , osHiddenWorkspaces = [OverlayHiddenWorkspace (W.tag wsp) (entries wsp) | wsp <- W.hidden ws]
+    , osIgnoredWindows   = [OverlayIgnoredWindow wid pid | WindowRef wid pid <- S.toAscList ignored]
+    }
+  where
+    focused = W.peek ws
+    screen scr = OverlayScreenEntry
+        { oseScreenId     = let S s = W.screen scr in s
+        , oseFrame        = screenRect (W.screenDetail scr)
+        , oseWorkspaceTag = W.tag (W.workspace scr)
+        , oseIsActive     = W.screen scr == W.screen (W.current ws)
+        , oseWindows      = entries (W.workspace scr)
         }
+    entries wsp =
+        [ OverlayWindowEntry
+            { oweWindowId     = wid
+            , owePid          = pid
+            , oweAppName      = wmAppName  =<< info
+            , oweTitle        = wmTitle    =<< info
+            , oweBundleId     = wmBundleId =<< info
+            , oweWorkspaceTag = Just (W.tag wsp)
+            , oweFrame        = M.findWithDefault (Rectangle 0 0 0 0) w rects
+            , oweIsFocused    = Just w == focused
+            , oweIsFloating   = M.member w (W.floating ws)
+            }
+        | w@(WindowRef wid pid) <- W.integrate' (W.stack wsp)
+        , let info = M.lookup w meta
+        ]
 
 -- | Build a snapshot of the current state and push it to mcmonad-core
 -- as a single 'SetOverlayState' command. Use this from focus-event
@@ -71,36 +76,7 @@ buildOverlaySnapshot = do
 -- without it, the debug overlay's blue focused-label and the menubar
 -- workspace tree stay stuck on the previous focus.
 pushOverlaySnapshot :: M ()
-pushOverlaySnapshot = do
-    snap <- buildOverlaySnapshot
-    sendToCore (SetOverlayState snap)
-
--- | Build the per-window entries for one workspace.
-workspaceWindows
-    :: WindowSet
-    -> M.Map WindowRef WindowMetadata
-    -> M.Map WindowRef Rectangle
-    -> Maybe WindowRef
-    -> WindowSpace
-    -> [OverlayWindowEntry]
-workspaceWindows ws meta rects focused wsp =
-    [ OverlayWindowEntry
-        { oweWindowId     = wrWindowId w
-        , owePid          = wrPid w
-        , oweAppName      = wmAppName  =<< M.lookup w meta
-        , oweTitle        = wmTitle    =<< M.lookup w meta
-        , oweBundleId     = wmBundleId =<< M.lookup w meta
-        , oweWorkspaceTag = Just tag
-        , oweFrame        = M.findWithDefault zeroRect w rects
-        , oweIsFocused    = Just w == focused
-        , oweIsFloating   = M.member w floatingMap
-        }
-    | w <- W.integrate' (W.stack wsp)
-    ]
-  where
-    tag         = W.tag wsp
-    floatingMap = W.floating ws
-    zeroRect    = Rectangle 0 0 0 0
+pushOverlaySnapshot = buildOverlaySnapshot >>= sendToCore . SetOverlayState
 
 -- | The ignored windows (see 'MCMonad.ManageHook.doIgnore') that belong to
 -- the screen nearest a queried screen frame. mcmonad-core supplies each

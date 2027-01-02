@@ -82,8 +82,26 @@ window n app = ["windowId" .= n, "pid" .= (if n == 4 then 43 else 42 :: Int), "a
 
 replay :: Brain -> IO ()
 replay brain = do
-    opened <- startWith brain (map object [window 1 "broken", window 2 "native", window 3 "ignored"])
+    let named = window 1 "broken" ++ ["title" .= ("paper" :: Text), "bundleId" .= ("test.app" :: Text)]
+    opened <- startWith brain (map object [named, window 2 "native", window 3 "ignored"])
     check "startup" [(1, whole), (2, popup)] opened
+    -- Check the payload the launcher and menu receive, including ordering,
+    -- missing metadata, and the absence of titles on ignored windows.
+    let startup snap = do
+            [screen] <- snap .: "screens"
+            (,) <$> screen .: "windows" <*> snap .: "ignoredWindows"
+        row :: Word32 -> Text -> Maybe Text -> Maybe Text -> Rectangle -> Bool -> Bool -> Value
+        row n app title bundle rect focused floating = object
+            [ "windowId" .= n, "pid" .= (42 :: Int), "workspaceTag" .= ("1" :: Text)
+            , "appName" .= app, "title" .= title, "bundleId" .= bundle
+            , "frame" .= rect, "isFocused" .= focused, "isFloating" .= floating
+            ]
+        visible = [row 2 "native" Nothing Nothing (Rectangle 0 0 0 0) True True,
+                   row 1 "broken" (Just "paper") (Just "test.app") whole False False]
+        ignoredAtStartup = [object ["windowId" .= (3 :: Int), "pid" .= (42 :: Int)]]
+    case mapMaybe (parseMaybe (.: "snapshot")) opened of
+        [snap] | parseMaybe startup snap == Just (visible, ignoredAtStartup) -> pure ()
+        _ -> fail "The startup overlay lost a placement or attributed one window's metadata to another."
 
     event brain "window-created" (window 4 "broken")
     -- A dropped event still reaches this barrier without a layout pass.

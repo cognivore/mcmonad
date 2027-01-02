@@ -1,7 +1,7 @@
 //! Traverse each dynamic library once. Rewrite dependencies in one
 //! install_name_tool invocation per image before sealing any signatures.
 use super::{copy, name, run, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,18 +68,16 @@ fn unversioned(file: &str) -> Option<String> {
     (plain != stem).then(|| format!("{plain}.dylib"))
 }
 
-pub fn relocate(contents: &Path, images: &mut Vec<PathBuf>) -> Result {
+pub fn relocate(contents: &Path, images: Vec<PathBuf>) -> Result {
     let dir = contents.join("Frameworks");
     std::fs::create_dir(&dir)?;
     let mut installed = BTreeMap::new();
-    let mut at = 0;
-    while at < images.len() {
-        let file = images[at].clone();
-        at += 1;
-        let framework = file.parent() == Some(&dir);
+    let mut pending = VecDeque::from(images);
+    while let Some(file) = pending.pop_front() {
         let parent = file
             .parent()
             .ok_or("An executable must be inside the app")?;
+        let framework = parent == dir;
         let depth = parent.strip_prefix(contents)?.components().count();
         let relative = format!("@loader_path/{}Frameworks/", "../".repeat(depth));
         let listing = inspect(&file)?;
@@ -102,7 +100,7 @@ pub fn relocate(contents: &Path, images: &mut Vec<PathBuf>) -> Result {
                     } else {
                         let target = dir.join(base);
                         copy(source, &target)?;
-                        images.push(target);
+                        pending.push_back(target);
                         installed.insert(base.to_string(), real);
                     }
                     // Re-exports must use the same install name as the target.

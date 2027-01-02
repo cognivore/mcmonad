@@ -6,8 +6,8 @@ let
   tree = pkgs.lib.fileset.toSource {
     root = ../scripts;
     fileset = pkgs.lib.fileset.unions ([ src ../scripts/build_id.rs ]
-      ++ pkgs.lib.optional (builtins.elem src [ ../scripts/install ../scripts/release ])
-        ../scripts/signing.rs);
+      ++ pkgs.lib.optional (builtins.elem src [ ../scripts/bundle ../scripts/install ../scripts/release ])
+        ../scripts/staging.rs);
   };
   main = if directory then "${tree}/${baseNameOf src}/main.rs"
     else if src == ../scripts/verify-bundle.rs then "${tree}/${baseNameOf src}"

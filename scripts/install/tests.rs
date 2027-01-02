@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::{fs, io};
 use std::os::unix::fs::symlink;
 use std::sync::Mutex;
 
@@ -400,6 +400,23 @@ fn production_bundles_and_real_compiler() {
         assert!(!marker.exists());
         assert_eq!(ids()[2], before[2]);
         verify(&apps, sign(b'b')).unwrap();
+    });
+}
+
+#[test]
+fn local_signing_rejects_missing_or_contradictory_profiles() {
+    isolated(|dir| {
+        let resources = dir.join(APP).join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        fs::create_dir(dir.join(CORE)).unwrap();
+        let rejected = || {
+            assert!(matches!(sign(dir, "-"), Err(Failure::Invalid(message))
+                if message.contains("desktop entitlements or a minimal profile marker")));
+        };
+        rejected();
+        fs::write(resources.join("minimal"), []).unwrap();
+        fs::write(resources.join("mcmonad-core.entitlements"), []).unwrap();
+        rejected();
     });
 }
 

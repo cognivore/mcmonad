@@ -3,19 +3,18 @@
 //! applications. Discard it on any error. This never installs or publishes.
 #[path = "../build_id.rs"]
 pub mod build_id;
-#[path = "../signing.rs"]
-mod signing;
+#[path = "../staging.rs"]
+pub mod staging;
 #[cfg(test)]
 mod tests;
 
 use build_id::BuildId;
-use signing::{codesign, Step, CODESIGN};
+use staging::{codesign, Failure, Result, Step, CODESIGN};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 
 const USAGE: &str = "Use --first-signed-release or --previous MCMonadCore.app for distribution. For a local test use --proof [--previous MCMonadCore.app]. Pass --identity <certificate SHA-1 or full name> <writable directory containing both staged apps>.";
 const DISTRIBUTION: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
@@ -23,27 +22,6 @@ const DEVELOPMENT: &str =
     r#"anchor apple generic and certificate leaf[subject.CN] = "Apple Development:"*"#;
 const APP: &str = r#"identifier "com.mcmonad.app""#;
 const CORE: &str = r#"identifier "com.mcmonad.core""#;
-
-#[derive(Debug)]
-enum Failure {
-    Invalid(&'static str),
-    Io(&'static str, io::Error),
-    Rejected(&'static str, ExitStatus, &'static str),
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(message) => f.write_str(message),
-            Self::Io(step, cause) => write!(f, "Could not {step}. {cause}"),
-            Self::Rejected(step, status, why) => {
-                write!(f, "Could not {step}. codesign returned {status}. {why}")
-            }
-        }
-    }
-}
-
-type Result<T = ()> = std::result::Result<T, Failure>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -125,7 +103,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Job> {
 }
 
 fn verify(paths: &[PathBuf], requirement: &str, step: &'static str) -> Result {
-    signing::verify(paths, Some(requirement), step)
+    staging::verify(paths, Some(requirement), step)
 }
 
 fn previous_requirement(path: &Path, core: &Path) -> Result<String> {
@@ -191,8 +169,7 @@ fn release(job: Job) -> Result<BuildId> {
             "Make a private writable copy of the release before signing it.",
         ));
     }
-    let app = stage.join("MCMonad.app");
-    let core = stage.join("MCMonadCore.app");
+    let [app, core] = staging::applications(&stage);
     // pkgbuild includes everything under this root. Never sign a pair in
     // an Applications folder that would also package unrelated files.
     let entries = fs::read_dir(&stage).step("inspect the package root")?;
@@ -212,7 +189,7 @@ fn release(job: Job) -> Result<BuildId> {
             "verify the original app signature and identifier",
         )?;
     }
-    let nested = signing::nested(&[&app, &core]).step("inspect the staged native code")?;
+    let nested = staging::nested(&[&app, &core]).step("inspect the staged native code")?;
     let pair = || {
         BuildId::pair(&app.join("Contents"), &core.join("Contents"))
             .step("match the signed build identifiers")?

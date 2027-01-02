@@ -4,6 +4,8 @@
 pub mod build_id;
 mod ghc;
 mod macho;
+#[path = "../staging.rs"]
+pub mod staging;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -95,24 +97,13 @@ fn copy(source: &Path, dest: &Path) -> Result {
     Ok(())
 }
 
-fn sign(target: &Path, entitlements: Option<&Path>) -> Result {
-    let mut cmd = Command::new("/usr/bin/codesign");
-    cmd.args(["--force", "--sign", "-"]);
-    if let Some(path) = entitlements {
-        cmd.arg("--entitlements").arg(path);
-    }
-    run(cmd.arg(target))?;
-    Ok(())
-}
-
 fn build() -> Result {
     let apps = PathBuf::from(env::var("out")?).join("Applications");
     let files = PathBuf::from(env::var("files")?);
     let compiler = PathBuf::from(env::var("compiler")?);
     copy(&files, &apps)?;
-    let app = apps.join("MCMonad.app");
+    let [app, core] = staging::applications(&apps);
     let contents = app.join("Contents");
-    let core = apps.join("MCMonadCore.app");
     let resources = contents.join("Resources");
     let build = build_id::BuildId::parse(env::var("buildId")?.as_bytes())?;
     build.write(&contents)?;
@@ -126,37 +117,27 @@ fn build() -> Result {
     fs::write(resources.join("protocol-version"), format!("{version}\n"))?;
 
     let mut code = entries(&contents.join("MacOS"))?;
-    let entitlements = if compiler.as_os_str().is_empty() {
+    let minimal = compiler.as_os_str().is_empty();
+    if minimal {
         fs::write(resources.join("minimal"), [])?;
-        None
     } else {
         ghc::install(&compiler, &contents.join("GHC"), &mut code)?;
         for helper in entries(&core.join("Contents/Helpers"))? {
             let executable = if helper.is_dir() {
                 helper.join("Contents/MacOS/mcmonad-links")
             } else {
-                helper.clone()
+                helper
             };
             macho::verify(&executable)?;
-            sign(&helper, None)?;
         }
-        Some(resources.join("mcmonad-core.entitlements"))
-    };
+    }
     macho::verify(&core.join("Contents/MacOS/mcmonad-core"))?;
-    macho::relocate(&contents, &mut code)?;
-    if entitlements.is_some() {
+    macho::relocate(&contents, code)?;
+    if !minimal {
         ghc::check(&compiler, &contents.join("GHC/topdir/package.conf.d"))?;
     }
-    for image in code {
-        sign(&image, None)?;
-    }
-    sign(&core, entitlements.as_deref())?;
-    sign(&app, None)?;
-    for bundle in [&app, &core] {
-        run(Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(bundle))?;
-    }
+    staging::sign(&apps, "-")?;
+    staging::verify(&[app, core], None, "verify both assembled applications")?;
     println!("Signed both applications with protocol {version}.");
     Ok(())
 }

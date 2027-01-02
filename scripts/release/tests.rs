@@ -1,5 +1,5 @@
 use super::*;
-use signing::reason;
+use staging::reason;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 
 fn arguments(args: &[&str]) -> Result<Job> {
@@ -110,10 +110,10 @@ fn native_tools_are_found_once_and_aliases_cannot_redirect_signing() {
         fs::copy(env::current_exe().unwrap(), &tool).unwrap();
         symlink("ghc-9", bin.join("ghc")).unwrap();
         fs::write(bin.join("script"), "#!/usr/bin/env node").unwrap();
-        let code = signing::nested(&[&root]).unwrap();
+        let code = staging::nested(&[&root]).unwrap();
         assert_eq!(code, vec![tool]);
         symlink("/usr/bin/true", bin.join("external")).unwrap();
-        assert!(signing::nested(&[&root]).is_err());
+        assert!(staging::nested(&[&root]).is_err());
     });
 }
 

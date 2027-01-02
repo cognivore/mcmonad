@@ -4,64 +4,19 @@
 #[path = "../build_id.rs"]
 pub mod build_id;
 mod pair;
-#[path = "../signing.rs"]
-mod signing;
+#[path = "../staging.rs"]
+pub mod staging;
 #[cfg(test)]
 mod tests;
 
 use build_id::BuildId;
-use signing::{codesign, Step, CODESIGN};
+use staging::{sign, Failure, Result, Step, APP, APPS, CORE};
 use std::env;
-use std::fmt;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 
-const APP: &str = "MCMonad.app";
-const CORE: &str = "MCMonadCore.app";
-const APPS: [&str; 2] = [APP, CORE];
 const REGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
-
-type Result<T = ()> = std::result::Result<T, Failure>;
-
-#[derive(Debug)]
-enum Failure {
-    Invalid(&'static str),
-    Io(&'static str, io::Error),
-    Tool(&'static str, ExitStatus),
-    Rejected(&'static str, ExitStatus, &'static str),
-    Cleanup(Box<Failure>, io::Error),
-    Rollback(Box<Failure>, PathBuf, Vec<io::Error>),
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(reason) => f.write_str(reason),
-            Self::Io(op, e) => write!(f, "Could not {op}. {e}"),
-            Self::Tool(op, code) => write!(f, "Could not {op}. The command returned {code}."),
-            Self::Rejected(step, status, why) => {
-                write!(f, "Could not {step}. codesign returned {status}. {why}")
-            }
-            Self::Cleanup(primary, e) => write!(
-                f,
-                "{primary} Removing the staged applications also failed. {e}"
-            ),
-            Self::Rollback(primary, dir, failures) => {
-                write!(f, "{primary} Rolling back the applications also failed.")?;
-                for e in failures {
-                    write!(f, " {e}")?;
-                }
-                write!(
-                    f,
-                    " Keep {} and restore the previous pair before restarting.",
-                    dir.display()
-                )
-            }
-        }
-    }
-}
 
 fn run(op: &'static str, cmd: &mut Command) -> Result {
     let status = cmd.stdin(Stdio::null()).status().step(op)?;
@@ -146,8 +101,8 @@ impl<'a> Signing<'a> {
 }
 
 fn verify_signatures(dir: &Path, signing: Signing) -> Result {
-    signing::verify(
-        &APPS.map(|name| dir.join(name)),
+    staging::verify(
+        &staging::applications(dir),
         signing.requirement().as_deref(),
         "verify the application, selected signing identity and nested code signatures",
     )
@@ -159,34 +114,6 @@ fn verify(dir: &Path, signing: Signing) -> Result {
     }
     build(dir)?;
     verify_signatures(dir, signing)
-}
-
-fn sign(dir: &Path, identity: &str) -> Result {
-    let app = dir.join(APP);
-    let core = dir.join(CORE);
-    let contents = app.join("Contents");
-    let nested = signing::nested(&[&app, &core]).step("inspect the staged native code")?;
-    let seal = |paths: &[PathBuf], entitlements: Option<&Path>| {
-        let mut cmd = Command::new(CODESIGN);
-        cmd.args(["--force", "--sign"]).arg(identity);
-        if let Some(entitlements) = entitlements {
-            cmd.arg("--entitlements").arg(entitlements);
-        }
-        codesign(
-            "sign the staged McMonad code with the selected keychain identity",
-            cmd.args(paths),
-        )
-        .map(drop)
-    };
-    for chunk in nested.chunks(64) {
-        seal(chunk, None)?;
-    }
-    let entitlements = contents.join("Resources/mcmonad-core.entitlements");
-    let permissions = entitlements
-        .try_exists()
-        .step("find the daemon entitlements")?;
-    seal(&[core], permissions.then_some(entitlements.as_path()))?;
-    seal(&[app], None)
 }
 
 fn prepare(source: &Path, stage: &Path, signing: Signing) -> Result {

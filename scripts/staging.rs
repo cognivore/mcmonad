@@ -1,13 +1,64 @@
-//! Keep operation names and native causes, never signing arguments or raw diagnostics.
-use super::{Failure, Result};
+//! Staging and signing a pair of applications. Keep operation names and
+//! native causes, never signing arguments or raw diagnostics.
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
-pub(super) const CODESIGN: &str = "/usr/bin/codesign";
+pub const APP: &str = "MCMonad.app";
+pub const CORE: &str = "MCMonadCore.app";
+pub const APPS: [&str; 2] = [APP, CORE];
 
-pub(super) trait Step<T> {
+pub fn applications(dir: &Path) -> [PathBuf; 2] {
+    APPS.map(|name| dir.join(name))
+}
+
+pub type Result<T = ()> = std::result::Result<T, Failure>;
+
+#[derive(Debug)]
+pub enum Failure {
+    Invalid(&'static str),
+    Io(&'static str, io::Error),
+    Tool(&'static str, ExitStatus),
+    Rejected(&'static str, ExitStatus, &'static str),
+    Cleanup(Box<Failure>, io::Error),
+    Rollback(Box<Failure>, PathBuf, Vec<io::Error>),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Io(op, e) => write!(f, "Could not {op}. {e}"),
+            Self::Tool(op, code) => write!(f, "Could not {op}. The command returned {code}."),
+            Self::Rejected(step, status, why) => {
+                write!(f, "Could not {step}. codesign returned {status}. {why}")
+            }
+            Self::Cleanup(primary, e) => write!(
+                f,
+                "{primary} Removing the staged applications also failed. {e}"
+            ),
+            Self::Rollback(primary, dir, failures) => {
+                write!(f, "{primary} Rolling back the applications also failed.")?;
+                for e in failures {
+                    write!(f, " {e}")?;
+                }
+                write!(
+                    f,
+                    " Keep {} and restore the previous pair before restarting.",
+                    dir.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+pub const CODESIGN: &str = "/usr/bin/codesign";
+
+pub trait Step<T> {
     fn step(self, op: &'static str) -> Result<T>;
 }
 
@@ -19,7 +70,7 @@ impl<T> Step<T> for io::Result<T> {
 
 // A failed keychain lookup can echo its arguments. Keep the status and the
 // reason, without publishing a certificate subject, fingerprint or path.
-pub(super) fn reason(stderr: &[u8]) -> &'static str {
+pub fn reason(stderr: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(stderr);
     [
         "no identity found",
@@ -40,7 +91,7 @@ pub(super) fn reason(stderr: &[u8]) -> &'static str {
     .unwrap_or("No recognized diagnostic. Check the selected identity and the staged code.")
 }
 
-pub(super) fn codesign(step: &'static str, cmd: &mut Command) -> Result<Vec<u8>> {
+pub fn codesign(step: &'static str, cmd: &mut Command) -> Result<Vec<u8>> {
     let output = cmd.output().step(step)?;
     if output.status.success() {
         Ok(output.stdout)
@@ -52,7 +103,7 @@ pub(super) fn codesign(step: &'static str, cmd: &mut Command) -> Result<Vec<u8>>
 
 // The same deep verification protects both apps, including every architecture.
 // Local ad-hoc builds can omit the certificate requirement.
-pub(super) fn verify(paths: &[PathBuf], requirement: Option<&str>, step: &'static str) -> Result {
+pub fn verify(paths: &[PathBuf], requirement: Option<&str>, step: &'static str) -> Result {
     codesign(
         step,
         Command::new(CODESIGN)
@@ -65,7 +116,7 @@ pub(super) fn verify(paths: &[PathBuf], requirement: Option<&str>, step: &'stati
 
 // Resolve aliases against each real bundle, even if a parent of the
 // staging directory is a symlink. Finish discovery before modifying code.
-pub(super) fn nested(bundles: &[&Path]) -> io::Result<Vec<PathBuf>> {
+pub fn nested(bundles: &[&Path]) -> io::Result<Vec<PathBuf>> {
     let mut code = Vec::new();
     for bundle in bundles {
         if !bundle.symlink_metadata()?.is_dir() {
@@ -126,4 +177,40 @@ fn collect(root: &Path, dir: &Path, nested: &mut Vec<PathBuf>) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+// The Nix builder signs ad hoc. Home Manager can use the same staged layout
+// with a local identity. Distribution has its own signing and continuity policy.
+pub fn sign(dir: &Path, identity: &str) -> Result {
+    let [app, core] = applications(dir);
+    let resources = app.join("Contents/Resources");
+    let nested = nested(&[&app, &core]).step("inspect the staged native code")?;
+    let seal = |paths: &[PathBuf], entitlements: Option<&Path>| {
+        let mut cmd = Command::new(CODESIGN);
+        cmd.args(["--force", "--sign"]).arg(identity);
+        if let Some(entitlements) = entitlements {
+            cmd.arg("--entitlements").arg(entitlements);
+        }
+        codesign(
+            "sign the staged McMonad code with the selected keychain identity",
+            cmd.args(paths),
+        )
+        .map(drop)
+    };
+    let entitlements = resources.join("mcmonad-core.entitlements");
+    let desktop = entitlements
+        .try_exists()
+        .step("find the daemon entitlements")?;
+    let minimal = resources
+        .join("minimal")
+        .try_exists()
+        .step("identify the staged application profile")?;
+    if minimal == desktop {
+        return Err(Failure::Invalid("Expected either desktop entitlements or a minimal profile marker. Rebuild both applications together."));
+    }
+    for chunk in nested.chunks(64) {
+        seal(chunk, None)?;
+    }
+    seal(&[core], desktop.then_some(entitlements.as_path()))?;
+    seal(&[app], None)
 }

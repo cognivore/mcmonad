@@ -37,16 +37,36 @@ enum LinkChecks {
         precondition(notice("w", nil) == "example.com (w) -> LibreWolf")
         #expect(placementText(sender: "codex", from: "w", to: "o8") == "codex (w) -> o8")
         #expect(placementText(sender: "codex", from: nil, to: "o8") == "codex -> o8")
+    }
 
-        func echo(_ pid: Int32, borrowing: Bool, settling: Bool, front: Int32?) -> Bool {
-            isDeliveryEcho(reported: pid, browser: 7, borrowing: borrowing, settling: settling, frontmost: front)
+    @Test static func quietLinksOnlyHideTheirOwnFocusEchoes() {
+        let now = ContinuousClock.now
+        var echo = DeliveryEcho(browser: 7, expiry: nil)
+        func unexpectedRead() -> pid_t? {
+            Issue.record("Only a recent focus report from the browser needs the frontmost app.")
+            return nil
         }
-        precondition(echo(7, borrowing: true, settling: true, front: 7))
-        precondition(echo(7, borrowing: false, settling: true, front: 3))
-        // The user went to the browser, or somewhere else.
-        precondition(!echo(7, borrowing: false, settling: true, front: 7))
-        precondition(!echo(3, borrowing: true, settling: true, front: 7))
-        precondition(!echo(7, borrowing: false, settling: false, front: 3))
+        #expect(echo.matches(7, at: now, frontmost: unexpectedRead))
+        #expect(!echo.matches(3, at: now, frontmost: unexpectedRead))
+        echo.expiry = now + .seconds(2)
+        #expect(echo.matches(7, at: now, frontmost: { 3 }))
+        #expect(!echo.matches(7, at: now, frontmost: { 7 }))
+        #expect(!echo.matches(3, at: now, frontmost: unexpectedRead))
+        #expect(echo.matches(7, at: now + .milliseconds(1999), frontmost: { 3 }))
+        #expect(!echo.matches(7, at: now + .seconds(2), frontmost: unexpectedRead))
+    }
+
+    @MainActor @Test static func handoffPollingStopsAtTheFirstClearObservation() async {
+        for limit in [60, 100, 300] {
+            for blocked in [0, 1, limit - 1, limit, limit + 1] {
+                var reads = 0
+                await LinkRouter.wait(limit, every: 0) {
+                    reads += 1
+                    return reads <= blocked
+                }
+                #expect(reads == min(limit, blocked + 1))
+            }
+        }
     }
 
     @MainActor @Test static func browserFocusWaitsForTheRequestedWindow() async throws {

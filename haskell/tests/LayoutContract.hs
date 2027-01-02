@@ -8,7 +8,7 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, unless)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as Keys
-import Data.Aeson.Types (parseMaybe)
+import Data.Aeson.Types (Parser, parseMaybe)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
@@ -40,7 +40,7 @@ instance LayoutClass Custom WindowRef where
         narrow = area { rect_w = 600 }
 
 main :: IO ()
-main = replayWith config "layout contract" replay
+main = replayCases ("layout contract", config, replay) [("sibling repairs", defaultConfig, siblingRepairs)]
   where
     config = defaultConfig
         { layoutHook = Layout Custom
@@ -60,6 +60,52 @@ main = replayWith config "layout contract" replay
             && W.member (WindowRef 8 42) (windowset s) && not (W.member old (windowset s))
         sendToCore (SetDebugOverlays (watched && clean))
     duplicate ws = ws { W.hidden = W.workspace (W.current ws) : W.hidden ws }
+
+-- Try two unrelated refusals on the same display. A repair still runs
+-- the layout. It must not push another window past its own retry limit.
+siblingRepairs :: Brain -> IO ()
+siblingRepairs brain = do
+    let ids = [1..3 :: Word32]
+        pid = 42
+        facts = [object ["windowId" .= wid, "pid" .= pid, "hasFullscreenButton" .= True, "frame" .= screenFrame]
+                | wid <- ids]
+        frames :: [Object] -> Parser [[(WindowRef, Rectangle)]]
+        frames replies = do
+            let rows = [o | o <- replies, command o == Just "set-frames"]
+            let parseFrame o = (,) <$> parseJSON (Object o) <*> o .: "frame"
+                parseBatch o = o .: "frames" >>= traverse parseFrame
+            traverse parseBatch rows
+    started <- startWith brain facts
+    targets <- case parseMaybe frames started of
+        Just [assignments] | sort (map fst assignments) == [WindowRef wid pid | wid <- ids] ->
+            pure assignments
+        _ -> fail "Expected three assigned windows at startup."
+    let readback wid actual = do
+            want <- maybe (fail "Missing the initial frame.") pure (lookup (WindowRef wid pid) targets)
+            event brain "window-frame-defied" ["windowId" .= wid, "pid" .= pid, "want" .= want, "frame" .= actual want]
+        refuse wid = readback wid (\r -> r { rect_w = rect_w r + 300 })
+        check :: [[Word32]] -> IO ()
+        check expected = do
+            event brain "menu-toggle-debug" []
+            replies <- through brain ((== Just "set-debug-overlays") . command)
+            let sent = parseMaybe frames replies
+                batch wanted = filter (\(w,_) -> wrWindowId w `elem` wanted) targets
+            unless (sent == Just (map batch expected)) $
+                fail ("Expected repair batches " ++ show expected ++ " but observed " ++ show sent)
+    refuse 1
+    check [ids]
+    refuse 2
+    check [[2,3]]
+    forM_ [1,2,1,2] $ \wid -> refuse wid >> check [[wid,3]]
+    refuse 1 >> refuse 2
+    check []
+    -- Explicit layout requests may still move all three windows.
+    event brain "menu-view-workspace" ["tag" .= ("1" :: Text)]
+    check [ids]
+    -- Once a readback confirms settlement it can join another full pass.
+    readback 1 id
+    refuse 3
+    check [[1,3]]
 
 command :: Object -> Maybe Text
 command = parseMaybe (.: "cmd")

@@ -80,10 +80,9 @@ syncWindows refresh prepare = do
             throwIO rejected
         Right valid -> pure valid
     let ws = K.destination change
-        (retry, crossed) = case refresh of
-            Relayout -> (Nothing, False)
-            Retry wr r -> (Just (wr, r), False)
-            Follow -> (Nothing, W.screen (W.current ws) /= W.screen (W.current (K.desktop before)))
+        retry = case refresh of
+            Retry wr r -> Just (wr, r)
+            _ -> Nothing
     modify $ \s -> s
         { windowset = ws
         , learnedAffinity = updateAffinities ws (learnedAffinity s)
@@ -95,7 +94,7 @@ syncWindows refresh prepare = do
         "Layout failed on " ++ show screen ++ ". " ++ K.explainLayoutFault problem
         ++ " Showing the focused tile in full for this pass. Check your layout hook."
     modify $ \s -> s { windowset = K.result plan }
-    applyPlan crossed plan
+    applyPlan refresh (W.screen (W.current (K.desktop before))) plan
     notifySnapshot WindowSnapshot
     maybeSaveState
 
@@ -123,9 +122,16 @@ tryLayout workspace area = userCode $ do
 
 -- | Cover the destination, then park the windows that left. Raising can
 -- change an application's key window, so focus must always come last.
-applyPlan :: Bool -> K.Plan (Layout WindowRef) -> M ()
-applyPlan crossed plan = do
-    let frames = K.assignments (K.frames plan)
+applyPlan :: Refresh -> ScreenId -> K.Plan (Layout WindowRef) -> M ()
+applyPlan refresh previous plan = do
+    repairs <- gets (retainRepairs (M.union (K.positions plan) (K.moving plan)) . frameRepairs)
+    let planned = K.assignments (K.frames plan)
+        -- A full layout can change any target. For an unchanged one,
+        -- only its own repair may spend another attempt or replace its
+        -- pending readback. User actions still get the complete plan.
+        frames = case refresh of
+            Retry cause _ -> [p | p@(w,_) <- planned, w == cause || M.notMember (wrWindowId w) repairs]
+            _ -> planned
         ws = K.result plan
         target = K.visibleFocus ws (K.visible plan)
     debug <- io (isJust <$> lookupEnv "MCMONAD_DEBUG")
@@ -146,7 +152,7 @@ applyPlan crossed plan = do
     modify $ \s -> s
         { windowRects = K.positions plan
         , movingNatives = M.keysSet (K.moving plan)
-        , frameRepairs = retainRepairs (M.union (K.positions plan) (K.moving plan)) (frameRepairs s)
+        , frameRepairs = repairs
         , mapped = K.visible plan
         , focusIntent = armingIntent now (K.settling plan) target
         }
@@ -156,7 +162,8 @@ applyPlan crossed plan = do
     ffm <- gets focusFollows
     case K.warp plan of
         Just (x,y) | warp -> sendToCore (WarpMouse x y)
-        _ -> when (crossed && (warp || ffm)) warpToFocus
+        _ | Follow <- refresh, previous /= W.screen (W.current ws), warp || ffm -> warpToFocus
+        _ -> pure ()
 
 sendBatch :: ([a] -> Command) -> [a] -> M ()
 sendBatch command items = unless (null items) (sendToCore (command items))

@@ -529,15 +529,18 @@ enum TextHistoryChecks {
         h.noteWindows([(1, 42, "Chrome", "Gmail", "2"), (2, 42, "Ghostty", "zsh", "3")], at: t0.addingTimeInterval(4000))   // Notes closed
         h.noteInput(2, at: t0.addingTimeInterval(65))
         let onScreen: (UInt32) -> Set<String> = { id in id == 1 ? [TextHistory.key("now on screen: the inbox")] : [] }
-        let (windows, closed) = HistoryEvidence.select(h, windows: [1, 2], onScreen: onScreen,
-                                                       terms: ["invoices"], budget: 10_000, clock: clock)
+        let evidence = HistoryEvidence.select(h, windows: [1, 2], onScreen: onScreen,
+                                              terms: ["invoices"], budget: 10_000, clock: clock)
+        let windows = evidence.windows, closed = evidence.closed
         let chrome = windows[1]!.earlier
         precondition(chrome.contains("09:00 Your invoices for October") && chrome.contains("09:00 title: Inbox"), "\(chrome)")
         precondition(!chrome.contains { $0.contains("now on screen") }, "what is on screen is not 'earlier'")
         precondition(!chrome.contains { $0.contains("title: Gmail") }, "the current title is not 'earlier'")
         precondition(windows[2]!.earlier.contains("09:01 error: could not compile invoices crate"))
-        precondition(windows[2]!.lastActive == t0.addingTimeInterval(65) && windows[2]!.activeMinutes == 1)
-        precondition(closed.map(\.id) == [3] && closed[0].closedAt == t0.addingTimeInterval(4000)
+        precondition(h.windows[2]!.lastInput == t0.addingTimeInterval(65))
+        precondition(windows[2]!.lastActive == "09:01" && windows[2]!.activeMinutes == 1)
+        precondition(h.windows[3]!.closedAt == t0.addingTimeInterval(4000))
+        precondition(closed.map(\.id) == [3] && closed[0].closedAt == "10:06" && closed[0].workspace == "o1"
                      && closed[0].earlier.contains("09:02 eggs and bread"), "\(closed)")
         // A tight budget keeps the matching line, and the lines read beside it.
         let tight = HistoryEvidence.select(h, windows: [1, 2], onScreen: onScreen, terms: ["invoice"], budget: 120, clock: clock)

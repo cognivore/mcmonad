@@ -16,7 +16,7 @@ enum WhatsUpChecks {
         }
         precondition(WhatsUp.systemPrompt.contains("caveman"))
         let workspaces = ["3", "o5"].map { Ask.ManifoldWorkspace(tag: $0, onScreen: true, windows: []) }
-        let m = Ask.Manifold(question: "sup", currentWorkspace: nil, workspaces: workspaces)
+        let m = Ask.Manifold(question: "sup", currentWorkspace: nil, workspaces: workspaces, closedWindows: nil)
         let request = WhatsUp.request(for: m, during: MonitoringBurst(now: { .now }))
         let arguments = Ask.arguments(for: request)
         precondition(request.contract.kind == .whatsUp && arguments.contains(WhatsUp.schemaJSON))

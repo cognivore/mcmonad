@@ -225,7 +225,7 @@ package enum Ask {
 
     // MARK: - Manifold (what we tell the model)
 
-    struct ManifoldWindow: Codable, Equatable {
+    struct ManifoldWindow: Encodable, Equatable {
         let id: UInt32
         let app: String
         let title: String
@@ -233,69 +233,26 @@ package enum Ask {
         let text: String?
         /// Lines that were on the window earlier and are gone now, and its
         /// earlier titles, each with when it was seen ("13:02–13:40 …").
-        var earlier: [String]? = nil
+        let earlier: [String]?
         /// When the user last worked in it ("HH:MM"), and for how many
         /// minutes over the last day.
-        var lastActive: String? = nil
-        var activeMinutes: Int? = nil
-
-        enum CodingKeys: String, CodingKey {
-            case id, app, title, focused, text, earlier
-            case lastActive = "last_active", activeMinutes = "active_minutes"
-        }
-    }
-
-    /// A window closed within the last day, with what it said.
-    package struct ManifoldClosedWindow: Codable, Equatable {
-        package let id: UInt32
-        package let app: String
-        package let title: String
-        package let workspace: String?
-        package let closedAt: String
-        let earlier: [String]
-
-        package init(id: UInt32, app: String, title: String, workspace: String?, closedAt: String, earlier: [String]) {
-            self.id = id
-            self.app = app
-            self.title = title
-            self.workspace = workspace
-            self.closedAt = closedAt
-            self.earlier = earlier
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case id, app, title, workspace, earlier, closedAt = "closed_at"
-        }
-    }
-
-    /// What the history adds to one window.
-    package struct WindowHistory: Equatable {
-        let earlier: [String]
         let lastActive: String?
-        let activeMinutes: Int
-
-        package init(earlier: [String], lastActive: String?, activeMinutes: Int) {
-            self.earlier = earlier
-            self.lastActive = lastActive
-            self.activeMinutes = activeMinutes
-        }
+        let activeMinutes: Int?
     }
 
-    struct ManifoldWorkspace: Codable, Equatable {
+    package typealias ManifoldClosedWindow = HistoryEvidence.Closed
+
+    struct ManifoldWorkspace: Encodable, Equatable {
         let tag: String
         let onScreen: Bool
         let windows: [ManifoldWindow]
-
-        enum CodingKeys: String, CodingKey {
-            case tag, onScreen = "on_screen", windows
-        }
     }
 
-    package struct Manifold: Codable, Equatable {
+    package struct Manifold: Encodable, Equatable {
         let question: String
         let currentWorkspace: String?
         let workspaces: [ManifoldWorkspace]
-        package internal(set) var closedWindows: [ManifoldClosedWindow]? = nil
+        package let closedWindows: [ManifoldClosedWindow]?
 
         package var coverage: (workspaces: Int, windows: Int, withText: Int, withEarlier: Int) {
             let windows = workspaces.flatMap(\.windows)
@@ -304,10 +261,6 @@ package enum Ask {
                 windows.count { !($0.text ?? "").isEmpty },
                 windows.count { !($0.earlier ?? []).isEmpty }
             )
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case question, currentWorkspace = "current_workspace", workspaces, closedWindows = "closed_windows"
         }
 
         var windowIds: Set<UInt32> { Set(workspaces.flatMap { $0.windows.map(\.id) }) }
@@ -325,8 +278,7 @@ package enum Ask {
         question: String,
         snapshot: OverlaySnapshot,
         text: (UInt32) -> String?,
-        history: (UInt32) -> WindowHistory? = { _ in nil },
-        closed: [ManifoldClosedWindow] = [],
+        history: HistoryEvidence? = nil,
         only: Set<String>? = nil,
         budget: Int = 80_000,
         perWindow: Int = 1_500
@@ -337,7 +289,7 @@ package enum Ask {
         let cap = count == 0 ? perWindow : min(perWindow, budget / count)
         let workspaces = pending.map { tag, onScreen, entries in
             ManifoldWorkspace(tag: tag, onScreen: onScreen, windows: entries.map { w in
-                let past = history(w.windowId)
+                let past = history?.windows[w.windowId]
                 return ManifoldWindow(
                     id: w.windowId,
                     app: w.appName ?? "?",
@@ -353,7 +305,7 @@ package enum Ask {
         let current = snapshot.screens.first { $0.windows.contains { $0.isFocused } }?.workspaceTag
             ?? snapshot.screens.first?.workspaceTag
         let open = Set(workspaces.flatMap { $0.windows.map(\.id) })
-        let gone = closed.filter { !open.contains($0.id) }
+        let gone = (history?.closed ?? []).filter { !open.contains($0.id) }
         return Manifold(question: question, currentWorkspace: current, workspaces: workspaces,
                         closedWindows: gone.isEmpty ? nil : gone)
     }
@@ -364,6 +316,7 @@ package enum Ask {
     /// in the question line, a full-width ＠.)
     static func prompt(for manifold: Manifold) -> String {
         let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys]
         let json = (try? encoder.encode(manifold)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         let question = manifold.question.replacingOccurrences(of: "@", with: "＠")

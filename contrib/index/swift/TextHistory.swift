@@ -1,4 +1,5 @@
 import Foundation
+import MCSearch
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
@@ -192,22 +193,7 @@ struct TextHistory: Sendable {
 /// first, with the lines read beside them, then the most recent), its
 /// earlier titles, and when the user last worked in it. Formatted for the
 /// model, each line prefixed with when it was seen.
-package enum HistoryEvidence {
-    package struct ForWindow: Equatable, Sendable {
-        package let earlier: [String]
-        package let lastActive: Date?
-        package let activeMinutes: Int
-    }
-
-    package struct Closed: Equatable, Sendable {
-        package let id: UInt32
-        package let app: String
-        package let title: String
-        package let tag: String?
-        package let closedAt: Date
-        package let earlier: [String]
-    }
-
+extension HistoryEvidence {
     /// Lines kept for every window whatever the question; the rest of
     /// `budget` goes to the windows whose history matches it, best first.
     static let recentPerWindow = 400
@@ -223,7 +209,7 @@ package enum HistoryEvidence {
         terms: [String],
         budget: Int,
         clock: (Date) -> String
-    ) -> (windows: [UInt32: ForWindow], closed: [Closed]) {
+    ) -> HistoryEvidence {
         let needles = Set(terms).map(variants)
         let open = Set(ids)
         let closedIDs = history.windows
@@ -299,12 +285,14 @@ package enum HistoryEvidence {
             let w = c.window
             let earlier = selected[c.id] ?? []
             if let date = w.closedAt {
-                closed.append(Closed(id: c.id, app: w.app, title: w.title, tag: w.tag, closedAt: date, earlier: earlier))
+                closed.append(Closed(id: c.id, app: w.app, title: w.title, workspace: w.tag,
+                                     closedAt: clock(date), earlier: earlier))
             } else {
-                windows[c.id] = ForWindow(earlier: earlier, lastActive: w.lastInput, activeMinutes: w.activeMinutes.count)
+                windows[c.id] = ForWindow(earlier: earlier, lastActive: w.lastInput.map(clock),
+                                          activeMinutes: w.activeMinutes.count)
             }
         }
-        return (windows, closed)
+        return HistoryEvidence(windows: windows, closed: closed)
     }
 
     static func format(_ s: TextHistory.Sighting, clock: (Date) -> String) -> String {

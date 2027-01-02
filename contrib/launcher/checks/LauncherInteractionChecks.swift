@@ -4,6 +4,7 @@ import AppKit
 @testable import MCWindowModel
 @testable import MCLater
 import MCNotice
+import MCIndex
 import Testing
 
 enum LauncherInteractionChecks {
@@ -321,6 +322,42 @@ enum LauncherInteractionChecks {
             #expect(resumed == nil)
             #expect(page == replacement)
         }
+    }
+
+    @MainActor @Test static func approvedQuestionUsesOneHistoryUntilIndexingStops() throws {
+        let query = try #require(WhereIsQuery("where is Draft"))
+        var approval = QuestionApproval<NSObject>()
+        let sheet = NSObject()
+        _ = approval.present(query, reindex: false, on: sheet)
+        guard case .send(let search) = approval.resolve(sheet, confirmed: true) else {
+            Issue.record("The approved question should have been ready for the history lookup.")
+            return
+        }
+
+        func snapshot(_ entries: [(UInt32, String)]) -> OverlaySnapshot {
+            let windows = entries.map { id, title in
+                OverlayWindowEntry(windowId: id, pid: 20, appName: "Notes", title: title, bundleId: nil,
+                                   workspaceTag: "A", frame: .zero, isFocused: id == 7, isFloating: false)
+            }
+            let screen = OverlayScreenEntry(screenId: 1, frame: .zero, workspaceTag: "A", isActive: true, windows: windows)
+            return OverlaySnapshot(debugOverlays: false, screens: [screen], hiddenWorkspaces: [], ignoredWindows: [])
+        }
+        let current = snapshot([(7, "Final")])
+        let index = ScreenIndex(executableReplaced: { true })
+        index.setEnabled(true)
+        defer { index.setEnabled(false) }
+        index.noteSnapshot(snapshot([(5, "Draft closed"), (7, "Draft renamed")]))
+        index.noteSnapshot(current)
+        let before = WindowQuestion.evidence(for: search, snapshot: current, index: index)
+        index.setEnabled(false)
+        let after = WindowQuestion.evidence(for: search, snapshot: current, index: index)
+        #expect(before.closedIds == [5])
+        #expect(before.closedWindows?.first?.workspace == "A")
+        #expect(before.workspaces.first?.windows.first?.earlier?.contains { $0.hasSuffix("title: Draft renamed") } == true)
+        #expect(after == WindowQuestion.evidence(for: search, snapshot: current, index: nil))
+        #expect(after.windowIds == [7] && after.closedWindows == nil)
+        #expect(!Ask.prompt(for: after).contains("Draft closed"))
+        #expect(!Ask.prompt(for: after).contains("Draft renamed"))
     }
 
     @MainActor @Test static func answerResolvesAgainstCurrentWindows() throws {

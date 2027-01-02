@@ -72,26 +72,13 @@ struct WindowQuestion: Equatable {
     @MainActor
     static func evidence(for search: ApprovedQuestion, snapshot snap: OverlaySnapshot, index: ScreenIndex?) -> Ask.Manifold {
         let query = search.query
-        var history: [UInt32: Ask.WindowHistory] = [:]
-        var closed: [Ask.ManifoldClosedWindow] = []
-        if let index, index.isEnabled {
-            let ids = snap.windows.map(\.window.windowId)
-            let found = index.evidence(windows: ids, terms: query.terms, budget: 40_000)
-            for (id, e) in found.windows {
-                history[id] = Ask.WindowHistory(earlier: e.earlier, lastActive: e.lastActive.map(ScreenIndex.hhmm),
-                                                activeMinutes: e.activeMinutes)
-            }
-            closed = found.closed.map {
-                Ask.ManifoldClosedWindow(id: $0.id, app: $0.app, title: $0.title, workspace: $0.tag,
-                                         closedAt: ScreenIndex.hhmm($0.closedAt), earlier: $0.earlier)
-            }
-        }
+        let active = index.flatMap { $0.isEnabled ? $0 : nil }
+        let history = active?.evidence(windows: snap.windows.map(\.window.windowId), terms: query.terms, budget: 40_000)
         return Ask.manifold(
             question: query.question,
             snapshot: snap,
-            text: { index?.entry(for: $0)?.text },
-            history: { history[$0] },
-            closed: closed,
+            text: { active?.entry(for: $0)?.text },
+            history: history,
             budget: 40_000,
             perWindow: 1_200
         )

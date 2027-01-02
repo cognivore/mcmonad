@@ -1,5 +1,6 @@
 import MCWindowModel
 import MCCapture
+import MCSearch
 import AppKit
 import Carbon
 import ScreenCaptureKit
@@ -264,7 +265,7 @@ package final class ScreenIndex {
     }
 
     /// What the history says about `windows` for a question with `terms`.
-    package func evidence(windows: [UInt32], terms: [String], budget: Int) -> (windows: [UInt32: HistoryEvidence.ForWindow], closed: [HistoryEvidence.Closed]) {
+    package func evidence(windows: [UInt32], terms: [String], budget: Int) -> HistoryEvidence {
         let onScreen: (UInt32) -> Set<String> = { [readings = session.readings] id in
             Set((readings[id]?.page.rows ?? []).map(TextHistory.key))
         }

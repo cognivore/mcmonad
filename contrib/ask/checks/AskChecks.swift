@@ -53,7 +53,8 @@ enum AskChecks {
         precondition(m.currentWorkspace == "3")
         precondition(m.workspaces.map(\.tag) == ["3", "o5"], "\(m.workspaces.map(\.tag))")
         precondition(m.workspaces[0].onScreen && !m.workspaces[1].onScreen)
-        precondition(m.workspaces[0].windows == [Ask.ManifoldWindow(id: 7, app: "Ghostty", title: "deploy notes", focused: true, text: nil)])
+        precondition(m.workspaces[0].windows == [Ask.ManifoldWindow(id: 7, app: "Ghostty", title: "deploy notes", focused: true, text: nil,
+                                                                     earlier: nil, lastActive: nil, activeMinutes: nil)])
         // Budget 30 over 3 windows → 10 chars per window.
         precondition(m.workspaces[1].windows[0].text == "a b c")
         precondition(m.workspaces[1].windows[1].text == nil)
@@ -102,9 +103,10 @@ enum AskChecks {
                                                closedAt: "14:20", earlier: ["14:02 Invoice 2026-11 ACME"]),
                       Ask.ManifoldClosedWindow(id: 8, app: "Chrome", title: "stale", workspace: nil, closedAt: "x", earlier: [])]
         let m = Ask.manifold(question: "where is the @invoice", snapshot: snap, text: { _ in nil },
-                             history: { $0 == 7 ? Ask.WindowHistory(earlier: ["13:02 cargo build", "13:05 title: deploy"],
-                                                                     lastActive: "13:06", activeMinutes: 12) : nil },
-                             closed: closed)
+                             history: .init(windows: [
+                                7: .init(earlier: ["13:02 cargo build", "13:05 title: deploy"],
+                                         lastActive: "13:06", activeMinutes: 12)
+                             ], closed: closed))
         let ghostty = m.workspaces[0].windows[0]
         precondition(ghostty.earlier == ["13:02 cargo build", "13:05 title: deploy"] && ghostty.lastActive == "13:06"
                      && ghostty.activeMinutes == 12)
@@ -112,6 +114,17 @@ enum AskChecks {
         // A window still open is not also "closed"; closed ids may be answered.
         precondition(m.closedIds == [40] && m.windowIds == [7, 8])
         let json = Ask.prompt(for: m)
+        // The entire prompt, including every wire key, the @ escape and omitted
+        // optionals, must survive the handoff from the index to both providers.
+        let expected = "where is the ＠invoice\n\nManifold:\n"
+            + #"{"closed_windows":[{"app":"Preview","closed_at":"14:20","#
+            + #""earlier":["14:02 Invoice 2026-11 ACME"],"id":40,"title":"invoice.pdf","workspace":"o2"}],"#
+            + #""current_workspace":"3","question":"where is the \u0040invoice","workspaces":[{"#
+            + #""on_screen":true,"tag":"3","windows":[{"active_minutes":12,"app":"Ghostty","#
+            + #""earlier":["13:02 cargo build","13:05 title: deploy"],"focused":true,"id":7,"#
+            + #""last_active":"13:06","title":"zsh"},{"app":"Chrome","focused":false,"id":8,"#
+            + #""title":"mail\u0040example.com"}]}]}"#
+        #expect(json.utf8.elementsEqual(expected.utf8))
         precondition(json.contains("\"closed_windows\"") && json.contains("\"last_active\":\"13:06\"")
                      && json.contains("\"active_minutes\":12"))
         // No "@" reaches the CLI, which would read "@path" as a file to attach.

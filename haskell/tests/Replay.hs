@@ -4,7 +4,7 @@
 -- the default config in an isolated home, with this process in the
 -- daemon's place on the other end of the socket.
 module Replay
-    ( replayMain, replayWith
+    ( replayMain, replayWith, replayCases
     , Brain, brainHome
     , event
     , sendMessage
@@ -15,7 +15,7 @@ module Replay
     ) where
 
 import Control.Exception (bracket)
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Data.Aeson
 import Data.Aeson.Types (Pair, parseMaybe)
 import qualified Data.ByteString.Char8 as BS
@@ -47,11 +47,23 @@ replayMain = replayWith defaultConfig
 
 -- | Run a config-specific test against the real event loop.
 replayWith :: MConfig Layout -> String -> (Brain -> IO ()) -> IO ()
-replayWith config name replay = getArgs >>= \args -> case args of
+replayWith config name replay = replayCases (name, config, replay) []
+
+type Scenario = (String, MConfig Layout, Brain -> IO ())
+
+-- Each variant gets its own brain and empty home. An external binary
+-- still runs only the default case, since it supplies its own config.
+replayCases :: Scenario -> [Scenario] -> IO ()
+replayCases (name, config, replay) variants = getArgs >>= \args -> case args of
     ["--test-child"] -> mcmonad config
+    ["--test-child", label] -> case [cfg | (k, cfg, _) <- variants, k == label] of
+        [cfg] -> mcmonad cfg
+        _ -> fail ("Expected a unique replay config labelled " ++ show label)
     [] -> do
         self <- getExecutablePath
         isolated name replay (proc self ["--test-child"])
+        forM_ variants $ \(label, _, check) ->
+            isolated label check (proc self ["--test-child", label])
     [path] -> makeAbsolute path >>= \binary -> isolated name replay (proc binary [])
     _ -> fail "Expected an optional compiled mcmonad binary to replay against."
 

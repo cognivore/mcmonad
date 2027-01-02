@@ -16,21 +16,26 @@ import MCMonad.Operations (maxParkRetries)
 import Replay
 
 main :: IO ()
-main = replayWith config "park retry" replay
+main = replayCases (test True True) [test True False, test False True, test False False]
   where
-    config = defaultConfig
-        { layoutHook = Layout Full
-        , manageHook = appName =? Just "background" --> doShift "3" }
+    test warp ffm =
+        ( "park retry with warp=" ++ show warp ++ ", follow=" ++ show ffm
+        , defaultConfig
+            { layoutHook = Layout Full
+            , mouseWarping = warp, focusFollowsMouse = ffm
+            , manageHook = appName =? Just "background" --> doShift "3" }
+        , replay warp ffm )
 
-data Effect = Hide [WindowRef] | Cmd Text deriving (Show, Eq)
+data Effect = Hide [WindowRef] | Warp Double Double | Cmd Text deriving (Show, Eq)
 
 instance FromJSON Effect where
     parseJSON = withObject "command" $ \o -> o .: "cmd" >>= \case
         "hide-windows" -> Hide <$> o .: "windows"
+        "warp-mouse" -> Warp <$> o .: "x" <*> o .: "y"
         cmd -> pure (Cmd cmd)
 
-replay :: Brain -> IO ()
-replay brain = do
+replay :: Bool -> Bool -> Brain -> IO ()
+replay warp ffm brain = do
     let pass = void (through brain (== Cmd "set-overlay-state"))
         -- The windows parked so far, as soon as the brain has read every
         -- event sent before this.
@@ -79,6 +84,7 @@ replay brain = do
     -- the overlay snapshot, with no trailing duplicate hide.
     let kind :: Effect -> Text
         kind (Hide _) = "hide-windows"
+        kind (Warp _ _) = "warp-mouse"
         kind (Cmd c) = c
     event brain "screens-changed" ["screens" .= [screenInfo]]
     spaceEffects <- through brain (== Cmd "set-overlay-state")
@@ -92,7 +98,9 @@ replay brain = do
     -- With Full omitting 42 on the active workspace and 41 hidden on "3",
     -- a Space change emits one combined hide in canonical layout order.
     event brain "menu-view-workspace" ["tag" .= ("r1" :: Text)]
-    void (through brain (== Cmd "reveal"))
+    local <- through brain (== Cmd "reveal")
+    unless ([(u,v) | Warp u v <- local] == [(600,400) | warp]) $
+        fail ("Expected warping on a single screen only when enabled. Saw " ++ show local)
     event brain "screens-changed" ["screens" .= [screenInfo]]
     fullEffects <- through brain (== Cmd "set-overlay-state")
     unless (fullEffects == [ Cmd "set-frames"
@@ -109,9 +117,19 @@ replay brain = do
                                 , "w" .= (1200 :: Int), "h" .= (800 :: Int)] ]
     event brain "screens-changed" ["screens" .= [screenInfo, secondary]]
     void (through brain (== Cmd "set-overlay-state"))
-    event brain "menu-view-workspace" ["tag" .= ("o" :: Text)]
-    void (through brain (== Cmd "reveal"))
+    let visit :: Text -> Double -> IO ()
+        visit tag x = do
+            event brain "menu-view-workspace" ["tag" .= tag]
+            effects <- through brain (== Cmd "reveal")
+            let warps = [(u,v) | Warp u v <- effects]
+                wanted = [(x,400) | warp || ffm]
+            unless (warps == wanted) $
+                fail ("Expected pointer moves " ++ show wanted ++ " for "
+                      ++ show tag ++ ". Observed " ++ show effects)
+    visit "o" 1800   -- empty, so use the centre of its screen
     create 44 404
+    visit "r1" 600   -- occupied, so use the planned frame
+    visit "o" 1800
     event brain "screens-changed" ["screens" .= [screenInfo]]
     unplugEffects <- through brain (== Cmd "set-overlay-state")
     unless (unplugEffects == [ Cmd "set-frames"

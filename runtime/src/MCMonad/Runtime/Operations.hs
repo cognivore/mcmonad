@@ -21,7 +21,7 @@ import MCMonad.Kernel.Geometry
     ( RepairStep(..), repairStep, maxRepairAttempts, parkRetry, maxParkRetries
     , frameIsParked, findScreenForWindow, rectOverlapArea, screenAt, crossedScreenTag, nativeFrameOn )
 import MCMonad.Runtime.Display
-    ( windows, reassertHiddenWindows, repairFrame, sendMessage, sendMessageWithNoRefresh )
+    ( windows, warpToFocus, reassertHiddenWindows, repairFrame, sendMessage, sendMessageWithNoRefresh )
 import MCMonad.Runtime.Lifecycle
 import MCMonad.Runtime.Navigation hiding (requestFocus)
 import MCMonad.Runtime.StateFile

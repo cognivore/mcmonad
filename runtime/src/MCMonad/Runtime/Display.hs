@@ -1,7 +1,7 @@
 -- | Interpret the kernel's display plans. Every relayout, including repairs
 -- and layout messages, goes through the same checked transition.
 module MCMonad.Runtime.Display
-    ( windows, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
+    ( windows, followScreen, warpToFocus, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
     , sendMessage, sendMessageWithNoRefresh
     ) where
 
@@ -9,7 +9,7 @@ import Control.Exception (Exception(..), evaluate, throwIO)
 import Control.Monad (forM_, unless, when)
 import Data.Int (Int32)
 import qualified Data.Map.Strict as M
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Set as S
 import Data.Time.Clock (getCurrentTime)
 import Data.Word (Word32)
@@ -26,20 +26,27 @@ import MCMonad.Runtime.StateFile (maybeSaveState)
 -- | Apply one edit, then interpret a complete display plan. The user's
 -- layout sees the new workspace and any sticky moves before it runs.
 windows :: (WindowSet -> WindowSet) -> M ()
-windows edit = syncWindows Nothing (K.transition edit)
+windows edit = syncWindows Relayout (K.transition edit)
+
+-- | In an affine view the pointer can also follow focus to another display
+-- when automatic warping is off, or the new workspace has no tiled window.
+followScreen :: (WindowSet -> WindowSet) -> M ()
+followScreen edit = syncWindows Follow (K.transition edit)
 
 initialLayout :: M ()
-initialLayout = syncWindows Nothing K.initialLayout
+initialLayout = syncWindows Relayout K.initialLayout
 
 reassertLayout :: M ()
-reassertLayout = syncWindows Nothing K.reassertLayout
+reassertLayout = syncWindows Relayout K.reassertLayout
 
 -- A repair can repeat one in-flight native move. Other native windows keep
 -- the positions and sizes chosen by their applications.
-syncWindows :: Maybe (WindowRef, Rectangle)
+data Refresh = Relayout | Follow | Retry WindowRef Rectangle
+
+syncWindows :: Refresh
             -> (K.Snapshot (Layout WindowRef) -> Either K.Problem (K.Transition (Layout WindowRef)))
             -> M ()
-syncWindows retry prepare = do
+syncWindows refresh prepare = do
     moving <- gets movingNatives
     before <- gets $ \s -> K.Snapshot
         { K.desktop = windowset s
@@ -55,6 +62,10 @@ syncWindows retry prepare = do
             throwIO rejected
         Right valid -> pure valid
     let ws = K.destination change
+        (retry, crossed) = case refresh of
+            Relayout -> (Nothing, False)
+            Retry wr r -> (Just (wr, r), False)
+            Follow -> (Nothing, W.screen (W.current ws) /= W.screen (W.current (K.desktop before)))
     modify $ \s -> s
         { windowset = ws
         , learnedAffinity = updateAffinities ws (learnedAffinity s)
@@ -66,7 +77,7 @@ syncWindows retry prepare = do
         "Layout failed on " ++ show screen ++ ". " ++ K.explainLayoutFault problem
         ++ " Showing the focused tile in full for this pass. Check your layout hook."
     modify $ \s -> s { windowset = K.result plan }
-    applyPlan plan
+    applyPlan crossed plan
     notifySnapshot WindowSnapshot
     maybeSaveState
 
@@ -94,8 +105,8 @@ tryLayout workspace area = userCode $ do
 
 -- | Cover the destination, then park the windows that left. Raising can
 -- change an application's key window, so focus must always come last.
-applyPlan :: K.Plan (Layout WindowRef) -> M ()
-applyPlan plan = do
+applyPlan :: Bool -> K.Plan (Layout WindowRef) -> M ()
+applyPlan crossed plan = do
     let frames = K.assignments (K.frames plan)
         ws = K.result plan
         target = K.visibleFocus ws (K.visible plan)
@@ -127,7 +138,19 @@ applyPlan plan = do
 
     notifySnapshot Indicator
     warp <- gets warpOnSwitch
-    when warp $ forM_ (K.warp plan) (sendToCore . uncurry WarpMouse)
+    ffm <- gets focusFollows
+    case K.warp plan of
+        Just (x,y) | warp -> sendToCore (WarpMouse x y)
+        _ -> when (crossed && (warp || ffm)) warpToFocus
+
+-- | Fall back to the screen centre on an empty workspace or a native float.
+warpToFocus :: M ()
+warpToFocus = do
+    ws <- gets windowset
+    rects <- gets windowRects
+    let screen = screenRect (W.screenDetail (W.current ws))
+        Rectangle x y w h = fromMaybe screen (W.peek ws >>= (`M.lookup` rects))
+    sendToCore (WarpMouse (x + w / 2) (y + h / 2))
 
 -- | Cancel both a scheduled workspace check and any check already sent.
 -- Explicit user queries (such as close) keep their own tickets.
@@ -172,7 +195,7 @@ repairFrame wid pid want actual = do
             RepairResend -> do
                 io $ logTS $ "REPAIR: re-sending frame for " ++ show wid
                 remember (FrameRepair pid want (attempts + 1))
-                syncWindows (Just (wr, want)) (K.transition id)
+                syncWindows (Retry wr want) (K.transition id)
 
 -- | Convert a (WindowRef, Rectangle) pair to a FrameAssignment.
 toFrameAssignment :: (WindowRef, Rectangle) -> FrameAssignment

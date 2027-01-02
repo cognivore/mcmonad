@@ -2,10 +2,11 @@
 module MCMonad.Runtime.Navigation
     ( kill, queryFocusedWindow, requestFocus, withFocused, reveal, setFocus
     , jumpToActiveWindow, revealing
-    , screenWorkspace, rescreen, viewWorkspace, focusWindowAnywhere, warpToFocus
+    , screenWorkspace, rescreen, viewWorkspace, focusWindowAnywhere
     ) where
 
 import Control.Monad (forM_, when)
+import Control.Monad.State (get)
 import qualified Data.Map.Strict as M
 import Data.Time.Clock (getCurrentTime)
 import qualified XMonad.StackSet as W
@@ -14,7 +15,7 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), ScreenInfo(..), sendToCore)
 import MCMonad.Kernel (visibleFocus)
 import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
-import MCMonad.Runtime.Display (reassertLayout, windows)
+import MCMonad.Runtime.Display (followScreen, reassertLayout, windows)
 import qualified MCMonad.Runtime.Queries as Queries
 
 -- | Close the actual macOS focus, including ignored windows. For a managed
@@ -106,41 +107,16 @@ focusWindowAnywhere = navigate . Window
 
 data Destination = Workspace String | Window WindowRef
 
--- In affine mode the pointer follows a workspace across displays when
--- configured. Focusing an already visible window leaves the pointer alone.
+-- An explicit workspace visit may take the pointer along. Focusing a
+-- window on an already visible workspace uses ordinary warp policy.
 navigate :: Destination -> M ()
 navigate destination = do
-    mode <- gets workspaceViewMode
-    case mode of
-        Classic -> windows $ case destination of
-            Workspace tag -> W.greedyView tag
-            Window w -> W.focusWindow w
-        Affine -> do
-            roles <- gets screenRoles
-            rules <- gets affinityRules
-            lastOn <- gets lastOnRole
-            order <- gets workspaceOrder
-            ws <- gets windowset
-            let hidden w = maybe False (`elem` map W.tag (W.hidden ws)) (W.findTag w ws)
-                (follow, edit) = case destination of
-                    Workspace tag -> (True, viewByRole rules roles lastOn order tag)
-                    Window w -> (hidden w, focusByRole rules roles lastOn order w)
-            windows edit
-            now <- gets (W.screen . W.current . windowset)
-            when (follow && now /= W.screen (W.current ws)) $ do
-                warp <- gets warpOnSwitch
-                ffm <- gets focusFollows
-                when (warp || ffm) warpToFocus
-
--- | Put the pointer on the focused window, or in the middle of the
--- current screen when its workspace is empty.
-warpToFocus :: M ()
-warpToFocus = do
-    ws    <- gets windowset
-    rects <- gets windowRects
-    let scr = W.current ws
-        Rectangle sx sy sw sh = screenRect (W.screenDetail scr)
-        (x, y) = case W.peek ws >>= (`M.lookup` rects) of
-            Just (Rectangle rx ry rw rh) -> (rx + rw / 2, ry + rh / 2)
-            Nothing                      -> (sx + sw / 2, sy + sh / 2)
-    sendToCore (WarpMouse x y)
+    s <- get
+    let ws = windowset s
+        affine select = select (affinityRules s) (screenRoles s) (lastOnRole s) (workspaceOrder s)
+        hidden w = maybe False (`elem` map W.tag (W.hidden ws)) (W.findTag w ws)
+    case (workspaceViewMode s, destination) of
+        (Classic, Workspace tag) -> windows (W.greedyView tag)
+        (Classic, Window w) -> windows (W.focusWindow w)
+        (Affine, Workspace tag) -> followScreen (affine viewByRole tag)
+        (Affine, Window w) -> (if hidden w then followScreen else windows) (affine focusByRole w)

@@ -197,7 +197,11 @@ enum WindowChecks {
         // the corner parks chosen by freeCorner resolve back to their own screen
         #expect(homeScreen(for: CGRect(x: 1999, y: 799, width: 400, height: 300), among: screens)?.screenId == 1)
         #expect(homeScreen(for: CGRect(x: -399, y: 799, width: 400, height: 300), among: screens)?.screenId == 0)
-        #expect(homeScreen(for: CGRect(x: 5000, y: 5000, width: 10, height: 10), among: screens) != nil, "no overlap still yields a screen")
+        // Disconnecting the parking display can leave no visible sliver.
+        // On exit recover onto the nearest survivor regardless of list order.
+        let detached = CGRect(x: 2800, y: 790, width: 400, height: 300)
+        #expect(homeScreen(for: detached, among: screens)?.screenId == 1)
+        #expect(homeScreen(for: detached, among: screens.reversed())?.screenId == 1)
         #expect(homeScreen(for: .zero, among: []) == nil)
         #expect(centeredFrame(of: CGSize(width: 400, height: 300), on: CGRect(x: 0, y: 0, width: 1000, height: 800))
             == CGRect(x: 300, y: 250, width: 400, height: 300))

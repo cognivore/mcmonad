@@ -199,6 +199,17 @@ extension CGRect {
         return overlap.isEmpty ? 0 : overlap.width * overlap.height
     }
 
+    /// Return the first display with the greatest positive overlap.
+    /// Callers choose their own fallback when the window is off screen.
+    package func dominantDisplay<T>(in displays: [T], bounds: (T) -> CGRect) -> T? {
+        var best: (display: T, area: CGFloat)?
+        for display in displays {
+            let area = overlapArea(with: bounds(display))
+            if area > (best?.area ?? 0) { best = (display, area) }
+        }
+        return best?.display
+    }
+
     fileprivate static func formatCoordinate(_ value: CGFloat) -> String {
         // Trim trailing zeros so "1146.0" → "1146", keeping "705.5" intact.
         let s = String(format: "%.1f", Double(value))

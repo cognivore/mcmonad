@@ -79,9 +79,6 @@ extension FrameAssignment {
 /// picks the one whose centre is nearest. All frames are in screen coords
 /// (origin top-left), matching `currentScreens()`.
 func destinationScreen(for frame: CGRect, among screens: [ScreenInfo]) -> ScreenInfo? {
-    if let best = screens.max(by: { $0.frame.overlapArea(with: frame) < $1.frame.overlapArea(with: frame) }),
-       best.frame.overlapArea(with: frame) > 0 {
-        return best
-    }
-    return screens.min { $0.frame.centerDistance(to: frame) < $1.frame.centerDistance(to: frame) }
+    frame.dominantDisplay(in: screens, bounds: \.frame)
+        ?? screens.min { $0.frame.centerDistance(to: frame) < $1.frame.centerDistance(to: frame) }
 }

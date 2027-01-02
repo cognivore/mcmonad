@@ -174,6 +174,10 @@ enum LaterChecks {
         expect(CaptureGeometry.scale(for: CGRect(x: -1700, y: 400, width: 800, height: 600), displays: displays) == 2, "a window on the 2× display")
         expect(CaptureGeometry.scale(for: CGRect(x: -200, y: 400, width: 1000, height: 600), displays: displays) == 1, "most of it decides")
         expect(CaptureGeometry.scale(for: CGRect(x: -1727, y: 1416, width: 900, height: 700), displays: displays) == 2, "a parked window")
+        let crossing = CGRect(x: -200, y: 400, width: 400, height: 200)
+        expect(CaptureGeometry.scale(for: crossing, displays: displays) == 1, "an equal split keeps display priority")
+        expect(CaptureGeometry.scale(for: crossing, displays: displays.reversed()) == 2, "the first display wins the tie")
+        expect(CaptureGeometry.scale(for: .zero, displays: displays.reversed()) == 1, "no area means no winner")
         expect(CaptureGeometry.scale(for: CGRect(x: 9000, y: 9000, width: 10, height: 10), displays: displays) == 1, "on no display: 1×")
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import MCWindowModel
 
 /// The display scale is shared by the background index and explicit saves.
 package enum CaptureGeometry {
@@ -16,14 +17,7 @@ package enum CaptureGeometry {
     /// sliver in one corner that OCR cannot read. A window on no display
     /// (none known) is taken at 1×.
     package static func scale(for frame: CGRect, displays: [Display]) -> CGFloat {
-        let best = displays
-            .map { d -> (CGFloat, CGFloat) in
-                let i = d.bounds.intersection(frame)
-                return (i.isNull ? 0 : i.width * i.height, d.scale)
-            }
-            .max { $0.0 < $1.0 }
-        guard let best, best.0 > 0 else { return 1 }
-        return best.1
+        frame.dominantDisplay(in: displays, bounds: \.bounds)?.scale ?? 1
     }
 
     @MainActor package static func attachedDisplays() -> [Display] {

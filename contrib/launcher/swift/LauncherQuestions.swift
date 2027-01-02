@@ -2,6 +2,7 @@ import Foundation
 import MCAsk
 import MCIndex
 import MCSearch
+import MCNotice
 import MCWindowModel
 
 /// Bound to one sheet and one query. Dismissal and the first response both
@@ -60,7 +61,7 @@ struct WindowQuestion: Equatable {
         }
         snapshot?.windows.forEach { record(.live($0.window.pid), for: $0.window.windowId) }
         for gone in closedWindows {
-            let body = gone.title.isEmpty ? gone.app : "\(gone.app) — \(gone.title)"
+            let body = windowCaption(app: gone.app, title: gone.title)
             let title = "\(body)   ·  closed \(gone.closedAt)" + (gone.workspace.map { " (was on \($0))" } ?? "")
             record(.closed(title), for: gone.id)
         }

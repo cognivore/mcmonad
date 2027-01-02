@@ -1,3 +1,4 @@
+import MCNotice
 import MCWindowModel
 import AppKit
 
@@ -85,9 +86,7 @@ final class OverlayView: NSView {
         var lines: [String] = []
         let wsTag = entry.workspaceTag.map { "ws=\"\($0)\" " } ?? ""
         lines.append("\(wsTag)wid=\(entry.windowId) pid=\(entry.pid)")
-        let app = entry.appName ?? "?"
-        let title = entry.title.map { String($0.prefix(72)) } ?? ""
-        lines.append(title.isEmpty ? app : "\(app) — \(title)")
+        lines.append(windowCaption(app: entry.appName, title: entry.title?.prefix(72)))
         if entry.isFloating {
             lines.append("FLOATING")
         }

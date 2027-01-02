@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import MCNotice
 import MCProcess
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
@@ -159,7 +160,7 @@ package struct LaterSource: Equatable, Sendable, Encodable {
     let title: String
     let workspace: String?
 
-    var name: String { title.isEmpty ? app : "\(app) — \(title)" }
+    var name: String { windowCaption(app: app, title: title) }
 }
 
 /// What `later save` reads on stdin.
@@ -259,7 +260,7 @@ package enum Later {
     package static func beadRow(_ bead: LaterBead, now: Date) -> LaterRow {
         var bits = ["\(bead.id)", "P\(bead.priority)", standingLabel(bead, now: now)]
         if let o = bead.origin {
-            bits.append(o.title.isEmpty ? o.app : "\(o.app) — \(clip(o.title, 48))")
+            bits.append(windowCaption(app: o.app, title: clip(o.title, 48)))
             if let ws = o.workspace { bits.append("ws \(ws)") }
         }
         bits.append(age(from: bead.createdAt, to: now))

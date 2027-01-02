@@ -323,16 +323,9 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func titleForWindow(_ w: OverlayWindowEntry) -> String {
-        let app   = w.appName ?? "?"
-        let title = w.title.map { String($0.prefix(80)) } ?? ""
-        let marker = switch (w.isFocused, w.isFloating) {
-        case (true, true):   "● ⊕ "
-        case (true, false):  "● "
-        case (false, true):  "⊕ "
-        case (false, false): "  "
-        }
-        let body = title.isEmpty ? app : "\(app) — \(title)"
-        return "\(marker)\(body)  [wid=\(w.windowId) pid=\(w.pid)]"
+        let flags = (w.isFocused ? "● " : "") + (w.isFloating ? "⊕ " : "")
+        let body = windowCaption(app: w.appName, title: w.title?.prefix(80))
+        return "\(flags.isEmpty ? "  " : flags)\(body)  [wid=\(w.windowId) pid=\(w.pid)]"
     }
 
     // MARK: - Actions

@@ -117,6 +117,13 @@ extension NSMenu {
     }
 }
 
+/// Callers choose how much of a window title fits their row.
+package func windowCaption<Title: StringProtocol>(app: String?, title: Title?) -> String {
+    let name = app ?? "?"
+    guard let title, !title.isEmpty else { return name }
+    return "\(name) — \(title)"
+}
+
 /// Display labels use integral points. A wire coordinate outside the
 /// platform integer range can still be displayed as unknown.
 extension CGRect {

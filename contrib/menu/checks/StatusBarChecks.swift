@@ -36,6 +36,30 @@ enum StatusBarChecks {
         func search() { actions.append(.searchWindows) }
     }
 
+    @Test static func windowLabelsPreserveFlagsAndWholeCharacters() throws {
+        let title = String(repeating: "👩🏽‍💻", count: 80)
+        let wire = #"""
+        {"debugOverlays":false,"ignoredWindows":[],"screens":[],
+         "hiddenWorkspaces":[{"tag":"A","windows":[
+             {"windowId":1,"pid":11,"frame":{"x":0,"y":0,"w":1,"h":1}},
+             {"windowId":2,"pid":11,"frame":{"x":0,"y":0,"w":1,"h":1},"isFocused":true,"title":""},
+             {"windowId":3,"pid":11,"frame":{"x":0,"y":0,"w":1,"h":1},"isFloating":true,"title":"\#(title)X"},
+             {"windowId":4,"pid":11,"frame":{"x":0,"y":0,"w":1,"h":1},"isFocused":true,"isFloating":true,
+              "appName":"Notes","title":"Draft"}]}]}
+        """#
+        let source = Menu()
+        source.current = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(wire.utf8))
+        let menu = NSMenu()
+        let bar = StatusBarController(desktop: source, searchWindows: source.search)
+        bar.rebuild(menu: menu) { [] }
+        let root = try #require(menu.items.first { $0.title.hasPrefix("Workspace ") })
+        let group = try #require(root.submenu)
+        let labels = ["  ?  [wid=1 pid=11]", "● ?  [wid=2 pid=11]", "⊕ ? — \(title)  [wid=3 pid=11]",
+                      "● ⊕ Notes — Draft  [wid=4 pid=11]"]
+        #expect(group.items.map(\.title) == labels)
+        #expect(menu.items.filter { $0.indentationLevel == 1 }.map(\.title) == labels)
+    }
+
     @Test static func screenLabelsTruncatePointsWithoutNarrowingTheScreenId() throws {
         let wire = #"""
         {"debugOverlays":false,"ignoredWindows":[],"hiddenWorkspaces":[],

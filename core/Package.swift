@@ -39,7 +39,7 @@ let desktop: [Target] = [
     contrib("Awake", ["MCProcess"]),
     contrib("Voice", ["MCObjCGuard"]),
     contrib("Timer", ["MCWindowModel", "MCNotice"]),
-    contrib("Overlay", ["MCWindowModel", "MCLog"]),
+    contrib("Overlay", ["MCWindowModel", "MCLog", "MCNotice"]),
     contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
     contrib("Query", ["MCLinkWire", "MCWindowModel", "MCLocalSocket"]),
     contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"]),

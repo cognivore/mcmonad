@@ -1,6 +1,7 @@
 import Foundation
 import MCAsk
 import MCLater
+import MCNotice
 import MCWindowModel
 
 /// The action and text for one result. AppKit measures and styles only the rows it needs.
@@ -78,7 +79,7 @@ struct LauncherRow {
     static func window(_ window: OverlayWindowEntry, tag: String) -> Self {
         let app = window.appName ?? "?"
         let title = window.title ?? ""
-        let body = title.isEmpty ? app : "\(app) — \(title)"
+        let body = windowCaption(app: app, title: title)
         return Self(title: "\(body)   ·  \(tag)",
                     action: .focusWindow(windowId: window.windowId, pid: window.pid),
                     haystack: "\(app) \(title) \(tag)".lowercased(),

@@ -7,9 +7,11 @@ import Data.List (partition)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
+import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.Kernel (stackWindows)
+import MCMonad.Kernel.Geometry (absoluteFrame, validFrame)
 import MCMonad.Kernel.Affinity (placeForRoles)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, serialToWindowSet, partitionPending
@@ -61,14 +63,21 @@ prepare profile cfg = case tags of
             Just raw -> compatible profile known raw
 
         let layout = layoutHook cfg
-            desktop = restoreLayouts layout (seLayouts extras)
-                    $ serialToWindowSet layout tags geometry saved
+            loaded = serialToWindowSet layout tags geometry saved
+            -- A finite fraction can overflow on a different monitor. Even
+            -- hidden and pending windows can move to any attached display.
+            fits rect = all (validFrame . flip absoluteFrame rect . snd) geometry
+            floats = Map.filter fits (W.floating loaded)
+            desktop = restoreLayouts layout (seLayouts extras) loaded { W.floating = floats }
             metadata = Map.fromList [(windowRef wi, metadataFromInfo wi) | wi <- live]
             (confirmed, absent) = partitionPending (Map.keysSet metadata) desktop
             restored = Set.fromList (stackWindows confirmed)
             unmatched = filter ((`Set.notMember` restored) . windowRef) live
         -- An empty enumeration can mean display sleep. Keep every missing
         -- placement until its process is gone, probing each PID only once.
+        let omitted = Map.size (W.floating loaded) - Map.size floats
+        when (omitted > 0) $ logTS $ "mcmonad: kept the workspace but dropped " ++ show omitted
+            ++ " floating frame(s) that overflow on an attached display. The original state is in .prev."
         let owners = Set.map wrPid (Map.keysSet absent)
         alive <- Set.fromList <$> filterM pidAlive (Set.toList owners)
         let pending = Map.filterWithKey (\w _ -> Set.member (wrPid w) alive) absent

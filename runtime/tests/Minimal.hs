@@ -48,7 +48,7 @@ main = getArgs >>= \args -> case args of
         self <- getExecutablePath
         checkConfigs self
         forM_ [["--configured", "solo"], ["--classic"]] $ \options ->
-            mapM_ (checkDisplays (proc self options)) [FirstRun, Confirmed, ReusedNumber]
+            mapM_ (checkDisplays (proc self options)) [FirstRun, Confirmed, ReusedNumber, OverflowingFloat]
         putStrLn "Configuration probes and single-workspace startup on three displays passed."
         check Fresh "minimal.state" "mcmonad.state" (proc self ["--child"])
         -- The same configuration through the public desktop entry point
@@ -124,7 +124,7 @@ checkConfigs self = withHome $ \dir local -> do
     listDirectory dir >>= expect "probe and invalid launches made no backups" ["mcmonad.state"]
     readFile' saved >>= expect "probe and invalid launches left original state intact" legacy
 
-data Placement = FirstRun | Confirmed | ReusedNumber
+data Placement = FirstRun | Confirmed | ReusedNumber | OverflowingFloat
 
 -- There are more displays than workspaces. On restore the only assignment
 -- belongs to the final display, so stopping at the first empty slot loses it.
@@ -140,6 +140,12 @@ checkDisplays child previous = withHome $ \dir local -> do
         (before, target, after) = case previous of
             FirstRun -> (Nothing, 0, state 0 live [])
             Confirmed -> (Just (state 2 live []), 2, state 2 live [])
+            -- The fraction fits a Double, but its projection onto this
+            -- display does not. Keep the workspace, restore as a tile.
+            OverflowingFloat ->
+                let placed = state 2 live []
+                    huge = (0,0,10^(306 :: Int),1)
+                in (Just placed { ssFloating = [(live,huge)] }, 2, placed)
             ReusedNumber -> (Just (state 2 pending []), 2, state 2 pending [live])
         awaitSave = do
             saved <- doesFileExist (path ++ ".extras")

@@ -65,13 +65,6 @@ enum LauncherPage: Equatable {
 
     static let defaultEngine = Ask.Engine.allCases[0]
 
-    var isQuestion: Bool {
-        switch self {
-        case .indexing, .asking, .answered, .summaries: return true
-        case .browsing, .timerPrompt, .laterBead: return false
-        }
-    }
-
     var acceptsTyping: Bool { self == .browsing || self == .timerPrompt }
 
     func transcript(_ text: String, field: String) -> String? {

@@ -25,7 +25,7 @@ struct LauncherSelection {
 
 /// Owns the table's rows, selection and rendering. Only visible rows request icons.
 @MainActor
-final class LauncherResults {
+final class LauncherResults: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private(set) lazy var table: NSTableView = {
         let table = NSTableView()
         table.headerView = nil
@@ -39,9 +39,21 @@ final class LauncherResults {
         column.width = LauncherPanel.panelWidth
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
+        table.dataSource = self
+        table.delegate = self
         return table
     }()
-    private(set) var selection = LauncherSelection(rows: [])
+    private var selection = LauncherSelection(rows: [])
+
+    func numberOfRows(in tableView: NSTableView) -> Int { selection.rows.count }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        selection.canSelect(row)
+    }
+
+    func canActivate(clickedRow: Int) -> Bool {
+        clickedRow == table.selectedRow && selection.canSelect(clickedRow)
+    }
 
     var selected: LauncherRow? {
         let index = table.selectedRow
@@ -78,7 +90,7 @@ final class LauncherResults {
     private static let cellId = NSUserInterfaceItemIdentifier("spotlightRow")
     private static let titleFont = NSFont.systemFont(ofSize: 14)
 
-    func cell(in tableView: NSTableView, row: Int) -> NSView? {
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard selection.rows.indices.contains(row) else { return nil }
         let item = selection.rows[row]
         let cell = (tableView.makeView(withIdentifier: Self.cellId, owner: self)
@@ -90,7 +102,7 @@ final class LauncherResults {
 
     /// Rows take the space their text needs: a long summary and its reason
     /// wrap rather than get cut, a plain window row stays one line tall.
-    func height(of row: Int) -> CGFloat {
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard selection.rows.indices.contains(row) else { return Self.rowHeight }
         let needed = Self.rowText(selection.rows[row]).boundingRect(
             with: NSSize(width: Self.rowTextWidth, height: .greatestFiniteMagnitude),

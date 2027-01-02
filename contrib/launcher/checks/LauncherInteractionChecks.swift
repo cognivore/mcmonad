@@ -27,12 +27,6 @@ enum LauncherInteractionChecks {
         }
     }
 
-    @MainActor private final class TableDataSource: NSObject, NSTableViewDataSource {
-        let results: LauncherResults
-        init(_ results: LauncherResults) { self.results = results }
-        func numberOfRows(in tableView: NSTableView) -> Int { results.selection.rows.count }
-    }
-
     @MainActor @Test static func panelChromeTranscriptAndMicPreservePresentation() throws {
         _ = NSApplication.shared
         let results = LauncherResults()
@@ -87,8 +81,9 @@ enum LauncherInteractionChecks {
     @MainActor @Test static func resultsSelectionDynamicHeightAndHighlighting() throws {
         _ = NSApplication.shared
         let results = LauncherResults()
-        let dataSource = TableDataSource(results)
-        results.table.dataSource = dataSource
+        let table = results.table
+        #expect(table.delegate === results)
+        #expect(table.dataSource === results)
 
         let longDetail = String(repeating: "long wrapped detail ", count: 20)
         let rows: [LauncherRow] = [
@@ -99,26 +94,37 @@ enum LauncherInteractionChecks {
                 .init(longDetail, ranges: [NSRange(location: 5, length: 7), NSRange(location: 999, length: 5)])
             ),
         ]
-        try withExtendedLifetime(dataSource) {
-            results.replace(rows)
-            #expect(results.selected?.title == rows[1].title && !results.selectionMoved)
-            results.move(.down)
-            #expect(results.selected?.title == rows[3].title && results.selectionMoved)
-            results.replace(rows, preservingSelection: true)
-            #expect(results.selected?.title == rows[3].title)
+        results.replace(rows)
+        #expect(table.numberOfRows == 4)
+        #expect(table.delegate?.tableView?(table, shouldSelectRow: 0) == false)
+        #expect(table.delegate?.tableView?(table, shouldSelectRow: 1) == true)
+        #expect(results.canActivate(clickedRow: 1))
+        #expect(!results.canActivate(clickedRow: -1))
+        #expect(!results.canActivate(clickedRow: 2))
+        #expect(!results.canActivate(clickedRow: 3))
+        #expect(results.selected?.title == rows[1].title && !results.selectionMoved)
+        results.move(.down)
+        #expect(!results.canActivate(clickedRow: 1))
+        #expect(results.canActivate(clickedRow: 3))
+        #expect(results.selected?.title == rows[3].title && results.selectionMoved)
+        results.replace(rows, preservingSelection: true)
+        #expect(results.selected?.title == rows[3].title)
 
-            #expect(results.height(of: 1) == LauncherResults.rowHeight)
-            #expect(results.height(of: 3) > LauncherResults.rowHeight)
-            #expect(results.height(of: 99) == LauncherResults.rowHeight)
+        #expect(results.tableView(table, heightOfRow: 1) == LauncherResults.rowHeight)
+        #expect(results.tableView(table, heightOfRow: 3) > LauncherResults.rowHeight)
+        #expect(results.tableView(table, heightOfRow: 99) == LauncherResults.rowHeight)
 
-            let cell = try #require(results.cell(in: results.table, row: 3) as? NSTableCellView)
-            #expect(cell.imageView?.image != nil)
-            let rendered = try #require(cell.textField?.attributedStringValue)
-            let detailStart = (rows[3].title as NSString).length + 1
-            #expect(rendered.attribute(.foregroundColor, at: detailStart, effectiveRange: nil) as? NSColor == .secondaryLabelColor)
-            #expect(rendered.attribute(.foregroundColor, at: detailStart + 5, effectiveRange: nil) as? NSColor == .systemOrange)
-            #expect(results.cell(in: results.table, row: 99) == nil)
-        }
+        let cell = try #require(results.tableView(table, viewFor: nil, row: 3) as? NSTableCellView)
+        #expect(cell.imageView?.image != nil)
+        let rendered = try #require(cell.textField?.attributedStringValue)
+        let detailStart = (rows[3].title as NSString).length + 1
+        #expect(rendered.attribute(.foregroundColor, at: detailStart, effectiveRange: nil) as? NSColor == .secondaryLabelColor)
+        #expect(rendered.attribute(.foregroundColor, at: detailStart + 5, effectiveRange: nil) as? NSColor == .systemOrange)
+        #expect(results.tableView(table, viewFor: nil, row: 99) == nil)
+        results.replace([.hint("empty")], preservingSelection: true)
+        #expect(results.selected == nil)
+        #expect(!results.canActivate(clickedRow: 0))
+        #expect(!results.canActivate(clickedRow: 3))
     }
 
     @MainActor @Test static func everyActionSuppliesAnIcon() throws {

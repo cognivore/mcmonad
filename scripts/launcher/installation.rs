@@ -41,24 +41,34 @@ impl Release {
     }
 }
 
+const LAUNCHER: &str = "MacOS/mcmonad-launcher";
+
 impl App {
     pub(super) fn launcher(&self) -> PathBuf {
-        self.contents.join("MacOS/mcmonad-launcher")
+        self.contents.join(LAUNCHER)
     }
 
     // Keep this guard through both launches. A failed installer can reverse a
     // swap before releasing its exclusive lock, leaving this generation live.
     pub(super) fn installed(&self) -> io::Result<(File, Release)> {
-        let lock = self.installation()?;
+        // Resolve once. An alias to MCMonad.app must lock the same directory
+        // that supplies the sibling and both installation receipts.
+        let contents = self.contents.canonicalize()?;
+        let apps = contents
+            .ancestors()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("Expected an application with a parent directory"))?;
+        let lock = File::open(apps)?;
+        lock.try_lock_shared()?;
         let (bundle, build) = match path_var("MCMONAD_CORE_APP") {
             Some(dev) => (dev.canonicalize()?, None),
             None => {
-                let sibling = self.contents.join("../../MCMonadCore.app").canonicalize()?;
-                let build = BuildId::pair(&self.contents, &sibling.join("Contents"))?;
+                let sibling = apps.join("MCMonadCore.app").canonicalize()?;
+                let build = BuildId::pair(&contents, &sibling.join("Contents"))?;
                 (sibling, build)
             }
         };
-        let launcher = image(&self.launcher())?;
+        let launcher = image(&contents.join(LAUNCHER))?;
         let core = image(&bundle.join(CORE_EXE))?;
         Ok((lock, Release { build, launcher, core, bundle }))
     }

@@ -85,19 +85,6 @@ struct App {
 }
 
 impl App {
-    // Activation swaps the pair in this directory and recompiles before
-    // releasing it. A relaunch waits until both halves agree again.
-    fn installation(&self) -> io::Result<File> {
-        let dir = self
-            .contents
-            .ancestors()
-            .nth(2)
-            .ok_or_else(|| io::Error::other("Expected an application with a parent directory"))?;
-        let handle = File::open(dir)?;
-        handle.try_lock_shared()?;
-        Ok(handle)
-    }
-
     // Hold a shared lock from reading the stamp through spawn. A custom
     // compiler makes the executable and stamp visible in two renames.
     fn configuration(&self, minimal: bool) -> io::Result<Configuration> {

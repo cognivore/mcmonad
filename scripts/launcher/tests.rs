@@ -158,16 +158,27 @@ fn first_compile_does_not_change_an_unlocked_launch() {
 #[test]
 fn launches_wait_for_a_complete_application_and_configuration() {
     let fixture = Fixture::new("publication");
-    let app = fixture.app();
+    let app = fixture.programs();
+    // An alias to the launcher must not let it read a pair in the middle
+    // of an activation in the directory that holds the real sibling.
+    let alias = Fixture::new("alias");
+    std::os::unix::fs::symlink(fixture.0.join("MCMonad.app"), alias.0.join("MCMonad.app")).unwrap();
+    let linked = alias.app();
     let dir = fixture.0.join(".config/mcmonad");
     fs::create_dir_all(&dir).unwrap();
     let update = File::open(&fixture.0).unwrap();
     update.try_lock().unwrap();
-    assert!(app.installation().is_err());
+    for (name, candidate) in [("direct", &app), ("aliased", &linked)] {
+        match candidate.installed() {
+            Ok(_) => panic!("The {name} launcher read a pair while activation held its writer lock"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "Unexpected {name} failure. {e}"),
+        }
+    }
     drop(update);
-    let installed = after_drop(|| app.installation());
-    assert!(File::open(&fixture.0).unwrap().try_lock().is_err());
-    drop(installed);
+    let (guard, pair) = after_drop(|| linked.installed());
+    assert_eq!(pair.bundle, fixture.0.join("MCMonadCore.app"));
+    assert!(matches!(File::open(&fixture.0).unwrap().try_lock(), Err(TryLockError::WouldBlock)));
+    drop(guard);
     let writer = append(&dir.join(".recompile.lock")).unwrap();
     writer.try_lock().unwrap();
     assert!(app.configuration(false).is_err());
@@ -475,7 +486,7 @@ fn startup_cannot_adopt_a_replacement_or_keep_an_exited_waiters_lock() {
     let until = Instant::now() + Duration::from_secs(5);
     let error = Core::Starting(guard).stop(Some(&mut sibling.0), &running, until).unwrap_err();
     assert!(error.to_string().contains("Refusing to signal the replacement"));
-    let guard = app.installation().unwrap();
+    let (guard, _) = app.installed().unwrap();
     let expired = Core::Starting(guard).stop(Some(&mut sibling.0), &running, Instant::now());
     assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
     let writer = File::open(&app.home).unwrap();

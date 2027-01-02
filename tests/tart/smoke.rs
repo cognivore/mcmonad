@@ -239,19 +239,18 @@ fn restart(guest: &Guest, which: &str, path: &str) -> Run<()> {
     Ok(())
 }
 
+fn log_count(guest: &Guest, path: &str, marker: &str) -> Run<u64> {
+    match guest.exec("Counting guest events", &["grep", "-Fc", marker, path]) {
+        Ok(raw) => raw.parse().map_err(|_| Failure::Setup("Expected a numeric guest event count.")),
+        Err(Failure::Tool(_, status)) if status.code() == Some(1) => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 // AX focus can follow a click even if the passive tap was never attached.
 // Check delivery to the brain as well as pass-through to the application.
 fn click_textedit(guest: &Guest) -> Run<()> {
-    let count = || -> Run<u64> {
-        match guest.exec(
-            "Counting click events in the guest brain",
-            &["grep", "-Fc", "EVENT: UserMouseDown", "/Users/admin/Library/Logs/mcmonad.log"],
-        ) {
-            Ok(raw) => raw.parse().map_err(|_| Failure::Setup("Expected a numeric click count.")),
-            Err(Failure::Tool(_, status)) if status.code() == Some(1) => Ok(0),
-            Err(error) => Err(error),
-        }
-    };
+    let count = || log_count(guest, "/Users/admin/Library/Logs/mcmonad.log", "EVENT: UserMouseDown");
     let before = count()?;
     guest.click(320, 540)?;
     wait("one mouse-down reaching the brain", 6, || {
@@ -375,18 +374,30 @@ fn launcher(guest: &Guest) -> Run<()> {
     guest.ui("key code 53")?;
     expect(guest, "the search sheet and launcher cancel independently", Some(Terminal), &[(Terminal, Full)])?;
 
-    // Stop at region selection. No image, capture grant or provider is needed.
+    // Give Terminal a settled AX focus after the sheet. No capture is taken.
+    guest.click(320, 540)?;
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    let focuses = || log_count(guest, "/Users/admin/Library/Logs/mcmonad-core.log", " src=cmdFocusSLPS ");
     guest.ui("key code 35 using option down")?;
     field("RUN", "")?;
     guest.ui(r#"keystroke "3 scr""#)?;
     field("RUN", "3 scr")?;
+    let before = focuses()?;
     guest.ui("key code 36")?;
     wait("the region picker", 8, || {
         let labels = guest.ui(&format!("value of every static text of window 1 of {core}"))?;
         Ok((!labels.contains("Drag a region")).then(|| "No region hint".into()))
     })?;
+    let picking = focuses()?;
     guest.ui("key code 53")?;
-    expect(guest, "Escape cancels region selection and restores focus", Some(Terminal), &[(Terminal, Full)])
+    expect(guest, "Escape cancels region selection and restores focus", Some(Terminal), &[(Terminal, Full)])?;
+    wait("focus to return only once and only after region selection", 4, || {
+        let after = focuses()?;
+        Ok((picking != before || after.checked_sub(before) != Some(1))
+            .then(|| format!("Focus counts {before} before selection, {picking} during, {after} after Escape")))
+    })?;
+    eprintln!("PASS region selection restores focus exactly once");
+    Ok(())
 }
 
 fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {

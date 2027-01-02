@@ -182,8 +182,10 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         beginVoice()
     }
 
-    private func hide() {
-        guard session != nil else { return }
+    /// Retire the search before ordering out its panel, which can re-enter
+    /// through windowDidResignKey. Only its owner may run the selected action.
+    private func dismiss(restoringFocus: Bool = false, then action: (Session) -> Void = { _ in }) {
+        guard let closed = session else { return }
         session = nil
         stopVoice()
         cancelApproval()
@@ -193,15 +195,8 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         searchField.stringValue = ""
         view.showResults()
         results.replace([])
-    }
-
-    /// Close the panel, optionally returning focus to the window it opened
-    /// over, then perform any follow-up action.
-    private func dismiss(restoringFocus: Bool = false, then action: () -> Void = {}) {
-        let target = restoringFocus ? session?.target : nil
-        hide()
-        if let target { WindowFocus.focus(target) }
-        action()
+        if restoringFocus, let target = closed.target { WindowFocus.focus(target) }
+        action(closed)
     }
 
     /// Step back out of a sub-page, or close restoring prior focus from browsing.
@@ -356,24 +351,23 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         switch item.action {
         case .whereIs(let query, let reindex): beginWhereIs(query, reindex: reindex)
         case .whatsUp(let reindex):            requestWhatsUp(force: reindex)
-        case .viewWorkspace(let tag):          dismiss { desktop.view(tag) }
-        case .setScreenRole(let uuid, let r):  dismiss { desktop.setScreenRole(uuid, r) }
+        case .viewWorkspace(let tag):          dismiss { _ in desktop.view(tag) }
+        case .setScreenRole(let uuid, let r):  dismiss { _ in desktop.setScreenRole(uuid, r) }
         case .later(let action, _):            activateLater(action)
-        case .startAwake(let length):          dismiss { desktop.awake?.start(length: length) }
-        case .stopAwake:                       dismiss { desktop.awake?.stop() }
-        case .launchApp(let app):              dismiss { AppIndex.launch(app) }
-        case .newWindow(let app):              openNewWindow(of: app)
+        case .startAwake(let length):          dismiss { _ in desktop.awake?.start(length: length) }
+        case .stopAwake:                       dismiss { _ in desktop.awake?.stop() }
+        case .launchApp(let app):              dismiss { _ in AppIndex.launch(app) }
+        case .newWindow(let app):              dismiss { openNewWindow(of: app, restoring: $0.target) }
         case .timer(let command):              activateTimer(command)
-        case .focusWindow(let wid, let pid):   dismiss { desktop.focus(wid, pid) }
+        case .focusWindow(let wid, let pid):   dismiss { _ in desktop.focus(wid, pid) }
         case .hint:                            break
+        case .screenshot(.interactive):
+            dismiss(restoringFocus: true) { _ in ScreenshotCommand.interactive.run() }
         case .screenshot(let command):
-            // Restore the previous window before capturing, as on Escape.
-            let target = session?.target
-            dismiss(restoringFocus: true) {
-                if case .delayed = command {
-                    screenshotPicker.select(restoring: target) { command.run(region: $0) }
-                } else {
-                    command.run()
+            dismiss { closed in
+                screenshotPicker.select { [target = closed.target] region in
+                    if let target { WindowFocus.focus(target) }
+                    if let region { command.run(region: region) }
                 }
             }
         }
@@ -381,9 +375,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     /// Another window of `app`, or its first one when it is not running.
     /// When it cannot be had, say so and give the focus back.
-    private func openNewWindow(of app: AppIndex.AppEntry) {
-        let target = session?.target
-        dismiss()
+    private func openNewWindow(of app: AppIndex.AppEntry, restoring target: WindowTarget?) {
         guard let pid = NewWindowOpener.process(of: app) else { return AppIndex.launch(app) }
         Task { @MainActor [notice] in
             let outcome = await Task.detached { NewWindowOpener.open(pid: pid) }.value
@@ -404,7 +396,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             enter(.timerPrompt, query: "")
             beginVoice()
         case .start(let countdown):
-            dismiss { desktop.startTimer(countdown.seconds, countdown.label) }
+            dismiss { _ in desktop.startTimer(countdown.seconds, countdown.label) }
         }
     }
 
@@ -414,20 +406,18 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         switch action {
         case .save(let words):
             // The note is about the window the launcher opened over: go back to it.
-            let source = session?.source
-            dismiss(restoringFocus: true) { later.save(words: words, source: source) }
+            dismiss(restoringFocus: true) { later.save(words: words, source: $0.source) }
         case .browse:                 show(mode: .later)
-        case .openView:               dismiss { later.openView() }
+        case .openView:               dismiss { _ in later.openView() }
         case .open(let id):
             let query = state == .browsing && mode == .later ? searchField.stringValue : ""
             mode = .later
             enter(.laterBead(id, returnQuery: query), query: "")
             view.window.makeFirstResponder(searchField)
-        case .start(let id):          dismiss { later.start(id) }
+        case .start(let id):          dismiss { _ in later.start(id) }
         case .copyPrompt(let id):
-            later.copyPrompt(id)
-            dismiss(restoringFocus: true)
-        case .openScreenshot(let id): dismiss { later.openScreenshot(id) }
+            dismiss(restoringFocus: true) { _ in later.copyPrompt(id) }
+        case .openScreenshot(let id): dismiss { _ in later.openScreenshot(id) }
         case .change(let change, let id):
             later.change(change, id)
             if case .laterBead = state { cancel() }
@@ -447,9 +437,8 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: view.window) { [weak self, weak alert] response in
             guard let self, let alert else { return }
-            let choice = self.approval.resolve(alert, confirmed: response == .alertFirstButtonReturn)
-            guard choice != .stale, self.isOpen else { return }
-            guard case .send(let search) = choice else { return }
+            guard case .send(let search) = self.approval.resolve(alert, confirmed: response == .alertFirstButtonReturn),
+                  self.isOpen else { return }
             if search.reindex { self.reindexThen(.whereIs(search)) }
             else { self.askWhereIs(search) }
         }
@@ -704,6 +693,6 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     package func windowDidResignKey(_ notification: Notification) {
         // System permission prompts and live dictation can transiently take focus.
         if permission.isWaiting || voice.isListening || approval.isOpen { return }
-        hide()
+        dismiss()
     }
 }

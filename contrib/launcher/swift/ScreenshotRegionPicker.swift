@@ -1,7 +1,5 @@
-import MCWindowServer
 import MCNotice
 import AppKit
-import MCWindowModel
 
 /// Select a rectangle without taking an image, so the countdown can start
 /// after selection. Actual capture and timing are left to screencapture.
@@ -10,18 +8,16 @@ final class ScreenshotRegionPicker: NSObject, PanelInput {
     private var panel: KeyablePanel?
     private var start: NSPoint?
     private let shade = CAShapeLayer()
-    private var completion: ((CGRect) -> Void)?
-    private var restoreTarget: WindowTarget?
+    private var completion: ((CGRect?) -> Void)?
     private var desktopTop: CGFloat = 0
 
-    func select(restoring target: WindowTarget?,
-                completion: @escaping (CGRect) -> Void) {
+    /// Return the chosen region, or nil when cancelled, after closing the picker.
+    func select(_ completion: @escaping (CGRect?) -> Void) {
         dismiss()
         let screens = NSScreen.screens
-        guard let primary = screens.first else { return }
+        guard let primary = screens.first else { return completion(nil) }
         desktopTop = primary.frame.maxY
         let desktop = screens.reduce(CGRect.null) { $0.union($1.frame) }
-        restoreTarget = target
         self.completion = completion
 
         let panel = KeyablePanel(contentRect: desktop,
@@ -79,10 +75,7 @@ final class ScreenshotRegionPicker: NSObject, PanelInput {
             self.start = nil
             guard !rect.isEmpty else { return true }
             let global = rect.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)
-            let region = ScreenshotCommand.captureRegion(global, desktopTop: desktopTop)
-            let selected = completion
-            dismiss()
-            selected?(region)
+            dismiss(ScreenshotCommand.captureRegion(global, desktopTop: desktopTop))
         }
         return true
     }
@@ -98,16 +91,15 @@ final class ScreenshotRegionPicker: NSObject, PanelInput {
         CATransaction.commit()
     }
 
-    private func dismiss() {
-        if panel != nil { NSCursor.pop() }
-        panel?.orderOut(nil)
-        panel = nil
-        shade.removeFromSuperlayer()
-        start = nil
+    private func dismiss(_ region: CGRect? = nil) {
+        guard let panel else { return }
+        let finish = completion
+        self.panel = nil
         completion = nil
-        if let target = restoreTarget {
-            WindowFocus.focus(target)
-        }
-        restoreTarget = nil
+        start = nil
+        NSCursor.pop()
+        panel.orderOut(nil)
+        shade.removeFromSuperlayer()
+        finish?(region)
     }
 }

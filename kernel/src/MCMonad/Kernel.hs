@@ -12,9 +12,10 @@ module MCMonad.Kernel
     ) where
 
 import Control.Monad (mfilter)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as S
 import Data.Word (Word32)
@@ -105,19 +106,17 @@ transition edit old = do
     hidden = S.fromList (hiddenWindows (sticky old) (desktop old))
     edited = edit (desktop old)
     ws = followSticky (sticky old) (desktop old) edited
-    screens = W.screens ws
     kept = retain ws (pending old) (native old)
-    homes = M.fromList [ (w, W.screenDetail s) | s <- screens, w <- members (W.workspace s) ]
-    -- The workspace owns the destination display. The app still owns
-    -- the size and its offset from that display's origin.
-    placements =
-        [ (w, nativeFrameOn ws (screenRect (W.screenDetail screen)) r)
-        | screen <- screens, w <- members (W.workspace screen)
-        , M.member w (W.floating ws), Just r <- [M.lookup w kept] ]
-    floating =
-        [ (w, absoluteFrame home rect)
-        | (w, rect) <- M.toList (W.floating ws)
-        , M.notMember w kept, Just home <- [M.lookup w homes] ]
+    -- Preserve wire order: ordinary floats by identity, native ones
+    -- by screen and stack. Both derive their home from the workspace.
+    visibleFloats =
+        [ (w, W.screenDetail screen, rect, M.lookup w kept)
+        | screen <- W.screens ws, w <- members (W.workspace screen)
+        , Just rect <- [M.lookup w (W.floating ws)] ]
+    placements = [ (w, nativeFrameOn ws (screenRect home) r)
+                 | (w, home, _, Just r) <- visibleFloats ]
+    floating = sortOn fst [ (w, absoluteFrame home rect)
+                          | (w, home, rect, Nothing) <- visibleFloats ]
     checkScreen s
         | validScreen (screenRect (W.screenDetail s)) = Right ()
         | otherwise = Left (InvalidScreen (W.screen s))
@@ -212,7 +211,8 @@ projectWithMoves :: Applicative f
     => Set WindowRef -> Maybe Frame
     -> (Workspace l -> Rectangle -> f (Maybe (LayoutResult l)))
     -> Transition l -> f (Plan l)
-projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.screens ws)
+projectWithMoves inFlight retry arrange change =
+    finish <$> render (W.current ws) <*> traverse render (W.visible ws)
   where
     ws = proposed change
     prior = previous change
@@ -227,18 +227,21 @@ projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.s
     switched = W.currentTag ws /= W.currentTag old
     screenChanged = W.screen (W.current ws) /= W.screen (W.current old)
 
+    -- Give the layout only the tiles. Put its update back on the
+    -- original screen, including the floats, without visiting hidden layouts.
     render screen = case W.stack wsp >>= W.filter (`M.notMember` floating) of
-        Nothing -> pure ([], Nothing, Nothing)
+        Nothing -> pure (screen, [], Nothing)
         Just tiled -> decide tiled <$> arrange (wsp { W.stack = Just tiled }) area
       where
         wsp = W.workspace screen
         area = screenRect (W.screenDetail screen)
         decide tiled reply = case checkTiles tiled reply of
-            Left fault -> ([(W.focus tiled, area)], Nothing, Just (W.screen screen, fault))
-            Right (rects, update) -> (rects, (W.tag wsp,) <$> update, Nothing)
+            Left fault -> (screen, [(W.focus tiled, area)], Just (W.screen screen, fault))
+            Right (rects, update) -> (maybe screen withLayout update, rects, Nothing)
+        withLayout layout = screen { W.workspace = wsp { W.layout = layout } }
 
-    finish responses = Plan
-        { result = if M.null updates then ws else W.mapWorkspace updateLayout ws
+    finish here@(current, _, _) rest = Plan
+        { result = ws { W.current = current, W.visible = [s | (s, _, _) <- rest] }
         , frames = Frames (placed ++ restored)
         , positions = known
         , moving = outstanding
@@ -250,12 +253,11 @@ projectWithMoves inFlight retry arrange change = finish <$> traverse render (W.s
                    then center <$> (newFocus >>= (`M.lookup` known)) else Nothing
         , visible = shown
         , settling = S.union nowMembers (S.fromList hidden)
-        , rejected = mapMaybe (\(_, _, issue) -> issue) responses
+        , rejected = [issue | (_, _, Just issue) <- responses]
         }
       where
-        updates = M.fromList (mapMaybe (\(_, update, _) -> update) responses)
-        updateLayout wsp = wsp { W.layout = M.findWithDefault (W.layout wsp) (W.tag wsp) updates }
-        placed = concat [ xs | (xs, _, _) <- responses ] ++ floats change
+        responses = here : rest
+        placed = concat [xs | (_, xs, _) <- responses] ++ floats change
         known = M.fromList placed
         translated (w,r) = M.lookup w (native prior) /= Just r
         outstanding = M.fromList

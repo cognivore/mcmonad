@@ -196,6 +196,8 @@ layouts = do
                 (K.assignments (K.frames plan))
             expect (checkResult "per-screen state")
                 [("A",if legal then 1 else 0),("B",2),("C",0)] versions
+            expect (checkResult "layout updates preserve whole stacks, including floats")
+                (W.mapLayout (const ()) multi) (W.mapLayout (const ()) (K.result plan))
             expect (checkResult "fault locality") [S 0 | not legal] (map fst (K.rejected plan))
             let omitted = [w | w <- [a,b], w `notElem` map fst expected]
             expect (checkResult "omissions") ([e | not (null omitted)] ++ omitted) (K.park plan)
@@ -294,6 +296,19 @@ policies = do
     expect "Repair only the current target" [(c,translated)] (nativeWrites (retry (Just (c,translated))))
     expect "Acknowledged move ignores a late retry" []
         (nativeWrites (runIdentity (K.projectWithMoves S.empty (Just (c,translated)) draw again)))
+    -- B now comes first, with one ordinary and one native float per
+    -- screen. The hidden native must retain its geometry without a write.
+    let both = (W.view "B" (W.shiftWin "B" b multi))
+            { W.floating = M.fromList [(w,relative) | w <- [a,b,c,d,e]] }
+        allFloats = snapshot { K.desktop = both, K.mapped = S.empty
+                             , K.native = M.fromList [(w,native) | w <- [c,d,e]] }
+    floats <- accept "Two screens of floats" (K.transition id allFloats)
+    let (visits, ordered) = K.project (\ws _ -> ([W.tag ws], Nothing)) floats
+    expect "No tiled layout on either screen" [] visits
+    expect "Ordinary floats by identity, native floats by screen"
+        [(a,floating), (b,Rectangle (-710) 150 400 300), (d,translated), (c,native)]
+        (K.assignments (K.frames ordered))
+    expect "Hidden native geometry survives" (Just native) (M.lookup e (K.retainedNative floats))
     let roles = M.fromList [(S 0,A.Primary),(S 1,A.Secondary)]
         rules = [A.Pin A.Secondary ["B","C"]]
         focusHidden = A.focusByRole rules roles M.empty ["A","B","C"] e

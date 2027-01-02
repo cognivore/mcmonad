@@ -229,9 +229,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         if page.started != nil {
             results.replace([])
             view.beginTranscript()
-            askTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.askTick() }
-            }
+            askTicker = Timer.repeating(for: self) { $0.askTick() }
         } else {
             view.showResults()
             applyFilter(searchField.stringValue, preservingSelection: page == .summaries)

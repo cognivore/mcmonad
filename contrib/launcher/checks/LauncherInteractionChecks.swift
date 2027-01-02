@@ -172,6 +172,20 @@ enum LauncherInteractionChecks {
         #expect(LauncherRow.hint("h").icon == .symbol("info.circle"))
     }
 
+    @MainActor @Test static func uiTimerStopsWhenItsOwnerGoesAway() throws {
+        var owner: Receiver? = Receiver()
+        weak var weakOwner: Receiver?
+        weakOwner = owner
+        let tick = Timer.repeating(for: try #require(owner), every: 60) { $0.seen.append(1) }
+        defer { tick.invalidate() }
+        tick.fire()
+        #expect(tick.isValid && owner?.seen == [1])
+        owner = nil
+        #expect(weakOwner == nil)
+        tick.fire()
+        #expect(!tick.isValid)
+    }
+
     @MainActor @Test static func onlyTheReceivingPanelSeesAKey() throws {
         _ = NSApplication.shared
         let first = LauncherPanel(results: LauncherResults()).window

@@ -122,9 +122,7 @@ package final class TimerController: NSObject, NSMenuDelegate {
             return
         }
         if tick == nil {
-            tick = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.onTick() }
-            }
+            tick = Timer.repeating(for: self) { $0.onTick() }
         }
         let remaining = max(0, soonest.fireAt - Date().timeIntervalSince1970)
         var title = "⏱ " + Self.format(remaining)
@@ -259,8 +257,10 @@ package final class TimerController: NSObject, NSMenuDelegate {
         return seconds
     }
 
-    @objc private func respond(_ sender: NSButton) {
-        guard sender.isEnabled, let index = reminders.firstIndex(where: { $0.panel === sender.window }),
+    @objc private func respond(_ control: Any?) {
+        guard let sender = control as? NSButton, sender.isEnabled,
+              sender.target === self, sender.action == #selector(respond(_:)),
+              let index = reminders.firstIndex(where: { $0.panel === sender.window }),
               let choice = reminders[index].actions.first(where: { $0.button === sender }),
               !choice.events.isEmpty else { return }
         reminders.remove(at: index).panel.orderOut(nil)

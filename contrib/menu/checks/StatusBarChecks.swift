@@ -111,6 +111,16 @@ enum StatusBarChecks {
             let selector = try #require(row.action)
             _ = handler.perform(selector, with: row)
         }
+        let childHandler = try #require(child.target as? NSObject)
+        let childAction = try #require(child.action)
+        rows[7].isEnabled = false
+        _ = childHandler.perform(childAction, with: child)
+        #expect(source.focused == [.max, .max])
+        rows[7].isEnabled = true
+        child.action = nil
+        _ = childHandler.perform(childAction, with: child)
+        child.action = childAction
+        #expect(source.focused == [.max, .max])
         let focus = try #require(rows[8].action)
         let handler = try #require(rows[8].target as? NSObject)
         _ = handler.perform(focus, with: rows[7])

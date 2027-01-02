@@ -1,5 +1,19 @@
 import AppKit
 
+extension Timer {
+    /// UI timers run on the main run loop. Stop when the controller goes away,
+    /// even if its last window closed between two ticks.
+    @MainActor
+    package static func repeating<Owner: AnyObject & Sendable>(
+        for owner: Owner, every seconds: TimeInterval = 1, _ tick: @escaping @MainActor (Owner) -> Void
+    ) -> Timer {
+        scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak owner] timer in
+            guard let owner else { timer.invalidate(); return }
+            MainActor.assumeIsolated { tick(owner) }
+        }
+    }
+}
+
 /// Owns a variable-length `NSStatusItem` paired with a delegate-driven `NSMenu`.
 @MainActor
 package final class StatusBarSlot {
@@ -45,14 +59,14 @@ private final class MenuAction: NSObject {
     private let run: () -> Void
 
     init(_ row: NSMenuItem, run: @escaping () -> Void) {
-        root = row.menu?.menuRoot
+        root = row.enabledRoot
         self.row = row
         self.run = run
     }
 
     @objc func selectRow(_ sender: Any?) {
-        guard let row, let root, row.menu?.menuRoot === root,
-              row.isEnabled, sender as? NSMenuItem === row,
+        guard let row, let root, row.enabledRoot === root,
+              sender as? NSMenuItem === row, row.action == #selector(selectRow(_:)),
               row.target === self, row.representedObject as? MenuAction === self else { return }
         run()
     }
@@ -60,8 +74,15 @@ private final class MenuAction: NSObject {
 
 @MainActor
 extension NSMenuItem {
+    fileprivate var enabledRoot: NSMenu? {
+        guard isEnabled else { return nil }
+        if let parent { return parent.enabledRoot }
+        return menu
+    }
+
     package func addSubmenu() -> NSMenu {
         let sub = NSMenu()
+        sub.autoenablesItems = false
         submenu = sub
         return sub
     }
@@ -69,9 +90,6 @@ extension NSMenuItem {
 
 @MainActor
 extension NSMenu {
-    // Removed submenus may still hold their own rows.
-    fileprivate var menuRoot: NSMenu { supermenu?.menuRoot ?? self }
-
     @discardableResult
     package func addNote(_ title: String) -> NSMenuItem {
         let item = addItem(withTitle: title, action: nil, keyEquivalent: "")

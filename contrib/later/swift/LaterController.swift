@@ -67,10 +67,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
     package func startMonitoring() {
         guard isOn, tick == nil else { return }
         statusBar = StatusBarSlot(delegate: self)
-        tick = Timer.scheduledTimer(withTimeInterval: Self.refreshEvery, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            MainActor.assumeIsolated { self.refresh() }
-        }
+        tick = Timer.repeating(for: self, every: Self.refreshEvery) { $0.refresh() }
         refresh()
     }
 

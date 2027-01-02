@@ -85,6 +85,16 @@ struct TimerChecks {
         old[2].isEnabled = true
         try invoke(old[2])
         #expect(events.isEmpty)
+        let dismiss = try #require(fresh[3].action)
+        _ = controller.perform(dismiss, with: nil)
+        _ = controller.perform(dismiss, with: NSMenuItem())
+        fresh[3].target = nil
+        _ = controller.perform(dismiss, with: fresh[3])
+        fresh[3].target = controller
+        fresh[3].action = nil
+        _ = controller.perform(dismiss, with: fresh[3])
+        fresh[3].action = dismiss
+        #expect(events.isEmpty)
         try invoke(fresh[2])
         try invoke(fresh[3])
         try invoke(old[0])

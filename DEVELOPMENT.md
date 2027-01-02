@@ -104,6 +104,21 @@ actual frame, focus and parking. Omit `--ghostty` to use only built-in
 Mac applications. Both commands verify that launchd, the Swift core and
 the Haskell program have moved to the installed files.
 
+To test the Home Manager activation helper, use two signed desktop
+pairs with build identifiers. Build the helper from this checkout.
+
+```console
+nix develop -c rustc --edition=2021 -Dwarnings -O scripts/install/main.rs -o result-activation
+nix develop -c rust-script tests/tart/smoke.rs new/Applications --upgrade-from old/Applications --home-manager ./result-activation
+```
+
+The guest installs under `~/Applications`. It rejects a bad configuration
+and checks that all three processes still map the old executables. It then
+restores the bundled configuration, upgrades, and activates again. Only
+the upgrade should start new processes. This tests the helper and live
+handoff in a clean guest. It leaves the host’s configuration, signing keys
+and Home Manager generation alone.
+
 ## Vendored and upstream inputs
 
 Edit `contrib/<feature>` here. [The root flake](flake.nix) uses those

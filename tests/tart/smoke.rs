@@ -9,6 +9,8 @@
 //! with the desktop bundle, including native fullscreen, shared PIDs and
 //! a configured hotkey reload after both a bad and a corrected edit.
 //! Add --upgrade-from old/Applications to test a Finder replacement.
+//! With --home-manager TOOL, run the activation helper on both pairs
+//! under the disposable guest home, including a rejected configuration.
 //! Pass a trusted McMonad.pkg as the first argument to upgrade through
 //! macOS Installer in the guest instead. Supply two builds of the same
 //! profile with different Swift executables. Only the old build gets
@@ -31,13 +33,13 @@ use std::io::{self, IsTerminal, Read};
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 
-const CORE: &str = "/Applications/MCMonadCore[.]app/Contents/MacOS/mcmonad-core";
-const BRAIN: &str = "/Applications/MCMonad[.]app/Contents/MacOS/mcmonad";
+const CORE: &str = "MCMonadCore.app/Contents/MacOS/mcmonad-core";
+const BRAIN: &str = "MCMonad.app/Contents/MacOS/mcmonad";
 
 fn accessibility(guest: &Guest, password: Option<&[u8]>) -> Run<()> {
     guest.exec(
         "Launching the unapproved core",
-        &["open", "--stderr", "/tmp/mcmonad-first.log", "/Applications/MCMonadCore.app"],
+        &["open", "--stderr", "/tmp/mcmonad-first.log", &guest.path("MCMonadCore.app")],
     )?;
     wait("refusal without Accessibility", 25, || {
         guest.exec(
@@ -75,9 +77,11 @@ fn accessibility(guest: &Guest, password: Option<&[u8]>) -> Run<()> {
     wait("the MCMonadCore Accessibility grant", if password.is_some() { 15 } else { 180 }, || {
         Ok((value()? != "1").then(|| "unchecked".into()))
     })?;
-    guest.ui_step("Closing the verified Accessibility pane",
-        r#"tell process "System Settings" to click button 1 of window "Accessibility""#)?;
-    guest.exec("Closing the first-launch alert", &["pkill", "-TERM", "-x", "-f", CORE])?;
+    guest.ui_step(
+        "Closing the verified Accessibility pane",
+        r#"tell process "System Settings" to click button 1 of window "Accessibility""#,
+    )?;
+    guest.exec("Closing the first-launch alert", &["pkill", "-TERM", "-x", "-f", &guest.pattern(CORE)])?;
     Ok(())
 }
 
@@ -133,7 +137,7 @@ enum Action {
 }
 use Action::*;
 
-impl Guest {
+impl Guest<'_> {
     fn press(&self, action: Action) -> Run<()> {
         self.ui(match action {
             LaunchTerminal => "key code 36 using {option down, shift down}",
@@ -197,8 +201,12 @@ fn login_job(guest: &Guest) -> Run<String> {
 }
 
 fn app_pid(guest: &Guest, path: &str) -> Run<NonZeroU32> {
+    process_id(guest, &guest.pattern(path))
+}
+
+fn process_id(guest: &Guest, pattern: &str) -> Run<NonZeroU32> {
     guest
-        .exec("Identifying the bundled process", &["pgrep", "-x", "-f", path])?
+        .exec("Identifying the guest process", &["pgrep", "-x", "-f", pattern])?
         .parse()
         .map_err(|_| Failure::Setup("Expected exactly one app process."))
 }
@@ -225,7 +233,7 @@ fn restart(guest: &Guest, which: &str, path: &str) -> Run<()> {
     eprintln!("Restarting {which}");
     let started = handshakes(guest)?;
     let old = app_pid(guest, path)?;
-    guest.exec("Stopping one bundled process", &["pkill", "-TERM", "-x", "-f", path])?;
+    guest.exec("Stopping one bundled process", &["pkill", "-TERM", "-x", "-f", &guest.pattern(path)])?;
     wait("the launcher to replace the stopped process", 20, || {
         Ok((app_pid(guest, path)? == old).then(|| "the old PID".into()))
     })?;
@@ -400,17 +408,24 @@ fn launcher(guest: &Guest) -> Run<()> {
     Ok(())
 }
 
-fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool) -> Run<()> {
+fn desktop(guest: &Guest, mode: Mode, ghostty: bool) -> Run<()> {
     let (left, right) = if mode == Mode::Minimal { (Master, Stack) } else { (Left, Wide) };
     // Restrict the opt-in to this launch. Running the supervisor directly
     // keeps it on brain restarts without changing the guest's launchd domain.
+    let app = guest.path("MCMonad.app");
     let launch: &[&str] = if mode == Mode::Compatibility {
         &[
-            "open", "--env", "MCMONAD_WORKSPACE_CONTROL=1", "--env", "MCMONAD_DEBUG=1",
-            "/Applications/MCMonad.app", "--args", "--daemon",
+            "open",
+            "--env",
+            "MCMONAD_WORKSPACE_CONTROL=1",
+            "--env",
+            "MCMONAD_DEBUG=1",
+            &app,
+            "--args",
+            "--daemon",
         ]
     } else {
-        &["open", "/Applications/MCMonad.app"]
+        &["open", &app]
     };
     if mode == Mode::Minimal {
         stale_login(guest)?;
@@ -426,7 +441,7 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
         eprintln!("PASS Finder starts the launchd job even with a stale plist");
         check_minimal(guest)?;
     }
-    if let Some(target) = upgrade_to {
+    if let Some(target) = guest.upgrade {
         upgrade::exercise(guest, target)?;
         if mode == Mode::Minimal {
             check_minimal(guest)?;
@@ -458,7 +473,7 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
     guest.exec("Opening TextEdit", &["open", "-a", "TextEdit", "/tmp/mcmonad-note.txt"])?;
     let first = [(TextEdit, left), (Terminal, right)];
     expect(guest, "TextEdit tiles beside Terminal", Some(TextEdit), &first)?;
-    if upgrade_to.is_some() {
+    if guest.upgrade.is_some() {
         eprintln!("PASS the upgraded pair tiles a fresh app with the original Accessibility grant");
     }
     guest.press(FocusNext)?;
@@ -520,16 +535,18 @@ fn desktop(guest: &Guest, mode: Mode, upgrade_to: Option<Upgrade>, ghostty: bool
 struct Options {
     initial: String,
     upgrade_to: Option<String>,
+    activation: Option<String>,
     mode: Mode,
     headless: bool,
     ghostty: bool,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
-    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications] [--ghostty] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
+    let usage = "Usage: rust-script tests/tart/smoke.rs (Applications | McMonad.pkg) [--minimal | --compatibility] [--upgrade-from OLD/Applications [--home-manager TOOL]] [--ghostty] [--guest-password-stdin]. Packages require --upgrade-from. Upgrades exclude --compatibility.";
     let path = |arg: &String| !arg.is_empty() && !arg.starts_with("--");
     let apps = args.next().filter(path).ok_or(Failure::Setup(usage))?;
     let mut upgrade_from = None;
+    let mut activation = None;
     let mut mode = Mode::Desktop;
     let mut headless = false;
     let mut ghostty = false;
@@ -542,10 +559,18 @@ fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
             "--upgrade-from" if mode != Mode::Compatibility && upgrade_from.is_none() => {
                 upgrade_from = Some(args.next().filter(path).ok_or(Failure::Setup(usage))?);
             }
+            "--home-manager" if activation.is_none() => {
+                activation = Some(args.next().filter(path).ok_or(Failure::Setup(usage))?);
+            }
             "--ghostty" if !ghostty => ghostty = true,
             "--guest-password-stdin" if !headless && !io::stdin().is_terminal() => headless = true,
             _ => return Err(Failure::Setup(usage)),
         }
+    }
+    if activation.is_some() && (mode != Mode::Desktop || upgrade_from.is_none() || apps.ends_with(".pkg")) {
+        return Err(Failure::Setup(
+            "Home activation needs two desktop Applications directories and --upgrade-from.",
+        ));
     }
     let (initial, upgrade_to) = match upgrade_from {
         Some(old) => (old, Some(apps)),
@@ -555,7 +580,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Run<Options> {
     if ghostty && mode != Mode::Desktop {
         return Err(Failure::Setup("The Ghostty shortcut check needs the standard desktop configuration."));
     }
-    Ok(Options { initial, upgrade_to, mode, headless, ghostty })
+    Ok(Options { initial, upgrade_to, activation, mode, headless, ghostty })
 }
 
 #[test]
@@ -569,6 +594,16 @@ fn upgrade_grants_only_the_old_pair_and_requires_a_finder_launch() {
     assert_eq!(upgrade.mode, Mode::Desktop);
     let package = "next release/McMonad Preview.pkg";
     assert_eq!(parse(&[package, "--upgrade-from", old]).unwrap().upgrade_to.as_deref(), Some(package));
+    let tool = "tools/activation helper";
+    let home = parse(&[new, "--home-manager", tool, "--upgrade-from", old]).unwrap();
+    assert_eq!(home.activation.as_deref(), Some(tool));
+    assert_eq!(home.initial, old);
+    assert_eq!(home.upgrade_to.as_deref(), Some(new));
+    assert!(parse(&[new, "--home-manager", tool]).is_err());
+    assert!(parse(&[new, "--home-manager", tool, "--upgrade-from", old, "--minimal"]).is_err());
+    assert!(parse(&[new, "--upgrade-from", old, "--home-manager"]).is_err());
+    assert!(parse(&[new, "--upgrade-from", old, "--home-manager", tool, "--home-manager", tool]).is_err());
+    assert!(parse(&[package, "--home-manager", tool, "--upgrade-from", old]).is_err());
     assert!(parse(&[package]).is_err());
     assert!(parse(&[package, "--ghostty", "--upgrade-from", old]).unwrap().ghostty);
     assert!(parse(&[new, "--ghostty", "--minimal"]).is_err());
@@ -584,8 +619,9 @@ fn upgrade_grants_only_the_old_pair_and_requires_a_finder_launch() {
 }
 
 fn run() -> Run<()> {
-    let Options { initial, upgrade_to, mode, headless, ghostty } = options(std::env::args().skip(1))?;
-    let upgrade_to = upgrade_to.as_deref().map(Upgrade::read).transpose()?;
+    let Options { initial, upgrade_to, activation, mode, headless, ghostty } =
+        options(std::env::args().skip(1))?;
+    let upgrade_to = upgrade_to.as_deref().map(|s| Upgrade::read(s, activation.as_deref())).transpose()?;
     let mut password = if headless {
         let mut bytes = Vec::new();
         io::stdin().take(258).read_to_end(&mut bytes).map_err(|e| Failure::Io("Reading fixture input", e))?;
@@ -605,13 +641,13 @@ fn run() -> Run<()> {
     } else {
         None
     };
-    with_clone(&initial, password.is_none(), |guest| {
+    with_clone(&initial, upgrade_to, password.is_none(), |guest| {
         let grant = accessibility(guest, password.as_deref());
         if let Some(mut bytes) = password.take() {
             bytes.fill(0);
         }
         grant?;
-        desktop(guest, mode, upgrade_to, ghostty)
+        desktop(guest, mode, ghostty)
     })
 }
 

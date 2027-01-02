@@ -1,4 +1,4 @@
-//! Replace a live Finder installation without stopping it or touching the
+//! Replace live apps without stopping it or touching the
 //! Accessibility pane again. A process can keep its argv after a rename.
 
 use crate::guest::{wait, Failure, Guest, Run, Upgrade};
@@ -30,13 +30,24 @@ impl Processes {
         // Match the mapped executable by file identity. A stale process
         // with the same path in its command line cannot satisfy this.
         for (pid, file) in [
-            (active.supervisor, "/Applications/MCMonad.app/Contents/MacOS/mcmonad-launcher"),
-            (active.core, "/Applications/MCMonadCore.app/Contents/MacOS/mcmonad-core"),
-            (active.brain, "/Applications/MCMonad.app/Contents/MacOS/mcmonad"),
+            (active.supervisor, "MCMonad.app/Contents/MacOS/mcmonad-launcher"),
+            (active.core, CORE),
+            (active.brain, BRAIN),
         ] {
             guest.exec(
                 "Checking the process maps the installed executable",
-                &["/usr/sbin/lsof", "-nP", "-a", "-p", &pid.to_string(), "-d", "txt", "-t", "--", file],
+                &[
+                    "/usr/sbin/lsof",
+                    "-nP",
+                    "-a",
+                    "-p",
+                    &pid.to_string(),
+                    "-d",
+                    "txt",
+                    "-t",
+                    "--",
+                    &guest.path(file),
+                ],
             )?;
         }
         Ok(active)
@@ -57,11 +68,11 @@ impl Processes {
 
     fn survived_reopen(self, current: Self, before: u32, after: u32) -> Run<()> {
         if current != self {
-            return Err(Failure::Setup("Reopening McMonad replaced the upgraded supervisor, core or brain."));
+            return Err(Failure::Setup("Reactivating or reopening McMonad replaced a running process."));
         }
         if after.checked_sub(before) != Some(1) {
             return Err(Failure::Setup(
-                "The upgrade and Finder reopen must complete exactly one new handshake.",
+                "An upgrade must add exactly one handshake, even after reactivation or reopen.",
             ));
         }
         Ok(())
@@ -102,15 +113,30 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
     // Reopening the app is the migration path for those versions only.
     let watches = match guest.exec(
         "Checking whether the old launcher supports live upgrades",
-        &["test", "-f", "/Applications/MCMonad.app/Contents/Resources/mcmonad-build"],
+        &["test", "-f", &guest.path("MCMonad.app/Contents/Resources/mcmonad-build")],
     ) {
         Ok(_) => true,
         Err(Failure::Tool(_, status)) if status.code() == Some(1) => false,
         Err(e) => return Err(e),
     };
+    if let Upgrade::Home { tool, .. } = upgrade {
+        let config = "/Users/admin/.config/mcmonad/mcmonad.hs";
+        guest.exec("Checking the edit belongs to this test", &["test", "!", "-e", config])?;
+        guest.configuration("main = syntheticActivationFailure\n")?;
+        guest.activate(tool, "/tmp/mcmonad-new", 1)?;
+        guest.exec(
+            "Verifying the expected GHC error",
+            &["grep", "-q", "syntheticActivationFailure", "/Users/admin/.config/mcmonad/recompile.log"],
+        )?;
+        if Processes::installed(guest)? != old || handshakes(guest)? != started {
+            return Err(Failure::Setup("A rejected activation displaced running guest processes."));
+        }
+        eprintln!("PASS failed activation restored the mapped pair without restarting");
+        guest.exec("Retiring the disposable invalid edit", &["mv", config, "/tmp/mcmonad-invalid.hs"])?;
+    }
     guest.replace_pair(upgrade)?;
     if !watches {
-        guest.exec("Reopening the replacement through Finder", &["open", "/Applications/MCMonad.app"])?;
+        guest.exec("Reopening the replacement through Finder", &["open", &guest.path("MCMonad.app")])?;
     }
     wait("the upgraded pair to connect with the original Accessibility grant", 30, || {
         if guest.ui(r#"exists window "Accessibility Access" of process "universalAccessAuthWarn""#)? == "true"
@@ -126,6 +152,11 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
     })?;
     let upgraded = Processes::installed(guest)?;
     upgraded.replaced(old)?;
+    if let Upgrade::Home { tool, .. } = upgrade {
+        guest.activate(tool, "/tmp/mcmonad-new", 0)?;
+        upgraded.survived_reopen(Processes::installed(guest)?, started, handshakes(guest)?)?;
+        eprintln!("PASS unchanged activation kept all three mapped executables, PIDs and handshake count");
+    }
     if watches {
         // Only reopen after the automatic handoff has succeeded. Force a
         // fresh Finder entry point and wait for it to finish any bootout.
@@ -133,7 +164,7 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
         let log = "/tmp/mcmonad-reopen.log";
         guest.exec(
             "Reopening the upgraded app through Finder",
-            &["open", "-n", "-W", "--stderr", log, "/Applications/MCMonad.app"],
+            &["open", "-n", "-W", "--stderr", log, &guest.path("MCMonad.app")],
         )?;
         upgraded.survived_reopen(Processes::installed(guest)?, started, handshakes(guest)?)?;
         match guest.exec("Checking the Finder launch result", &["grep", "-Fq", "[mcmonad-launcher]", log]) {
@@ -153,7 +184,8 @@ pub fn exercise(guest: &Guest, upgrade: Upgrade) -> Run<()> {
     }
     let method = match upgrade {
         Upgrade::Finder(_) => "Finder",
-        Upgrade::Package { .. } => "Installer",
+        Upgrade::Package(_) => "Installer",
+        Upgrade::Home { .. } => "Home Manager activation",
     };
     let how = if watches { "automatically" } else { "after reopening McMonad" };
     eprintln!("PASS {method} upgrade replaced the launchd supervisor, core and brain {how}");

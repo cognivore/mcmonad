@@ -104,30 +104,69 @@ pub fn wait(goal: &'static str, seconds: u64, mut probe: impl FnMut() -> Run<Opt
     }
 }
 
-pub struct Guest(String);
-
-const CORE_FILE: &str = "/Applications/MCMonadCore.app/Contents/MacOS/mcmonad-core";
-
-#[derive(Clone, Copy)]
-pub enum Upgrade<'a> {
-    Finder(&'a str),
-    Package { directory: &'a str, name: &'a str },
+pub struct Guest<'a> {
+    name: String,
+    pub upgrade: Option<Upgrade<'a>>,
 }
 
-impl<'a> Upgrade<'a> {
-    pub fn read(source: &'a str) -> Run<Self> {
+#[derive(Clone, Copy)]
+pub struct Transfer<'a> {
+    directory: &'a str,
+    name: &'a str,
+}
+
+impl<'a> Transfer<'a> {
+    fn file(source: &'a str) -> Run<Self> {
         let path = Path::new(source);
-        if !source.ends_with(".pkg") {
-            require_pair(source)?;
-            return Ok(Self::Finder(source));
-        }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|_| path.is_file())
-            .ok_or(Failure::Setup("Supply a flat McMonad .pkg file for the guest Installer upgrade."))?;
+            .ok_or(Failure::Setup("Supply a regular file for the guest package or activation tool."))?;
         let directory = path.parent().and_then(Path::to_str).filter(|p| !p.is_empty()).unwrap_or(".");
-        Ok(Self::Package { directory, name })
+        Ok(Self { directory, name })
+    }
+
+    // Follow a Nix result link. Understudy passes the final arguments to
+    // tar, so select only this one literal filename.
+    fn send(self, guest: &Guest, destination: &str) -> Run<()> {
+        run(
+            "Copying the selected file to the guest",
+            "180",
+            &[
+                "understudy",
+                "vm",
+                "push",
+                &guest.name,
+                self.directory,
+                destination,
+                "-h",
+                "--no-recursion",
+                &format!("./{}", self.name),
+            ],
+            None,
+        )
+        .map(drop)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Upgrade<'a> {
+    Finder(&'a str),
+    Package(Transfer<'a>),
+    Home { apps: &'a str, tool: Transfer<'a> },
+}
+
+impl<'a> Upgrade<'a> {
+    pub fn read(source: &'a str, tool: Option<&'a str>) -> Run<Self> {
+        if source.ends_with(".pkg") && tool.is_none() {
+            return Ok(Self::Package(Transfer::file(source)?));
+        }
+        require_pair(source)?;
+        Ok(match tool {
+            Some(tool) => Self::Home { apps: source, tool: Transfer::file(tool)? },
+            None => Self::Finder(source),
+        })
     }
 }
 
@@ -138,13 +177,28 @@ fn installer<'a>(uid: &str, package: &'a str) -> Run<Vec<&'a str>> {
     Ok(args)
 }
 
-impl Guest {
+impl Guest<'_> {
+    fn applications(&self) -> &'static str {
+        match self.upgrade {
+            Some(Upgrade::Home { .. }) => "/Users/admin/Applications",
+            _ => "/Applications",
+        }
+    }
+
+    pub fn path(&self, relative: &str) -> String {
+        format!("{}/{relative}", self.applications())
+    }
+
+    pub fn pattern(&self, executable: &str) -> String {
+        self.path(executable).replace('.', "[.]")
+    }
+
     pub fn exec(&self, op: &'static str, argv: &[&str]) -> Run<String> {
-        run(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None)
+        run(op, "12", &[&["tart", "exec", &self.name][..], argv].concat(), None)
     }
 
     pub fn while_paused(&self, process: &str, check: impl FnOnce() -> Run<()>) -> Run<()> {
-        let signal = |op, how| self.exec(op, &["pkill", how, "-x", "-f", process]).map(drop);
+        let signal = |op, how| self.exec(op, &["pkill", how, "-x", "-f", &self.pattern(process)]).map(drop);
         signal("Pausing the guest process", "-STOP")?;
         finish(check(), signal("Resuming the guest process", "-CONT"))
     }
@@ -161,7 +215,7 @@ impl Guest {
             let reply = run(
                 "Disconnecting before the brain can answer",
                 "6",
-                &["tart", "exec", "-i", &self.0, "/usr/bin/nc", "-U", "-w", "1", SOCKET],
+                &["tart", "exec", "-i", &self.name, "/usr/bin/nc", "-U", "-w", "1", SOCKET],
                 Some(request.as_bytes()),
             )?;
             if !reply.is_empty() {
@@ -176,7 +230,7 @@ impl Guest {
         run(
             "Copying Ghostty into the guest",
             "90",
-            &["understudy", "vm", "push", &self.0, "/Applications", "/Applications", "Ghostty.app"],
+            &["understudy", "vm", "push", &self.name, "/Applications", "/Applications", "Ghostty.app"],
             None,
         )?;
         self.exec(
@@ -190,7 +244,7 @@ impl Guest {
         run(
             "Compiling a guest configuration with the shipped compiler",
             "75",
-            &["tart", "exec", &self.0, "/Applications/MCMonad.app/Contents/MacOS/mcmonad", "--recompile"],
+            &["tart", "exec", &self.name, &self.path(crate::BRAIN), "--recompile"],
             None,
         )
         .map(drop)
@@ -200,7 +254,7 @@ impl Guest {
         let written = run(
             "Writing the disposable guest configuration",
             "12",
-            &["tart", "exec", "-i", &self.0, "tee", "/Users/admin/.config/mcmonad/mcmonad.hs"],
+            &["tart", "exec", "-i", &self.name, "tee", "/Users/admin/.config/mcmonad/mcmonad.hs"],
             Some(source.as_bytes()),
         )?;
         if written != source.trim() {
@@ -212,7 +266,7 @@ impl Guest {
     /// A refusal must exit 1 and return a protocol error. Keep its stdout
     /// for the caller so a transport failure cannot count as a refusal.
     pub fn rejected(&self, op: &'static str, argv: &[&str]) -> Run<String> {
-        run_expecting(op, "12", &[&["tart", "exec", &self.0][..], argv].concat(), None, 1)
+        run_expecting(op, "12", &[&["tart", "exec", &self.name][..], argv].concat(), None, 1)
     }
 
     // System Events is already available to osascript via Understudy's SSH
@@ -232,7 +286,7 @@ impl Guest {
                 "understudy",
                 "vm",
                 "ssh",
-                &self.0,
+                &self.name,
                 "/usr/bin/osascript",
                 "-e",
                 &format!("'tell application \"System Events\" to {request}'"),
@@ -245,7 +299,7 @@ impl Guest {
         run(
             "Posting a physical click to the disposable guest",
             "12",
-            &["understudy", "vm", "click", &self.0, &x.to_string(), &y.to_string()],
+            &["understudy", "vm", "click", &self.name, &x.to_string(), &y.to_string()],
             None,
         )
         .map(drop)
@@ -255,7 +309,7 @@ impl Guest {
         run(
             "Entering the synthetic guest credential",
             "12",
-            &["understudy", "vm", "type", &self.0, "-"],
+            &["understudy", "vm", "type", &self.name, "-"],
             Some(bytes),
         )
         .map(drop)
@@ -266,7 +320,7 @@ impl Guest {
             "Setting the VM display",
             "30",
             // A point hint can restore the base image's 1024x768 HiDPI mode.
-            &["tart", "set", &self.0, "--display", "1920x1080px", "--no-display-refit"],
+            &["tart", "set", &self.name, "--display", "1920x1080px", "--no-display-refit"],
             None,
         )?;
         let mut tart = Command::new("tart");
@@ -274,7 +328,7 @@ impl Guest {
         if !interactive {
             tart.arg("--no-graphics");
         }
-        tart.arg(&self.0)
+        tart.arg(&self.name)
             .env("TART_NO_AUTO_PRUNE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -284,7 +338,7 @@ impl Guest {
     }
 
     fn install(&self, apps: &str) -> Run<()> {
-        run("Waiting for the guest network", "100", &["tart", "ip", "--wait", "90", &self.0], None)?;
+        run("Waiting for the guest network", "100", &["tart", "ip", "--wait", "90", &self.name], None)?;
         wait("the guest desktop", 90, || {
             self.exec("Looking for Finder", &["pgrep", "-x", "Finder"])?;
             Ok(None)
@@ -302,7 +356,17 @@ impl Guest {
                 .ok_or(Failure::Setup("AppKit did not report two positive guest display dimensions."))?;
             Ok(((width, height) != (1920, 1080)).then(|| format!("AppKit reported {width}x{height}")))
         })?;
-        self.push(apps, "/Applications")?;
+        if let Some(Upgrade::Home { tool, .. }) = self.upgrade {
+            if self.exec("Identifying the guest login", &["id", "-un"])? != "admin" {
+                return Err(Failure::Setup("Home activation needs the disposable admin login."));
+            }
+            tool.send(self, "/tmp/mcmonad-tool")?;
+            self.push(apps, "/tmp/mcmonad-initial")?;
+            self.activate(tool, "/tmp/mcmonad-initial", 0)?;
+            eprintln!("PASS the activation tool installed both old apps under the guest home");
+        } else {
+            self.push(apps, self.applications())?;
+        }
         self.verify()
     }
 
@@ -311,7 +375,7 @@ impl Guest {
         run(
             "Installing both app bundles",
             "180",
-            &["understudy", "vm", "push", &self.0, apps, destination, "MCMonad.app", "MCMonadCore.app"],
+            &["understudy", "vm", "push", &self.name, apps, destination, "MCMonad.app", "MCMonadCore.app"],
             None,
         )
         .map(drop)
@@ -320,17 +384,18 @@ impl Guest {
     fn verify(&self) -> Run<()> {
         self.exec(
             "Verifying the Swift app",
-            &["codesign", "--verify", "--deep", "--strict", "/Applications/MCMonadCore.app"],
+            &["codesign", "--verify", "--deep", "--strict", &self.path("MCMonadCore.app")],
         )?;
         self.exec(
             "Verifying the Haskell executable",
-            &["codesign", "--verify", "--strict", "/Applications/MCMonad.app/Contents/MacOS/mcmonad"],
+            &["codesign", "--verify", "--strict", &self.path(crate::BRAIN)],
         )?;
         Ok(())
     }
 
     fn different_core(&self, other: &str) -> Run<()> {
-        match self.exec("Comparing the two Swift executables", &["cmp", "-s", CORE_FILE, other]) {
+        match self.exec("Comparing the two Swift executables", &["cmp", "-s", &self.path(crate::CORE), other])
+        {
             Err(Failure::Tool(_, status)) if status.code() == Some(1) => Ok(()),
             Err(e) => Err(e),
             Ok(_) => Err(Failure::Setup(
@@ -342,44 +407,64 @@ impl Guest {
     // Stage the entire transfer before disturbing either live bundle.
     pub fn stage_upgrade(&self, upgrade: Upgrade) -> Run<()> {
         match upgrade {
-            Upgrade::Finder(apps) => {
+            Upgrade::Finder(apps) | Upgrade::Home { apps, .. } => {
                 self.push(apps, "/tmp/mcmonad-new")?;
                 self.different_core("/tmp/mcmonad-new/MCMonadCore.app/Contents/MacOS/mcmonad-core")
             }
-            Upgrade::Package { directory, name } => {
-                // Understudy passes the final arguments to tar. Follow a
-                // Nix result link and select only this one literal filename.
-                run(
-                    "Copying the selected package to the guest",
-                    "180",
-                    &[
-                        "understudy",
-                        "vm",
-                        "push",
-                        &self.0,
-                        directory,
-                        "/tmp/mcmonad-new",
-                        "-h",
-                        "--no-recursion",
-                        &format!("./{name}"),
-                    ],
-                    None,
+            Upgrade::Package(package) => {
+                package.send(self, "/tmp/mcmonad-new")?;
+                self.exec(
+                    "Saving the original guest core",
+                    &["cp", &self.path(crate::CORE), "/tmp/mcmonad-old-core"],
                 )?;
-                self.exec("Saving the original guest core", &["cp", CORE_FILE, "/tmp/mcmonad-old-core"])?;
                 Ok(())
             }
         }
     }
 
+    // Use the signed pair unchanged. The disposable guest has no local signing key.
+    pub fn activate(&self, tool: Transfer, source: &str, expected: i32) -> Run<()> {
+        let installer = format!("/tmp/mcmonad-tool/{}", tool.name);
+        let build = self.exec(
+            "Reading the guest generation",
+            &["cat", &format!("{source}/MCMonad.app/Contents/Resources/mcmonad-build")],
+        )?;
+        for (verb, status) in [("check", 0), ("fail", expected)] {
+            run_expecting(
+                if verb == "check" { "Verifying activation inputs" } else { "Activating the guest pair" },
+                "180",
+                &[
+                    "tart",
+                    "exec",
+                    &self.name,
+                    "/usr/bin/env",
+                    "HOME=/Users/admin",
+                    &installer,
+                    verb,
+                    source,
+                    "",
+                    &build,
+                ],
+                None,
+                status,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn replace_pair(&self, upgrade: Upgrade) -> Run<()> {
-        if let Upgrade::Package { name, .. } = upgrade {
+        if let Upgrade::Home { tool, .. } = upgrade {
+            self.activate(tool, "/tmp/mcmonad-new", 0)?;
+            return self.verify();
+        }
+        if let Upgrade::Package(Transfer { name, .. }) = upgrade {
             let uid = self.exec("Identifying the guest agent user", &["/usr/bin/id", "-u"])?;
             let package = format!("/tmp/mcmonad-new/{name}");
             let args = installer(&uid, &package)?;
             run(
                 "Installing the package on the disposable guest",
                 "180",
-                &[&["tart", "exec", &self.0][..], &args].concat(),
+                &[&["tart", "exec", &self.name][..], &args].concat(),
                 None,
             )?;
             self.verify()?;
@@ -402,7 +487,7 @@ impl Guest {
         if let Some(status) = child.try_wait().map_err(io)? {
             return Err(Failure::Tool("Tart exited before test teardown", status));
         }
-        run("Stopping the Tart clone", "35", &["tart", "stop", &self.0, "--timeout", "20"], None)?;
+        run("Stopping the Tart clone", "35", &["tart", "stop", &self.name, "--timeout", "20"], None)?;
         wait("Tart to release its clone", 5, || match child.try_wait().map_err(io)? {
             None => Ok(Some("Tart was still running".into())),
             Some(status) if status.success() => Ok(None),
@@ -430,7 +515,12 @@ fn require_pair(apps: &str) -> Run<()> {
     Ok(())
 }
 
-pub fn with_clone(apps: &str, interactive: bool, test: impl FnOnce(&Guest) -> Run<()>) -> Run<()> {
+pub fn with_clone(
+    apps: &str,
+    upgrade: Option<Upgrade>,
+    interactive: bool,
+    test: impl FnOnce(&Guest) -> Run<()>,
+) -> Run<()> {
     require_pair(apps)?;
     let name = format!("mcmonad-{}", run("Naming the clone", "5", &["uuidgen"], None)?);
     let names =
@@ -442,12 +532,13 @@ pub fn with_clone(apps: &str, interactive: bool, test: impl FnOnce(&Guest) -> Ru
     }
     eprintln!("Cloning understudy-base as {name}");
     run("Creating the disposable Tart VM", "60", &["tart", "clone", "understudy-base", &name], None)?;
-    let guest = Guest(name);
+    let guest = Guest { name, upgrade };
     let outcome = guest.boot(interactive).and_then(|mut child| {
         let result = guest.install(apps).and_then(|_| test(&guest));
         finish(result, guest.stop(&mut child))
     });
-    let cleanup = run("Deleting the disposable Tart VM", "45", &["tart", "delete", &guest.0], None).map(drop);
+    let cleanup =
+        run("Deleting the disposable Tart VM", "45", &["tart", "delete", &guest.name], None).map(drop);
     finish(outcome, cleanup)
 }
 

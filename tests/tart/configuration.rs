@@ -1,8 +1,7 @@
 //! Exercise the same entry points as a Home Manager rebuild and an
 //! explicit Option-Q binding. The synthetic config runs only in the guest.
 use crate::guest::{wait, Failure, Guest, Run};
-use crate::{BRAIN, CORE};
-use std::num::NonZeroU32;
+use crate::{app_pid, process_id, BRAIN, CORE};
 
 const SOURCE: &str = r#"import MCMonad
 import qualified Data.Map.Strict as Map
@@ -16,12 +15,6 @@ main = mcmonad defaultConfig
 "#;
 
 pub fn exercise(guest: &Guest) -> Run<()> {
-    let pid = |path| -> Run<NonZeroU32> {
-        guest
-            .exec("Identifying the guest process", &["pgrep", "-x", "-f", path])?
-            .parse()
-            .map_err(|_| Failure::Setup("Expected one guest process."))
-    };
     let check = |label: &str| {
         wait("the configured startup hook", 45, || {
             let generation =
@@ -33,17 +26,17 @@ pub fn exercise(guest: &Guest) -> Run<()> {
         guest
             .exec(
                 "Querying the custom desktop",
-                &["/Applications/MCMonad.app/Contents/MacOS/mcmonadctl", "status"],
+                &[&guest.path("MCMonad.app/Contents/MacOS/mcmonadctl"), "status"],
             )
             .map(drop)
     };
     let custom = "/Users/admin/[.]config/mcmonad/mcmonad-aarch64-darwin( --resume)?";
-    let server = pid(CORE)?;
+    let server = app_pid(guest, CORE)?;
     guest.configuration(SOURCE)?;
     guest.compile()?;
-    guest.exec("Reloading the guest brain", &["pkill", "-TERM", "-x", "-f", BRAIN])?;
+    guest.exec("Reloading the guest brain", &["pkill", "-TERM", "-x", "-f", &guest.pattern(BRAIN)])?;
     check("first")?;
-    let selected = pid(custom)?;
+    let selected = process_id(guest, custom)?;
     healthy()?;
     eprintln!("PASS the bundled compiler builds a configuration and the launcher selects it");
 
@@ -58,7 +51,7 @@ pub fn exercise(guest: &Guest) -> Run<()> {
         Ok(None)
     })?;
     healthy()?;
-    if pid(custom)? != selected || pid(CORE)? != server {
+    if process_id(guest, custom)? != selected || app_pid(guest, CORE)? != server {
         return Err(Failure::Setup("A rejected build restarted a working process."));
     }
     eprintln!("PASS an invalid edit leaves the configured brain and daemon running");
@@ -67,7 +60,7 @@ pub fn exercise(guest: &Guest) -> Run<()> {
     reload()?;
     check("second")?;
     healthy()?;
-    if pid(custom)? != selected || pid(CORE)? != server {
+    if process_id(guest, custom)? != selected || app_pid(guest, CORE)? != server {
         return Err(Failure::Setup("A successful restart replaced a process instead of executing in place."));
     }
     eprintln!("PASS Option-Q installs the corrected configuration without restarting the daemon");

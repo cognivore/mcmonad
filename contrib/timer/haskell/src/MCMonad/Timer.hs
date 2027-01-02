@@ -28,11 +28,10 @@ import MCMonad.Runtime.Operations (revealing, saveNow, viewWorkspace, whenJust)
 
 timerEvent :: Event -> Maybe (M ())
 timerEvent event = case event of
-    TimerStart seconds label -> Just $ do
-        tag <- gets (W.currentTag . windowset)
-        addTimer seconds label tag >>= journalStarted seconds
+    TimerStart seconds label -> Just $
+        gets (W.currentTag . windowset) >>= addTimer journalStarted seconds label
     TimerSnooze seconds label workspace -> Just $
-        addTimer seconds label workspace >>= journalSnoozed seconds
+        addTimer journalSnoozed seconds label workspace
     TimerFired tid -> Just (removeTimer journalFired tid)
     TimerCancel tid -> Just (removeTimer journalCancelled tid)
     TimerCancelAll -> Just $ do
@@ -53,20 +52,21 @@ removeTimer journal tid = do
     modify $ \s -> s { timers = filter ((/= tid) . tmId) running }
     syncTimers
 
--- | Insert a new timer (fireAt = now + seconds, with the given label and
--- origin workspace), push it to the daemon + persist, and return it so the
--- caller can write the matching journal entry. Shared by the 'TimerStart'
--- and 'TimerSnooze' handlers.
-addTimer :: Double -> String -> String -> M Timer
-addTimer seconds label ws = do
+-- Check the absolute deadline and next ID before publishing anything.
+-- An interval that fits in isolation may overflow after adding the epoch.
+addTimer :: (Double -> Timer -> M ()) -> Double -> String -> String -> M ()
+addTimer journal seconds label ws = do
     now <- io nowEpoch
     nid <- gets nextTimerId
-    let t = Timer { tmId = nid, tmLabel = label
-                  , tmFireAt = now + seconds, tmWorkspace = ws
-                  , tmDurationSec = Just seconds }
-    modify $ \s -> s { timers = timers s ++ [t], nextTimerId = nid + 1 }
-    syncTimers
-    return t
+    let deadline = now + seconds
+    if nid <= 0 || nid == maxBound then
+        io $ logTS "Cannot allocate a fresh timer ID. No timer was added. Check the saved timer sequence."
+    else if seconds > 0 && fitsCountdown seconds && fitsCountdown deadline then do
+        let t = Timer nid label deadline ws (Just seconds)
+        modify $ \s -> s { timers = timers s ++ [t], nextTimerId = nid + 1 }
+        syncTimers
+        journal seconds t
+    else io $ logTS "The countdown or deadline is outside the supported range. No timer was added. Use a shorter interval."
 
 -- | Current wall-clock time as POSIX epoch seconds (UTC). Matches the
 -- daemon's @Date().timeIntervalSince1970@ exactly, so a 'Timer.tmFireAt'
@@ -128,16 +128,12 @@ timerIdentity :: Timer -> [Pair]
 timerIdentity t =
     [ "id" .= tmId t, "label" .= tmLabel t, "workspace" .= tmWorkspace t ]
 
--- | A fresh countdown was set from Spotlight. Carries the requested
--- duration and the absolute fire time.
-journalStarted :: Double -> Timer -> M ()
-journalStarted secs t = journalTimer "started" $
-    timerIdentity t ++
-    [ "durationSec" .= (round secs :: Int), "fireAt" .= isoFromEpoch (tmFireAt t) ]
+journalStarted, journalSnoozed :: Double -> Timer -> M ()
+journalStarted = journalCountdown "started"
+journalSnoozed = journalCountdown "snoozed"
 
--- | A fired timer was re-armed from its reminder card.
-journalSnoozed :: Double -> Timer -> M ()
-journalSnoozed secs t = journalTimer "snoozed" $
+journalCountdown :: String -> Double -> Timer -> M ()
+journalCountdown event secs t = journalTimer event $
     timerIdentity t ++
     [ "durationSec" .= (round secs :: Int), "fireAt" .= isoFromEpoch (tmFireAt t) ]
 

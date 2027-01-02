@@ -17,7 +17,7 @@ import Data.Text (Text)
 import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
-import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole)
+import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole, fitsCountdown)
 import MCMonad.Kernel.Geometry (validScreen)
 import qualified MCMonad.Wire.Control as Control
 
@@ -230,6 +230,10 @@ instance Aeson.FromJSON Event where
         -- Swift sends events with "event" key and query responses with "response" key
         let tryEvent = v .:? "event" :: Aeson.Parser (Maybe Text)
             tryResponse = v .:? "response" :: Aeson.Parser (Maybe Text)
+            interval = do
+                seconds <- v .: "seconds"
+                if seconds > 0 && fitsCountdown seconds then pure seconds
+                    else fail "A timer needs a positive interval within the countdown range"
         mEvt <- tryEvent
         mResp <- tryResponse
         case (mEvt, mResp) of
@@ -261,8 +265,8 @@ instance Aeson.FromJSON Event where
                 "menu-toggle-debug"    -> pure MenuToggleDebug
                 "menu-focus-window"    -> MenuFocusWindow <$> v .: "windowId" <*> v .: "pid"
                 "menu-view-workspace"  -> MenuViewWorkspace <$> v .: "tag"
-                "timer-start"          -> TimerStart <$> v .: "seconds" <*> v .: "label"
-                "timer-snooze"         -> TimerSnooze <$> v .: "seconds" <*> v .: "label" <*> v .: "workspace"
+                "timer-start"          -> TimerStart <$> interval <*> v .: "label"
+                "timer-snooze"         -> TimerSnooze <$> interval <*> v .: "label" <*> v .: "workspace"
                 "timer-fired"          -> TimerFired <$> v .: "id"
                 "timer-cancel"         -> TimerCancel <$> v .: "id"
                 "timer-cancel-all"     -> pure TimerCancelAll

@@ -69,6 +69,9 @@ checkCommands = do
     check (C.SetTimers [Timer 2 "tea" 50 "3" Nothing]) $
         "{\"cmd\":\"set-timers\",\"timers\":[{\"id\":2,\"label\":\"tea\","
         <> "\"fireAt\":50,\"workspace\":\"3\",\"durationSec\":null}]}"
+    check (C.SetTimers [Timer 3 "brief" 51.5 "two" (Just 0.5)]) $
+        "{\"cmd\":\"set-timers\",\"timers\":[{\"id\":3,\"label\":\"brief\","
+        <> "\"fireAt\":51.5,\"workspace\":\"two\",\"durationSec\":0.5}]}"
   where
     matches :: C.Command -> Value -> IO ()
     matches cmd expected = do

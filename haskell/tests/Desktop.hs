@@ -13,7 +13,8 @@ import Data.IORef (newIORef)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import MCMonad.Core (Connection(..), MConf(..), WindowRef, Timer(..))
+import MCMonad (MConfig(..), defaultConfig)
+import MCMonad.Core (Connection(..), MConf(..), WindowRef, Timer(..), modify, nextTimerId)
 import MCMonad.Persistence (SerialState(..))
 import System.FilePath ((</>))
 import System.IO (readFile', stdin)
@@ -29,7 +30,8 @@ main = do
     armed <- newIORef False
     let env = MConf (Connection stdin lock) "Tall" mirror armed
     expect "MConf update" "Full" (layoutDefault (env { layoutDefault = "Full" }))
-    replayMain "full desktop" testDesktop
+    let lastId = defaultConfig { startupHook = modify $ \s -> s { nextTimerId = maxBound - 1 } }
+    replayCases ("full desktop", defaultConfig, testDesktop) [("last timer ID", lastId, lastTimer)]
 
 expect :: (Eq a, Show a) => String -> a -> a -> IO ()
 expect what wanted got = unless (wanted == got) $
@@ -37,6 +39,26 @@ expect what wanted got = unless (wanted == got) $
 
 command :: Object -> Maybe Text
 command = parseMaybe (.: "cmd")
+
+-- One assignable ID is left. Neither a second start nor a snooze may
+-- wrap the counter, reissue an ID, append a journal entry or publish a list.
+lastTimer :: Brain -> IO ()
+lastTimer brain = do
+    _ <- startEmpty brain
+    let fields = ["label" .= ("fixture" :: Text), "seconds" .= (0.5 :: Double)]
+    event brain "timer-start" fields
+    event brain "timer-start" fields
+    event brain "timer-snooze" ("workspace" .= ("1" :: Text) : fields)
+    event brain "menu-toggle-debug" []
+    replies <- through brain ((== Just "set-debug-overlays") . command)
+    expect "one timer publication" ["set-timers", "set-debug-overlays"] (mapMaybe command replies)
+    file <- readFile' (brainHome brain </> ".config/mcmonad/mcmonad.state")
+    stored <- maybe (fail "Expected the last safe timer to be saved.") pure
+        (readMaybe file :: Maybe (SerialState WindowRef))
+    expect "last timer" [(maxBound - 1, Just 0.5)] [(tmId t, tmDurationSec t) | t <- ssTimers stored]
+    expect "counter never wraps" maxBound (ssNextTimerId stored)
+    journal <- BS.readFile (brainHome brain </> ".local/state/mcmonad/timers.jsonl")
+    expect "no entries for refused timers" 1 (length (BS.lines journal))
 
 testDesktop :: Brain -> IO ()
 testDesktop brain = do
@@ -73,6 +95,15 @@ testDesktop brain = do
                 (readMaybe file :: Maybe (SerialState WindowRef))
     start
     sync [(1,"1",60)]
+    -- The interval fits Int64, but its deadline at the current epoch does not.
+    -- Neither path may publish an unreadable state or reserve the next ID.
+    let far = "seconds" .= (9223372036854774784 :: Double)
+    event brain "timer-start" [far, "label" .= label]
+    event brain "timer-snooze" (far : reminder)
+    barrier
+    afterOverflow <- state
+    expect "retained the only valid timer" [1] (map tmId (ssTimers afterOverflow))
+    expect "did not spend a timer id" 2 (ssNextTimerId afterOverflow)
     event brain "timer-snooze" (("seconds" .= (90::Int)) : reminder)
     sync [(1,"1",60),(2,"2",90)]
     event brain "timer-cancel" ["id" .= (1::Int)]

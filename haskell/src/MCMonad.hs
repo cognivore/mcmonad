@@ -28,7 +28,7 @@ module MCMonad
     , module W
     ) where
 
-import MCMonad.Core
+import MCMonad.Core hiding (fitsCountdown)
 import MCMonad.Affinity
 import MCMonad.Config
 import MCMonad.Config.Keys

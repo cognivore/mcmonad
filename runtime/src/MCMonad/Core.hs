@@ -27,7 +27,7 @@ module MCMonad.Core
       -- * Window metadata cache
     , WindowMetadata(..)
       -- * Timers
-    , Timer(..)
+    , Timer(..), fitsCountdown
       -- * Lazy restore
     , PendingWindow(..)
     , Departed(..)
@@ -153,6 +153,12 @@ data Timer = Timer
       -- ^ The interval that produced this reminder, reused by Peek.
       -- Older saved timers have no recorded duration.
     } deriving (Eq, Show, Generic)
+
+-- The daemon rounds remaining seconds up to a signed Int. Expired
+-- deadlines remain valid. Starting a timer additionally needs a positive
+-- interval and a representable deadline after adding the current time.
+fitsCountdown :: Double -> Bool
+fitsCountdown n = not (isInfinite n || isNaN n) && ceiling n <= toInteger (maxBound :: Int)
 
 -- Accept the old four-field record too: adding Peek must not discard a
 -- saved WindowSet just because it contains a timer from before this field.

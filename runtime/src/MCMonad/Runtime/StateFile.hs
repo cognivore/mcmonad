@@ -357,10 +357,7 @@ parseSnapshot bytes = catchJust (guard . (== RatioZeroDenominator))
             | S.member x seen = Left reason
             | otherwise = go (S.insert x seen) xs
 
-    -- Swift rounds remaining seconds up to a signed Int. Expired deadlines
-    -- are valid and pre-Peek records have no interval.
-    validTimer t = renderable (tmFireAt t) && all renderable (tmDurationSec t)
-    renderable n = not (isInfinite n || isNaN n) && ceiling n <= toInteger (maxBound :: Int)
+    validTimer t = fitsCountdown (tmFireAt t) && all fitsCountdown (tmDurationSec t)
 
 -- | Is a process with this pid still running?
 --

@@ -104,6 +104,21 @@ admission = do
         sendAll peer (bad <> "\n" <> ready <> "\n")
         rejected False "Failed to decode core event" (readEvent reader)
         expectReady reader
+    forM_ ["timer-start", "timer-snooze"] $ \verb -> do
+        let sent value = "{\"event\":\"" <> verb <> "\",\"seconds\":" <> value
+                      <> ",\"label\":\"PRIVATE\",\"workspace\":\"1\"}\n"
+        forM_ ["null","1e309","1e100","9223372036854775808","0","-1"] $ \seconds ->
+            pair $ \peer reader -> do
+                sendAll peer (sent seconds <> ready <> "\n")
+                rejected False "Failed to decode core event" (readEvent reader)
+                expectReady reader
+        pair $ \peer reader -> do
+            sendAll peer (sent "0.5")
+            event <- readEvent reader
+            case event of
+                TimerStart 0.5 "PRIVATE" | verb == "timer-start" -> pure ()
+                TimerSnooze 0.5 "PRIVATE" "1" | verb == "timer-snooze" -> pure ()
+                _ -> fail "The timer reader lost a supported fractional interval"
     pair $ \peer reader -> do
         sendAll peer (displays [] <> "\n" <> displays [screen] <> "\n")
         result <- awaitScreens reader

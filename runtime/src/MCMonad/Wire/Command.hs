@@ -20,7 +20,7 @@ import Data.Text.Encoding (decodeUtf8)
 import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
-import MCMonad.Core (Rectangle, Timer(..), WindowRef(..))
+import MCMonad.Core (Rectangle, Timer, WindowRef(..))
 import qualified MCMonad.Wire.Control as Control
 import MCMonad.Wire.Instances (windowFields)
 
@@ -207,7 +207,7 @@ instance Aeson.ToJSON Command where
         QueryFocusedWindow ticket -> command "query-focused-window" ["id" .= ticket]
         ShowWindowPicker -> command "show-window-picker" []
         ShowSpotlight mode -> command "show-spotlight" ["mode" .= mode]
-        SetTimers timers -> command "set-timers" ["timers" .= map timerJSON timers]
+        SetTimers timers -> command "set-timers" ["timers" .= map (Aeson.genericToJSON wireRecord) timers]
         SetOcrIndex on -> command "set-ocr-index" ["on" .= on]
         SetLinkBrowsers browsers -> command "set-link-browsers" ["bundleIds" .= browsers]
         OpenLink ident plan -> command "open-link" $ "id" .= ident : case plan of
@@ -222,14 +222,3 @@ instance Aeson.ToJSON Command where
             ]
         IgnoredAttributionReply frame wids -> command "ignored-attribution-reply"
             ["screenFrame" .= frame, "windowIds" .= wids]
-
--- | Wire encoding of one 'Timer'. 'tmFireAt' is absolute POSIX epoch
--- seconds so the daemon's countdown matches @Date().timeIntervalSince1970@.
-timerJSON :: Timer -> Aeson.Value
-timerJSON t = Aeson.object
-    [ "id"        .= tmId t
-    , "label"     .= tmLabel t
-    , "fireAt"    .= tmFireAt t
-    , "workspace" .= tmWorkspace t
-    , "durationSec" .= tmDurationSec t
-    ]

@@ -12,6 +12,7 @@ import Data.List (isSubsequenceOf)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified MCMonad as M
+import qualified XMonad.Layout as X
 import qualified XMonad.StackSet as W
 
 import Replay
@@ -115,6 +116,16 @@ checkContainers first second third = do
     check "tab root" layout { M.parentDepth = 1 } M.ToggleTabbed (M.Container M.Tabbed [1,1] outer)
     check "cap parent selection" layout { M.parentDepth = maxBound } M.ToggleTabbed
         (M.Container M.Tabbed [1,1] outer)
+    check "legacy negative depth" layout { M.parentDepth = -1 } M.ToggleTabbed root
+    let atEnd = M.Container M.Tabbed [2,3] [M.Leaf second, M.Leaf first]
+        right = M.Container row [4,5] [M.Leaf third, atEnd]
+        nested = layout { M.tree = Just right }
+    check "resize last tile in tabbed parent" nested X.Shrink
+        (M.Container row [4,5] [M.Leaf third, M.Container M.Tabbed [2,2.95] [M.Leaf second, M.Leaf first]])
+    check "resize last branch through tabbed parent" nested (M.ResizeDir M.SplitH 0.25)
+        (M.Container row [4,5.25] [M.Leaf third, atEnd])
+    check "ignore absent split" nested (M.ResizeDir M.SplitV 0.25) right
+    check "leave singleton alone" layout { M.tree = Just (M.Leaf first) } M.ToggleTabbed (M.Leaf first)
     let stack = W.Stack first [] [third]
     (tiles, next) <- M.doLayout layout (M.Rectangle 0 0 800 600) stack
     unless (tiles == [(first, M.Rectangle 0 0 400 600), (third, M.Rectangle 400 0 400 600)]

@@ -21,7 +21,7 @@ module MCMonad.Layout.I3Tree
     ) where
 
 import Control.Applicative ((<|>))
-import Data.Foldable (toList)
+import Data.Foldable (asum, toList)
 import Data.List (find, findIndex)
 import Data.Maybe (fromMaybe, listToMaybe, maybeToList)
 import Data.Typeable (Typeable)
@@ -112,11 +112,11 @@ instance LayoutClass I3Layout WindowRef where
             FocusParent         -> pure $ Just layout { parentDepth = parentDepth layout + 1 }
             FocusChild          -> pure $ Just layout { parentDepth = max 0 (parentDepth layout - 1) }
             ToggleTabbed        -> withFocusedTree (toggleTabbedAt layout)
-            ResizeDir dir delta -> mapFocusedTree (\w -> resizeDirAt w dir delta)
+            ResizeDir dir delta -> mapFocusedTree (resizeAt (Just dir) delta)
             MoveDir dir delta   -> mapFocusedTree (\w -> moveDirAt w dir delta)
         | Just rMsg <- fromMessage msg = case rMsg of
-            XLayout.Shrink -> mapFocusedTree (\w -> resizeAt w (-0.05))
-            XLayout.Expand -> mapFocusedTree (\w -> resizeAt w 0.05)
+            XLayout.Shrink -> mapFocusedTree (resizeAt Nothing (-0.05))
+            XLayout.Expand -> mapFocusedTree (resizeAt Nothing 0.05)
         | otherwise = pure Nothing
       where
         withFocusedTree f = do
@@ -129,49 +129,32 @@ instance LayoutClass I3Layout WindowRef where
     description _ = "I3Tree"
 
 -- ---------------------------------------------------------------------------
--- Tree zipper and ancestor navigation
-
--- | One enclosing container above the focused subtree: its mode, weights,
--- the focused child's index, reversed siblings before it, and siblings after it.
-data Crumb a = Crumb ContainerMode [Double] Int [ITree a] [ITree a]
+-- Ancestor navigation
 
 -- | Collapse single-child containers when building a container node.
 mkContainer :: ContainerMode -> [Double] -> [ITree a] -> ITree a
 mkContainer _ _ [c] = c
 mkContainer mode ws cs = Container mode ws cs
 
--- | Focus the leftmost leaf matching a window, recording enclosing containers
--- from nearest parent outward to the root.
-zipToWindow :: Eq a => a -> ITree a -> Maybe (ITree a, [Crumb a])
-zipToWindow w = go []
+-- | Walk to the first leaf for this window. Each enclosing container
+-- keeps its original node, the chosen child and the way back to the root.
+-- Inspecting a parent never rebuilds it. Only a successful edit does.
+data Parent a = Parent Int (ITree a) (ITree a -> ITree a)
+
+parentsOf :: Eq a => a -> ITree a -> Maybe [Parent a]
+parentsOf w = go id []
   where
-    go crumbs leaf@(Leaf x)
-        | w == x    = Just (leaf, crumbs)
-        | otherwise = Nothing
-    go crumbs (Container mode weights children) = search 0 [] children
+    go _ path (Leaf x) = if w == x then Just path else Nothing
+    go rebuild path node@(Container mode weights children) =
+        asum (zipWith descend [0..] children)
       where
-        search _ _ [] = Nothing
-        search i before (c : after) =
-            case go (Crumb mode weights i before after : crumbs) c of
-                Just found -> Just found
-                Nothing    -> search (i + 1) (c : before) after
+        descend i = go replace (Parent i node rebuild : path)
+          where
+            replace child = rebuild (Container mode weights (replaceAt i child children))
 
-rebuildNode :: ITree a -> Crumb a -> ITree a
-rebuildNode child (Crumb mode weights _ before after) =
-    Container mode weights (reverse before ++ child : after)
-
-zipToRoot :: ITree a -> [Crumb a] -> ITree a
-zipToRoot = foldl rebuildNode
-
--- | Walk upward from a focused leaf, applying the first matching ancestor edit
--- and rebuilding the tree to the root.
-editAncestor :: (Int -> ITree a -> Maybe (ITree a)) -> (ITree a, [Crumb a]) -> Maybe (ITree a)
-editAncestor _ (_, []) = Nothing
-editAncestor f (sub, crumb@(Crumb _ _ idx _ _) : rest) =
-    let node = rebuildNode sub crumb
-    in case f idx node of
-        Just node' -> Just (zipToRoot node' rest)
-        Nothing    -> editAncestor f (node, rest)
+-- | The nearest eligible container wins.
+editAncestor :: (Int -> ITree a -> Maybe (ITree a)) -> [Parent a] -> Maybe (ITree a)
+editAncestor edit path = asum [rebuild <$> edit i node | Parent i node rebuild <- path]
 
 -- ---------------------------------------------------------------------------
 -- Tree queries and basic edits
@@ -205,13 +188,12 @@ insertAt new target dir (Container mode weights children) =
 -- tabbed and split mode, resetting @parentDepth@ to 0.
 toggleTabbedAt :: Eq a => I3Layout a -> a -> ITree a -> Maybe (I3Layout a)
 toggleTabbedAt layout focused t = do
-    (leaf, crumbs) <- zipToWindow focused t
-    -- Clamp before adding the step from the leaf to its parent, even
-    -- when a saved layout requested the largest representable depth.
-    let depth = min (length crumbs) (parentDepth layout)
-        (up, rest) = splitAt (depth + 1) crumbs
-        t' = zipToRoot (toggleMode (nextSplit layout) (zipToRoot leaf up)) rest
-    pure layout { tree = Just t', parentDepth = 0 }
+    path <- parentsOf focused t
+    let level = min (parentDepth layout) (length path - 1)
+        toggled = case drop level path of
+            Parent _ node rebuild : _ | level >= 0 -> rebuild (toggleMode (nextSplit layout) node)
+            _ -> t
+    pure layout { tree = Just toggled, parentDepth = 0 }
 
 -- | Toggle a container between tabbed and split mode.
 toggleMode :: SplitDir -> ITree a -> ITree a
@@ -222,27 +204,16 @@ toggleMode _   t                           = t
 -- ---------------------------------------------------------------------------
 -- Resize and directional move
 
--- | Adjust the weight of the focused window's slot in its parent container.
-resizeAt :: Eq a => a -> Double -> ITree a -> ITree a
-resizeAt focused delta t = fromMaybe t $
-    zipToWindow focused t >>= editAncestor (\idx node -> Just (adjustWeight idx delta node))
-
--- | Directional resize: walk up from the focused window to find the nearest
--- ancestor container with the given split direction, then adjust the focused
--- subtree's weight in that container.
-resizeDirAt :: Eq a => a -> SplitDir -> Double -> ITree a -> ITree a
-resizeDirAt focused dir delta t = fromMaybe t $
-    zipToWindow focused t >>= editAncestor step
+-- | Shrink and expand adjust the immediate parent. A directional
+-- resize instead asks for the first split along the specified axis.
+resizeAt :: Eq a => Maybe SplitDir -> Double -> a -> ITree a -> ITree a
+resizeAt axis delta focused t = fromMaybe t $
+    parentsOf focused t >>= editAncestor adjust
   where
-    step idx node@(Container (Split d) _ _)
-        | d == dir = Just (adjustWeight idx delta node)
-    step _ _ = Nothing
-
--- | Adjust the weight at a given child index within a container.
-adjustWeight :: Int -> Double -> ITree a -> ITree a
-adjustWeight idx delta (Container mode weights children) =
-    Container mode (updateAt idx (\w -> max 0.1 (w + delta)) weights) children
-adjustWeight _ _ t = t
+    adjust i (Container mode weights children)
+        | maybe True ((== mode) . Split) axis =
+            Just (Container mode (updateAt i (\w -> max 0.1 (w + delta)) weights) children)
+    adjust _ _ = Nothing
 
 -- | Move the focused window in a direction within the tree.
 -- Walk up from the focused leaf to find the nearest container with matching
@@ -251,7 +222,7 @@ adjustWeight _ _ t = t
 -- If no matching container exists, force-change the root orientation
 -- (like i3's @ws_force_orientation@).
 moveDirAt :: Eq a => a -> SplitDir -> Int -> ITree a -> ITree a
-moveDirAt focused dir delta t = case zipToWindow focused t of
+moveDirAt focused dir delta t = case parentsOf focused t of
     Nothing -> t
     Just focus ->
         let result = fromMaybe t (editAncestor (moveChild focused dir delta) focus)

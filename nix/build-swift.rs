@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
 const CLT: &str = "/Library/Developer/CommandLineTools";
-const FRAMEWORKS: &str = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks";
-const LIBRARIES: &str = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib";
 
 enum Failure {
     Setup(&'static str),
@@ -35,9 +33,9 @@ fn run() -> Result<(), Failure> {
             "Expected a Swift package and a build profile.",
         ));
     };
-    let desktop = match profile.to_str() {
-        Some("desktop") => true,
-        Some("minimal") => false,
+    let (desktop, binary) = match profile.to_str() {
+        Some("desktop") => (true, "mcmonad-core"),
+        Some("minimal") => (false, "mcmonad-minimal"),
         _ => return Err(Failure::Setup("Select the desktop or minimal profile.")),
     };
     let source = Path::new(source);
@@ -46,14 +44,14 @@ fn run() -> Result<(), Failure> {
     );
     let work = env::current_dir().map_err(|e| Failure::File("locate the build directory", e))?;
     let scratch = work.join(".build");
-    let report = work.join("checks.xml");
     // Respect the builder's allocation. With zero or no setting SwiftPM
     // remains free to choose its own degree of parallelism.
     let jobs = env::var_os("NIX_BUILD_CORES").map(|value| {
         value.to_str().and_then(|s| s.parse::<u32>().ok())
             .ok_or(Failure::Setup("NIX_BUILD_CORES must be an unsigned integer for SwiftPM."))
     }).transpose()?.unwrap_or(0);
-    let swift = |task: &'static str, options: &[&str]| {
+    let swift = |report: Option<&Path>| {
+        let task = if report.is_some() { "test" } else { "build" };
         let mut cmd = Command::new("/usr/bin/swift");
         cmd.current_dir(source)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -61,21 +59,27 @@ fn run() -> Result<(), Failure> {
             .env("DEVELOPER_DIR", CLT)
             .env("SDKROOT", format!("{CLT}/SDKs/MacOSX.sdk"))
             .args([task, "-c", "release", "--disable-sandbox", "--scratch-path"])
-            .arg(&scratch)
-            .arg("--cache-path")
-            .arg(work.join("cache"))
-            .arg("--config-path")
-            .arg(work.join("config"))
-            .arg("--security-path")
-            .arg(work.join("security"))
-            .args(options);
+            .arg(&scratch);
+        for dir in ["cache", "config", "security"] {
+            cmd.arg(format!("--{dir}-path")).arg(work.join(dir));
+        }
+        if report.is_some() {
+            let developer = format!("{CLT}/Library/Developer");
+            let frameworks = format!("{developer}/Frameworks");
+            let search = format!("-F{frameworks}");
+            cmd.args(["--disable-xctest", "--enable-swift-testing", "--enable-testable-imports"])
+                .args(["-Xswiftc", &search, "-Xlinker", &search]);
+            for dir in [frameworks, format!("{developer}/usr/lib")] {
+                cmd.args(["-Xlinker", "-rpath", "-Xlinker"]).arg(dir);
+            }
+        }
         if jobs > 0 {
             cmd.arg("--jobs").arg(jobs.to_string());
         }
-        if task == "test" {
+        if let Some(report) = report {
             // AppKit launch and the local socket fixtures share one main actor.
             // Keep each real reply deadline independent of unrelated UI tests.
-            cmd.arg("--no-parallel").arg("--xunit-output").arg(&report);
+            cmd.arg("--no-parallel").arg("--xunit-output").arg(report);
         }
         let status = cmd
             .status()
@@ -85,7 +89,7 @@ fn run() -> Result<(), Failure> {
         }
         Ok(())
     };
-    swift("build", &[])?;
+    swift(None)?;
     let install = |src: PathBuf, dst: &str| {
         fs::copy(src, output.join(dst))
             .map_err(|e| Failure::File("install a Swift build product", e))
@@ -93,8 +97,8 @@ fn run() -> Result<(), Failure> {
     fs::create_dir_all(output.join("bin"))
         .map_err(|e| Failure::File("create the binary directory", e))?;
     let bin = scratch.join("release");
+    install(bin.join(binary), "bin/mcmonad-core")?;
     if desktop {
-        install(bin.join("mcmonad-core"), "bin/mcmonad-core")?;
         install(bin.join("mcmonad-links"), "bin/mcmonad-links")?;
         let icons = source.join("Sources/MCMonadCore/Resources");
         fs::create_dir(output.join("Resources"))
@@ -102,30 +106,9 @@ fn run() -> Result<(), Failure> {
         for icon in ["MenuBarIcon.png", "MenuBarIcon@2x.png"] {
             install(icons.join(icon), &format!("Resources/{icon}"))?;
         }
-    } else {
-        install(bin.join("mcmonad-minimal"), "bin/mcmonad-core")?;
     }
-    let search = format!("-F{FRAMEWORKS}");
-    swift(
-        "test",
-        &[
-            "--disable-xctest",
-            "--enable-swift-testing",
-            "--enable-testable-imports",
-            "-Xswiftc",
-            &search,
-            "-Xlinker",
-            &search,
-            "-Xlinker",
-            "-rpath",
-            "-Xlinker",
-            FRAMEWORKS,
-            "-Xlinker",
-            "-rpath",
-            "-Xlinker",
-            LIBRARIES,
-        ],
-    )?;
+    let report = work.join("checks.xml");
+    swift(Some(&report))?;
     // Some CLT versions exit successfully when no Swift Testing runner loaded.
     let xml =
         fs::read_to_string(report).map_err(|e| Failure::File("read Swift's test report", e))?;

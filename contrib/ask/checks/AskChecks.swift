@@ -304,6 +304,25 @@ enum AskChecks {
         precondition(Ask.combined([(.codex, .malformed("m"))]) == .malformed("m"))
     }
 
+    @Test static func codexAnswersBelongToTheirOwnThread() {
+        let start = #"{"type":"thread.started","thread_id":"a"}"#
+        let next = #"{"type":"thread.started","thread_id":"b"}"#
+        let message = #"{"type":"item.completed","item":{"type":"agent_message","text":"{\"matches\":[]}"}}"#
+        let done = #"{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":2}}"#
+        let request = Ask.Request(scope: .whereIs([7]), prompt: "p")
+        for prior in [[], [start]] {
+            var reader = request.reader(for: .codex)
+            for line in prior + [message, next] { _ = reader.read(line) }
+            let result = reader.read(done)
+            #expect(result.item == .final(.malformed("the turn ended without a message")))
+            #expect(result.facts?.usage?.output == 2)
+        }
+        var fresh = request.reader(for: .codex)
+        for line in [start, message, next, message] { _ = fresh.read(line) }
+        #expect(fresh.read(done).item == .final(.answered(.windows(matches: [], droppedUnknownIds: 0))))
+        #expect(fresh.read(done).item == .final(.malformed("the turn ended without a message")))
+    }
+
     @Test static func onlyExactWindowNumbersSelectMatches() {
         for literal in ["true", "false", "null", "-1", "0.5", "1.5", "4294967296",
                         "1.000000000000000001", "1.0000000000000001", "1e-500",

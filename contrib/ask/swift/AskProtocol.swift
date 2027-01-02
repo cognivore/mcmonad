@@ -116,16 +116,24 @@ package enum Ask {
     }
     typealias Fields = KeyedDecodingContainer<Key>
 
-    /// The last completed agent message belongs to this run alone.
+    /// A completed agent message belongs only to its own session and turn.
     struct Reader: Sendable {
         let engine: Engine
         let scope: Request.Scope
         fileprivate var lastMessage: String?
+        fileprivate(set) var hasSession = false
 
         mutating func read(_ line: String) -> (item: StreamItem, facts: Facts?) {
             guard let event = try? JSONDecoder().decode(Event.self, from: Data(line.utf8), configuration: (self, line))
             else { return (.ignore, nil) }
-            if engine == .codex, case .delta(let text) = event.item { lastMessage = text }
+            switch event.item {
+            case .session:
+                hasSession = true
+                lastMessage = nil
+            case .delta(let text) where engine == .codex: lastMessage = text
+            case .final: lastMessage = nil
+            default: break
+            }
             return (event.item, event.facts)
         }
     }

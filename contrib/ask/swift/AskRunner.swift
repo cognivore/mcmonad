@@ -184,39 +184,29 @@ package final class AskRunner: AskRunning {
         guard permitted(request, runID) else { return nil }
         let helper = Helper(cli, arguments, directory: cwd, environment: environment,
                             input: Data(request.prompt.utf8), diagnostics: true)
-        let session = (reader: request.reader(for: engine), checked: false)
         do {
             let left = ContinuousClock.now.duration(to: stop) / .seconds(1)
-            let result = try await helper.perform(left, permits: { request.permitsSend }, state: session) {
-                [weak self] session, data -> CLIResult? in
+            let result = try await helper.perform(left, permits: { request.permitsSend }, state: request.reader(for: engine)) {
+                [weak self] reader, data -> CLIResult? in
                 guard let line = String(data: data, encoding: .utf8) else { return nil }
-                let (item, facts) = session.reader.read(line)
-                switch item {
-                case .final(let answer):
-                    if !session.checked {
-                        switch answer {
-                        case .answered, .malformed:
-                            return CLIResult(outcome: .failed("the CLI answered without describing its session; not believed"),
-                                             facts: Ask.Facts(detail: "unchecked-session", usage: facts?.usage, turns: facts?.turns))
-                        case .failed, .unavailable: break
-                        }
-                    }
-                    return CLIResult(outcome: answer, facts: facts ?? Ask.Facts(detail: "refused-session"))
-                case .session: session.checked = true
-                case .ignore: return nil
-                case .delta, .note: break
-                }
-                // One notification at a time. A slow transcript cannot queue
-                // unlimited callbacks or outlive the session's terminal line.
-                DispatchQueue.main.sync { [weak self] in
-                    MainActor.assumeIsolated {
+                let (item, facts) = reader.read(line)
+                // Apply backpressure and check the run again on the main queue.
+                func publish(_ update: @MainActor (AskRunner) -> Void) {
+                    DispatchQueue.main.sync { [weak self] in
                         guard let self, self.permitted(request, runID) else { return }
-                        switch item {
-                        case .delta(let text): self.onTranscript?(text)
-                        case .note(let text), .session(let text): self.onNote?(text)
-                        case .final, .ignore: break
-                        }
+                        update(self)
                     }
+                }
+                switch item {
+                case .final(.answered) where !reader.hasSession,
+                     .final(.malformed) where !reader.hasSession:
+                    return CLIResult(outcome: .failed("the CLI answered without describing its session; not believed"),
+                                     facts: Ask.Facts(detail: "unchecked-session", usage: facts?.usage, turns: facts?.turns))
+                case .final(let answer):
+                    return CLIResult(outcome: answer, facts: facts ?? Ask.Facts(detail: "refused-session"))
+                case .delta(let text): publish { $0.onTranscript?(text) }
+                case .note(let text), .session(let text): publish { $0.onNote?(text) }
+                case .ignore: break
                 }
                 return nil
             }

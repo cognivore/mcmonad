@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
-fn launch() -> io::Result<()> {
+fn compiler() -> io::Result<Command> {
     let exe = env::current_exe()?;
     let contents = exe.ancestors().nth(2).ok_or_else(|| {
         io::Error::other("The compiler launcher must be installed in MCMonad.app/Contents/MacOS")
@@ -25,17 +25,14 @@ fn launch() -> io::Result<()> {
         cmd.args(["-optl-Xlinker", "-optl-rpath", "-optl-Xlinker"])
             .arg(format!("-optl{}", lib.display()));
     }
-    Err(cmd.args(env::args_os().skip(1)).exec())
+    Ok(cmd)
 }
 
 fn main() -> ExitCode {
-    match launch() {
-        Err(e) => {
-            eprintln!(
-                "Could not start the bundled compiler. Check the installation of MCMonad.app. {e}"
-            );
-            ExitCode::FAILURE
-        }
-        Ok(()) => ExitCode::SUCCESS,
-    }
+    let error = match compiler() {
+        Ok(mut cmd) => cmd.args(env::args_os().skip(1)).exec(),
+        Err(e) => e,
+    };
+    eprintln!("Could not start the bundled compiler. Check the installation of MCMonad.app. {error}");
+    ExitCode::FAILURE
 }

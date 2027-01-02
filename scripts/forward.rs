@@ -21,20 +21,16 @@ fn select(name: &OsStr, home: Option<PathBuf>, args: &[OsString]) -> io::Result<
         .map(|p| p.join("Applications/MCMonadCore.app/Contents/Helpers"));
     let mut command = match name.to_str() {
         Some("open") => {
-            let links = helpers.map(|p| p.join("MCMonadLinks.app/Contents/MacOS/mcmonad-links"));
-            match links {
-                Some(path)
-                    if !args.is_empty()
-                        && args.iter().all(|s| web(s))
-                        && path
-                            .metadata()
-                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) =>
-                {
-                    let mut command = Command::new(path);
-                    command.arg("open");
-                    command
-                }
-                _ => Command::new("/usr/bin/open"),
+            let links = helpers
+                .filter(|_| !args.is_empty() && args.iter().all(|s| web(s)))
+                .map(|p| p.join("MCMonadLinks.app/Contents/MacOS/mcmonad-links"))
+                .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0));
+            if let Some(path) = links {
+                let mut cmd = Command::new(path);
+                cmd.arg("open");
+                cmd
+            } else {
+                Command::new("/usr/bin/open")
             }
         }
         Some("awake") => {
@@ -49,31 +45,46 @@ fn select(name: &OsStr, home: Option<PathBuf>, args: &[OsString]) -> io::Result<
     Ok(command)
 }
 
-fn launch() -> io::Result<()> {
+fn main() -> ExitCode {
     let mut args = env::args_os();
     let exe = args.next().unwrap_or_default();
     let name = Path::new(&exe).file_name().unwrap_or_default();
-    let mut command = select(
-        name,
-        env::var_os("HOME").map(PathBuf::from),
-        &args.collect::<Vec<_>>(),
-    )?;
-    Err(command.exec())
-}
-
-fn main() -> ExitCode {
-    match launch() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Could not run the requested command. Check the McMonad installation. {e}");
-            ExitCode::FAILURE
-        }
-    }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let error = match select(name, home, &args.collect::<Vec<_>>()) {
+        Ok(mut cmd) => cmd.exec(),
+        Err(e) => e,
+    };
+    eprintln!("Could not run the requested command. Check the McMonad installation. {error}");
+    ExitCode::FAILURE
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_runnable_handler_receives_an_all_web_request() {
+        use std::fs;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = env::temp_dir().join(format!("mcmonad open {}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join("Applications/MCMonadCore.app/Contents/Helpers/MCMonadLinks.app/Contents/MacOS/mcmonad-links");
+        let args = [OsString::from("https://example.test/one"), OsString::from("http://example.test/two")];
+        let open = |urls: &[OsString]| select(OsStr::new("open"), Some(root.clone()), urls).unwrap();
+        assert_eq!(open(&args).get_program(), "/usr/bin/open");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        assert_eq!(open(&args).get_program(), "/usr/bin/open");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = open(&args);
+        assert_eq!(chosen.get_program(), path);
+        assert!(chosen.get_args().eq(std::iter::once(OsStr::new("open")).chain(args.iter().map(OsString::as_os_str))));
+        let mixed = [args[0].clone(), OsString::from("notes")];
+        assert_eq!(open(&mixed).get_program(), "/usr/bin/open");
+        assert!(open(&mixed).get_args().eq(mixed.iter()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn mixed_or_empty_arguments_keep_the_system_open_command() {
         let app = PathBuf::from("/Users/a b");

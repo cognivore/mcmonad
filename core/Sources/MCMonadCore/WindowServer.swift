@@ -62,7 +62,6 @@ package enum WindowServer {
             desktop?.focusedWindow(windowId)
         }
 
-        // Wire SkyLightEventObserver (singleton, delegate-based) to socket
         let eventBridge = EventBridge(
             socketServer: socketServer, focusTracker: focusTracker, displayManager: displayManager,
             isFocusEcho: { [weak desktop] pid in desktop?.isFocusEcho(of: pid) == true }
@@ -70,8 +69,6 @@ package enum WindowServer {
         eventBridge.onRetire = { [weak executor] id, pid in
             executor?.retired(windowId: id, pid: pid)
         }
-        let eventObserver = SkyLightEventObserver.shared
-        eventObserver.delegate = eventBridge
 
         let terminationWatch = TerminationWatch { [weak eventBridge] in
             eventBridge?.restoreParkedWindows()
@@ -158,8 +155,12 @@ package enum WindowServer {
             }
         }
 
-        // Start event observer
-        eventObserver.start()
+        let events = SkyLightEventObserver.shared
+        events.start(on: SkyLight.shared.getMainConnectionID(), receive: eventBridge.receive)
+        defer {
+            events.stop()
+            displayManager.stopObserving()
+        }
 
         // Start socket server (accept loop runs on background thread)
         socketServer.start()

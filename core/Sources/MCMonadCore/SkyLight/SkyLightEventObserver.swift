@@ -13,219 +13,94 @@ enum CGSWindowEvent: Equatable, Sendable {
     case titleChanged(windowId: UInt32)
 }
 
-// MARK: - Delegate protocol
+/// One entry per pending frame, in arrival order with all other events.
+/// A close invalidates that one slot. A reused ID gets a new slot.
+struct SkyLightBatch: Sendable {
+    private var events: [CGSWindowEvent?] = []
+    private var frames: [UInt32: Int] = [:]
 
-@MainActor
-protocol SkyLightEventDelegate: AnyObject {
-    func skyLightEventObserver(
-        _ observer: SkyLightEventObserver,
-        didReceive event: CGSWindowEvent
-    )
+    /// Only the first arrival needs to wake the main run loop.
+    mutating func append(_ event: CGSWindowEvent) -> Bool {
+        switch event {
+        case .frameChanged(let id):
+            guard frames[id] == nil else { return false }
+            frames[id] = events.count
+        case .destroyed(let id, _), .closed(let id):
+            if let index = frames.removeValue(forKey: id) { events[index] = nil }
+        case .created, .frontAppChanged, .titleChanged:
+            break
+        }
+        events.append(event)
+        return events.count == 1
+    }
+
+    mutating func take() -> [CGSWindowEvent?] {
+        let ready = events
+        events.removeAll(keepingCapacity: true)
+        frames.removeAll(keepingCapacity: true)
+        return ready
+    }
 }
-
-// MARK: - Observer
 
 @MainActor
 final class SkyLightEventObserver {
-    static let shared = SkyLightEventObserver()
+    typealias Change = @MainActor @Sendable (NotificationChange, CGSEventType, Int32) throws(RegistrationFailure) -> Void
+    nonisolated static let shared = SkyLightEventObserver(change: SkyLight.shared.change)
 
-    private static let logger = Logger(
-        subsystem: "com.mcmonad.core",
-        category: "SkyLightEventObserver"
-    )
+    private let logger = Logger(subsystem: "com.mcmonad.core", category: "SkyLightEventObserver")
+    private let change: Change
+    private var connections: [CGSEventType: Int32] = [:]
+    private var listener: (id: UUID, send: (CGSWindowEvent) -> Void)?
+    private nonisolated let pending = OSAllocatedUnfairLock<SkyLightBatch?>(initialState: nil)
 
-    weak var delegate: SkyLightEventDelegate?
+    nonisolated init(change: @escaping Change) {
+        self.change = change
+    }
 
-    private var isRegistered = false
-    private var isWindowClosedNotifyRegistered = false
-
-    private init() {}
-
-    // MARK: - Lifecycle
-
-    private static let connectionEvents: [CGSEventType] = [
-        .spaceWindowCreated,
-        .spaceWindowDestroyed,
-        .windowMoved,
-        .windowResized,
-        .windowTitleChanged,
-        .frontmostApplicationChanged,
-    ]
-
-    func start() {
-        guard !isRegistered else { return }
-        let skyLight = SkyLight.shared
-
-        var successCount = 0
-        for event in Self.connectionEvents {
-            if skyLight.registerForNotification(
-                event: event,
-                callback: skyLightConnectionCallback,
-                context: nil
-            ) {
-                successCount += 1
-            }
+    // Register and unregister on the owning connection. Never hold the
+    // pending-events lock across a native call that can invoke us back.
+    private func update(_ action: NotificationChange, event: CGSEventType, connection: Int32) {
+        do {
+            try change(action, event, connection)
+            connections[event] = action == .install ? connection : nil
+        } catch {
+            logger.error("Could not \(action.rawValue) event \(event.rawValue) on connection \(connection): \(error.description, privacy: .public)")
         }
+    }
 
-        // windowClosed uses the per-window RegisterNotifyProc path
-        if isWindowClosedNotifyRegistered {
-            successCount += 1
-        } else {
-            let cid = skyLight.getMainConnectionID()
-            let cidContext = UnsafeMutableRawPointer(bitPattern: Int(cid))
-            if skyLight.registerNotifyProc(
-                event: .windowClosed,
-                callback: skyLightNotifyCallback,
-                context: cidContext
-            ) {
-                successCount += 1
-                isWindowClosedNotifyRegistered = true
-            }
+    func start(on connection: Int32, receive: @escaping (CGSWindowEvent) -> Void) {
+        guard listener == nil else { return }
+        for event in CGSEventType.allCases where event != .all && connections[event] == nil {
+            update(.install, event: event, connection: connection)
         }
-
-        isRegistered = successCount > 0
-        updateCallbackRegistrationState(isRegistered)
-
-        if isRegistered {
-            Self.logger.info("Event observer started with \(successCount) registrations")
-        } else {
-            Self.logger.error("Event observer failed to register any callbacks")
+        guard !connections.isEmpty else {
+            logger.error("Event observer failed to register any callbacks")
+            return
         }
+        listener = (UUID(), receive)
+        pending.withLock { $0 = SkyLightBatch() }
+        logger.info("Event observer started with \(self.connections.count) registrations")
     }
 
     func stop() {
-        let skyLight = SkyLight.shared
-
-        if isRegistered {
-            for event in Self.connectionEvents {
-                _ = skyLight.unregisterForNotification(
-                    event: event,
-                    callback: skyLightConnectionCallback
-                )
-            }
-
-            isRegistered = false
-        }
-
-        if isWindowClosedNotifyRegistered {
-            let cid = skyLight.getMainConnectionID()
-            let cidContext = UnsafeMutableRawPointer(bitPattern: Int(cid))
-            if skyLight.unregisterNotifyProc(
-                event: .windowClosed,
-                callback: skyLightNotifyCallback,
-                context: cidContext
-            ) {
-                isWindowClosedNotifyRegistered = false
-            }
-        }
-
-        updateCallbackRegistrationState(false)
-        Self.logger.info("Event observer stopped")
-    }
-
-    // MARK: - Per-window subscription
-
-    @discardableResult
-    func subscribeToWindows(_ windowIds: [UInt32]) -> Bool {
-        return SkyLight.shared.subscribeToWindowNotifications(windowIds)
-    }
-
-    // MARK: - Drain
-
-    fileprivate func drainPendingEventsOnMainRunLoop() {
-        let pendingDrain = skyLightPendingEvents.withLock { state -> [CGSWindowEvent] in
-            let events = state.orderedEvents
-            state.orderedEvents.removeAll(keepingCapacity: true)
-            state.pendingFrameWindowIds.removeAll(keepingCapacity: true)
-            state.drainScheduled = false
-            return events
-        }
-
-        guard isRegistered else { return }
-
-        for event in pendingDrain {
-            delegate?.skyLightEventObserver(self, didReceive: event)
+        pending.withLock { $0 = nil }
+        listener = nil
+        for (event, connection) in connections {
+            update(.remove, event: event, connection: connection)
         }
     }
 
-    private func updateCallbackRegistrationState(_ registered: Bool) {
-        if registered {
-            skyLightPendingEvents.withLock { $0.isRegistered = true }
-        } else {
-            skyLightPendingEvents.withLock { state in
-                state.isRegistered = false
-                state.drainScheduled = false
-                state.orderedEvents.removeAll(keepingCapacity: false)
-                state.pendingFrameWindowIds.removeAll(keepingCapacity: false)
-            }
-        }
-    }
-}
-
-// MARK: - Lock-protected pending event state
-
-private struct PendingEventState: Sendable {
-    var isRegistered = false
-    var drainScheduled = false
-    var orderedEvents: [CGSWindowEvent] = []
-    var pendingFrameWindowIds: Set<UInt32> = []
-}
-
-private let skyLightPendingEvents = OSAllocatedUnfairLock(
-    initialState: PendingEventState()
-)
-
-// MARK: - Event scheduling (called from arbitrary threads)
-
-private func scheduleDrain() {
-    let mainRunLoop = CFRunLoopGetMain()
-    CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
-        MainActor.assumeIsolated {
-            SkyLightEventObserver.shared.drainPendingEventsOnMainRunLoop()
-        }
-    }
-    CFRunLoopWakeUp(mainRunLoop)
-}
-
-private func enqueueEvent(_ event: CGSWindowEvent) {
-    let shouldSchedule = skyLightPendingEvents.withLock { state -> Bool in
-        guard state.isRegistered else { return false }
-
-        switch event {
-        case let .frameChanged(windowId):
-            // Coalesce: only keep one frameChanged per windowId in the buffer
-            if state.pendingFrameWindowIds.insert(windowId).inserted {
-                state.orderedEvents.append(event)
-            }
-
-        case let .destroyed(windowId, _), let .closed(windowId):
-            clearPendingFrame(windowId: windowId, state: &state)
-            state.orderedEvents.append(event)
-
-        case .created, .frontAppChanged, .titleChanged:
-            state.orderedEvents.append(event)
-        }
-
-        guard !state.drainScheduled else { return false }
-        state.drainScheduled = true
-        return true
+    nonisolated func enqueue(_ event: CGSWindowEvent) -> Bool {
+        pending.withLock { $0?.append(event) == true }
     }
 
-    if shouldSchedule {
-        scheduleDrain()
-    }
-}
-
-private func clearPendingFrame(
-    windowId: UInt32,
-    state: inout PendingEventState
-) {
-    guard state.pendingFrameWindowIds.remove(windowId) != nil else { return }
-    state.orderedEvents.removeAll { event in
-        if case let .frameChanged(pendingId) = event {
-            return pendingId == windowId
+    func drain() {
+        guard let listener else { return }
+        let batch = pending.withLock { $0?.take() ?? [] }
+        for case let event? in batch {
+            guard self.listener?.id == listener.id else { return }
+            listener.send(event)
         }
-        return false
     }
 }
 
@@ -276,7 +151,7 @@ enum DecodedSkyLightEvent: Equatable {
     }
 }
 
-private func handleRawEvent(
+func handleRawEvent(
     eventType: UInt32,
     data: UnsafeRawPointer?,
     length: Int
@@ -286,26 +161,11 @@ private func handleRawEvent(
     if case let .frontAppChanged(pid) = event {
         FocusLog.emit(source: .skylightFrontmost, pid: pid)
     }
-    enqueueEvent(event)
-}
-
-// MARK: - C callbacks (free functions, called on arbitrary threads)
-
-private func skyLightConnectionCallback(
-    event: UInt32,
-    data: UnsafeMutableRawPointer?,
-    length: Int,
-    context _: UnsafeMutableRawPointer?,
-    cid _: Int32
-) {
-    handleRawEvent(eventType: event, data: data, length: length)
-}
-
-private func skyLightNotifyCallback(
-    event: UInt32,
-    data: UnsafeMutableRawPointer?,
-    length: Int,
-    cid _: Int32
-) {
-    handleRawEvent(eventType: event, data: data, length: length)
+    let observer = SkyLightEventObserver.shared
+    guard observer.enqueue(event) else { return }
+    let runLoop = CFRunLoopGetMain()
+    CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+        MainActor.assumeIsolated { observer.drain() }
+    }
+    CFRunLoopWakeUp(runLoop)
 }

@@ -3,9 +3,9 @@ import AppKit
 import MCLog
 import MCWindowModel
 
-/// Bridges SkyLightEventObserver delegate events to the socket server.
+/// Bridges SkyLight events to the socket server.
 @MainActor
-final class EventBridge: SkyLightEventDelegate {
+final class EventBridge {
     let socketServer: SocketServer
     let focusTracker: AXFocusTracker
     let displayManager: DisplayManager
@@ -161,7 +161,11 @@ final class EventBridge: SkyLightEventDelegate {
                 + "fullscreen=\(info.hasFullscreenButton)\n"
         )
 
-        _ = SkyLightEventObserver.shared.subscribeToWindows([snap.windowId])
+        do {
+            try SkyLight.shared.subscribe(to: snap.windowId)
+        } catch {
+            logStderr("ADOPT: wid=\(snap.windowId) cannot subscribe. Relying on periodic checks. \(error)\n")
+        }
         setOwner(snap.pid, for: snap.windowId)
         socketServer.send(.windowCreated(info))
         if case .bySweep = found {
@@ -192,10 +196,7 @@ final class EventBridge: SkyLightEventDelegate {
         }
     }
 
-    func skyLightEventObserver(
-        _: SkyLightEventObserver,
-        didReceive event: CGSWindowEvent
-    ) {
+    func receive(_ event: CGSWindowEvent) {
         switch event {
         case .created(let windowId, _):
             guard let snap = SkyLightQuery.queryWindow(windowId),

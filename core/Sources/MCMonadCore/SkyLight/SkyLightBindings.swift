@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - SkyLight event type enum
 
-enum CGSEventType: UInt32, Sendable {
+enum CGSEventType: UInt32, CaseIterable, Sendable {
     case windowClosed = 804
     case windowMoved = 806
     case windowResized = 807
@@ -12,6 +12,24 @@ enum CGSEventType: UInt32, Sendable {
     case spaceWindowDestroyed = 1326
     case frontmostApplicationChanged = 1508
     case all = 0xFFFF_FFFF
+}
+
+enum NotificationChange: String { case install, remove }
+
+enum RegistrationFailure: Error, CustomStringConvertible {
+    case noConnection
+    case refused(Int32)
+
+    static func check(_ status: Int32) throws(RegistrationFailure) {
+        guard status == 0 else { throw .refused(status) }
+    }
+
+    var description: String {
+        switch self {
+        case .noConnection: "SkyLight has no main connection for window events"
+        case .refused(let code): "SkyLight refused the notification request with status \(code)"
+        }
+    }
 }
 
 // MARK: - Window server snapshot
@@ -237,47 +255,33 @@ final class SkyLight: Sendable {
 
     // MARK: - Notifications
 
-    func registerForNotification(
-        event: CGSEventType,
-        callback: @escaping ConnectionNotifyCallback,
-        context: UnsafeMutableRawPointer? = nil
-    ) -> Bool {
+    // Keep a single C function pointer per ABI for both installation and removal.
+    private static let connectionEvent: ConnectionNotifyCallback = { type, data, length, _, _ in
+        handleRawEvent(eventType: type, data: data, length: length)
+    }
+    private static let globalEvent: NotifyCallback = { type, data, length, _ in
+        handleRawEvent(eventType: type, data: data, length: length)
+    }
+
+    func change(_ action: NotificationChange, event: CGSEventType, connection cid: Int32)
+        throws(RegistrationFailure) {
+        let status: Int32
+        if event == .windowClosed {
+            let update = action == .install ? _registerNotifyProc : _unregisterNotifyProc
+            status = update(Self.globalEvent, event.rawValue, UnsafeMutableRawPointer(bitPattern: Int(cid)))
+        } else {
+            guard cid != 0 else { throw .noConnection }
+            status = action == .install
+                ? _registerConnectionNotifyProc(cid, Self.connectionEvent, event.rawValue, nil)
+                : _unregisterConnectionNotifyProc(cid, Self.connectionEvent, event.rawValue)
+        }
+        try RegistrationFailure.check(status)
+    }
+
+    func subscribe(to window: UInt32) throws(RegistrationFailure) {
         let cid = getMainConnectionID()
-        guard cid != 0 else { return false }
-        return _registerConnectionNotifyProc(cid, callback, event.rawValue, context) == 0
-    }
-
-    func unregisterForNotification(
-        event: CGSEventType,
-        callback: @escaping ConnectionNotifyCallback
-    ) -> Bool {
-        let cid = getMainConnectionID()
-        guard cid != 0 else { return false }
-        return _unregisterConnectionNotifyProc(cid, callback, event.rawValue) == 0
-    }
-
-    func registerNotifyProc(
-        event: CGSEventType,
-        callback: @escaping NotifyCallback,
-        context: UnsafeMutableRawPointer? = nil
-    ) -> Bool {
-        _registerNotifyProc(callback, event.rawValue, context) == 0
-    }
-
-    func unregisterNotifyProc(
-        event: CGSEventType,
-        callback: @escaping NotifyCallback,
-        context: UnsafeMutableRawPointer? = nil
-    ) -> Bool {
-        _unregisterNotifyProc(callback, event.rawValue, context) == 0
-    }
-
-    func subscribeToWindowNotifications(_ windowIds: [UInt32]) -> Bool {
-        guard !windowIds.isEmpty else { return true }
-        let cid = getMainConnectionID()
-        guard cid != 0 else { return false }
-        return windowIds.withUnsafeBufferPointer { buffer in
-            _requestNotificationsForWindows(cid, buffer.baseAddress!, Int32(windowIds.count))
-        } == 0
+        guard cid != 0 else { throw .noConnection }
+        let status = withUnsafePointer(to: window) { _requestNotificationsForWindows(cid, $0, 1) }
+        try RegistrationFailure.check(status)
     }
 }

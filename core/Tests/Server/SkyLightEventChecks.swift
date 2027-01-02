@@ -68,4 +68,125 @@ enum SkyLightEventChecks {
             #expect(DecodedSkyLightEvent.decode(type, data: nil, length: 0) == .ignored)
         }
     }
+
+    @Test static func notificationFailureKeepsTheNativeStatus() throws {
+        try RegistrationFailure.check(0)
+        do {
+            try RegistrationFailure.check(-101)
+            Issue.record("A rejected subscription was treated as active")
+        } catch {
+            guard case .refused(-101) = error else {
+                Issue.record("Expected original notification status -101, got \(error)")
+                return
+            }
+            #expect(error.description.contains("-101"))
+        }
+    }
+
+    @Test static func oneWakePerBatchAndOneSlotPerLiveFrame() {
+        var batch = SkyLightBatch()
+        let input: [CGSWindowEvent] = [
+            .frameChanged(windowId: 1), .titleChanged(windowId: 1), .frameChanged(windowId: 1),
+            .frameChanged(windowId: 2), .frontAppChanged(pid: 8), .frameChanged(windowId: 3),
+            .closed(windowId: 1), .destroyed(windowId: 2, spaceId: 1),
+            .created(windowId: 2, spaceId: 2), .frameChanged(windowId: 2), .frameChanged(windowId: 3),
+        ]
+        for (index, event) in input.enumerated() {
+            #expect(batch.append(event) == (index == 0))
+        }
+        #expect(batch.take().compactMap { $0 } == [
+            .titleChanged(windowId: 1), .frontAppChanged(pid: 8), .frameChanged(windowId: 3),
+            .closed(windowId: 1), .destroyed(windowId: 2, spaceId: 1),
+            .created(windowId: 2, spaceId: 2), .frameChanged(windowId: 2),
+        ])
+    }
+
+    @MainActor @Test static func registrationUsesOriginalConnectionAndRetainsFailedCleanup() {
+        var attached: [CGSEventType: Int32] = [:]
+        var failRemove = true
+        var installs = 0
+        let observer = SkyLightEventObserver { (action, event, cid) throws(RegistrationFailure) in
+            #expect(event != .all)
+            switch action {
+            case .install:
+                installs += 1
+                if cid == 0 { throw .noConnection }
+                if event == .windowResized { throw .refused(42) }
+                #expect(attached[event] == nil)
+                attached[event] = cid
+            case .remove:
+                #expect(attached[event] == cid)
+                if event == .windowClosed, failRemove {
+                    failRemove = false
+                    throw .refused(43)
+                }
+                attached[event] = nil
+            }
+        }
+        let title = CGSWindowEvent.titleChanged(windowId: 11)
+        var received: [CGSWindowEvent] = []
+        observer.start(on: 0) { _ in Issue.record("No callbacks were registered") }
+        #expect(!observer.enqueue(title))
+        observer.start(on: 1) { received.append($0) }
+        observer.start(on: 2) { _ in Issue.record("Duplicate start replaced the listener") }
+        #expect(installs == 14 && attached.count == 6)
+        #expect(observer.enqueue(title))
+        observer.stop()
+        #expect(attached == [.windowClosed: 1])
+        observer.drain()
+        #expect(!observer.enqueue(title) && received.isEmpty)
+        observer.start(on: 2) { received.append($0) }
+        #expect(installs == 20 && attached[.windowClosed] == 1 && attached[.windowMoved] == 2)
+        #expect(observer.enqueue(title))
+        observer.drain()
+        #expect(received == [title])
+        observer.stop()
+        #expect(attached.isEmpty)
+    }
+
+    @MainActor @Test static func aRestartDuringDeliveryCannotRedirectTheRemainingBatch() {
+        let observer = SkyLightEventObserver { _, _, _ in }
+        var deliveries = 0
+        observer.start(on: 12) { _ in
+            deliveries += 1
+            observer.stop()
+            observer.start(on: 12) { _ in Issue.record("Old event reached replacement listener") }
+        }
+        #expect(observer.enqueue(.closed(windowId: 2)))
+        #expect(!observer.enqueue(.closed(windowId: 3)))
+        observer.drain()
+        #expect(deliveries == 1)
+        observer.stop()
+    }
+
+    @MainActor @Test static func simultaneousCallbacksShareOneWakeup() async {
+        let observer = SkyLightEventObserver { _, _, _ in }
+        var frames: [UInt32] = []
+        var titles: [UInt32] = []
+        observer.start(on: 11) { event in
+            if case let .frameChanged(id) = event { frames.append(id) }
+            if case let .titleChanged(id) = event { titles.append(id) }
+        }
+        let wakes = await withTaskGroup(of: Int.self) { tasks in
+            for worker in UInt32(0)..<8 {
+                tasks.addTask {
+                    var requested = 0
+                    for i in UInt32(0)..<32 {
+                        if observer.enqueue(.frameChanged(windowId: i)) { requested += 1 }
+                        if observer.enqueue(.titleChanged(windowId: 32 * worker + i)) { requested += 1 }
+                    }
+                    return requested
+                }
+            }
+            var total = 0
+            for await count in tasks { total += count }
+            return total
+        }
+        #expect(wakes == 1)
+        observer.drain()
+        observer.drain()
+        #expect(frames.sorted() == Array(0..<UInt32(32)))
+        #expect(titles.sorted() == Array(0..<UInt32(256)))
+        observer.stop()
+    }
 }

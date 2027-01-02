@@ -45,15 +45,6 @@ pub enum Interrupt {
     ParentGone,
 }
 
-impl Interrupt {
-    const fn message(self) -> &'static str {
-        match self {
-            Self::Signal => "stopped; normal sleep is back",
-            Self::ParentGone => "mcmonad went away; normal sleep is back",
-        }
-    }
-}
-
 /// Everything a session does to the world.
 pub trait Host {
     fn now(&self) -> u64;
@@ -111,6 +102,8 @@ impl Outcome {
 }
 
 const GUARD_MISSING: &str = "the guard is not keeping the Mac awake: allow MCMonadCore in System Settings > General > Login Items & Extensions";
+const GUARD_UNANSWERED: &str = "the guard did not answer: normal sleep is back, but the Mac was not put to sleep";
+const GUARD_ANSWER: Duration = Duration::from_secs(10);
 
 /// Run one session to its end.
 pub fn run_session(host: &impl Host, pace: Pace, minutes: u64, floor: u8) -> Outcome {
@@ -125,30 +118,55 @@ pub fn run_session(host: &impl Host, pace: Pace, minutes: u64, floor: u8) -> Out
         Ok(s) => s,
         Err(e) => return finish(host, Outcome::Refused, e.to_string(), None),
     };
-    if let Err(e) = host.lease(Some(session.lease(std::process::id(), Want::Awake, host.now()))) {
+    let request = |want| Some(session.lease(std::process::id(), want, host.now()));
+    if let Err(e) = host.lease(request(Want::Awake)) {
         return finish(host, Outcome::Failed, format!("writing the lease failed: {e}"), None);
     }
     host.log(&format!("start {session:?}"));
-    match lock_and_confirm(host, pace) {
-        Ok(()) => {}
-        Err(Stop::Interrupted(why)) => return end(host, None, why.message().into()),
-        Err(Stop::Failed(e)) => {
-            take_back(host);
-            return finish(host, Outcome::Failed, format!("locking the screen failed: {e}"), None);
+
+    // The guard taking a sleep request is the only transfer of ownership.
+    let update_lease = |next| host.lease(next).inspect_err(|e| host.log(&format!("lease {e}"))).is_ok();
+    let (outcome, line, warning) = match keep_awake(host, pace, &session, &o) {
+        Ok(Sleep(line)) if update_lease(request(Want::Sleep)) && host.lease_taken(GUARD_ANSWER) => {
+            return finish(host, Outcome::Ended, line, None);
         }
+        Ok(Sleep(line)) => (Outcome::Ended, line, Some(GUARD_UNANSWERED.into())),
+        Err(Stop::LockFailed(e)) => (Outcome::Failed, format!("locking the screen failed: {e}"), None),
+        Err(Stop::Restore(line)) => (Outcome::Ended, line.into(), None),
+    };
+    update_lease(None);
+    finish(host, outcome, line, warning)
+}
+
+/// A safety stop asks the guard to put the Mac to sleep now.
+struct Sleep(String);
+
+enum Stop {
+    LockFailed(String),
+    Restore(&'static str),
+}
+
+impl From<Interrupt> for Stop {
+    fn from(why: Interrupt) -> Self {
+        Self::Restore(match why {
+            Interrupt::Signal => "stopped; normal sleep is back",
+            Interrupt::ParentGone => "mcmonad went away; normal sleep is back",
+        })
     }
+}
+
+fn keep_awake(host: &impl Host, pace: Pace, session: &Session, initial: &Observation) -> Result<Sleep, Stop> {
+    lock_and_confirm(host, pace)?;
     let running = |o: &Observation, warning| {
-        Report { warning, holders: host.holders(), ..Report::new(Phase::Running, awake_core::describe(&session, o)) }
+        Report { warning, holders: host.holders(), ..Report::new(Phase::Running, awake_core::describe(session, o)) }
     };
     let darken = || host.display_off().err().map(|e| format!("turning the display off failed: {e}"));
-    let mut last = running(&o, darken());
+    let mut last = running(initial, darken());
     host.report(&last);
     let mut ticks: u32 = 0;
     let mut failures: u32 = 0;
     loop {
-        if let Err(why) = host.wait(pace.every) {
-            return end(host, None, why.message().into());
-        }
+        host.wait(pace.every)?;
         ticks += 1;
         let o = match observe(host) {
             Ok(o) => {
@@ -160,17 +178,17 @@ pub fn run_session(host: &impl Host, pace: Pace, minutes: u64, floor: u8) -> Out
                 host.log(&format!("observe {e}"));
                 continue;
             }
-            Err(_) => return end(host, Some(&session), "could not look at the Mac three times in a row".into()),
+            Err(_) => return Ok(Sleep("could not look at the Mac three times in a row".into())),
         };
         // The session's own end comes first: when time is up, the guard is
         // still holding (the lease has LEASE_GRACE to run) and gets asked to
         // sleep, instead of being blamed.
-        let (lock, display_off) = match awake_core::tick(&session, &o) {
-            Tick::End(reason) => return end(host, Some(&session), format!("{reason}; the Mac goes to sleep")),
+        let (lock, display_off) = match awake_core::tick(session, &o) {
+            Tick::End(reason) => return Ok(Sleep(format!("{reason}; the Mac goes to sleep"))),
             Tick::Continue { lock, display_off } => (lock, display_off),
         };
         if ticks >= pace.guard_grace && !host.sleep_disabled().unwrap_or(false) {
-            return end(host, None, GUARD_MISSING.into());
+            return Err(Stop::Restore(GUARD_MISSING));
         }
         let mut warning = None;
         if lock {
@@ -233,28 +251,17 @@ pub fn check(host: &impl Host, length: &str, floor: u8) -> Check {
     }
 }
 
-enum Stop {
-    Interrupted(Interrupt),
-    Failed(String),
-}
-
 /// Lock, then wait until macOS says the screen is locked. A session never
 /// goes on with a lock that did not take.
 fn lock_and_confirm(host: &impl Host, pace: Pace) -> Result<(), Stop> {
-    host.lock().map_err(Stop::Failed)?;
+    host.lock().map_err(Stop::LockFailed)?;
     for _ in 0..pace.lock_checks {
-        host.wait(pace.lock_settle).map_err(Stop::Interrupted)?;
+        host.wait(pace.lock_settle)?;
         if host.observe().is_ok_and(|m| m.locked) {
             return Ok(());
         }
     }
-    Err(Stop::Failed("macOS still reports the screen unlocked".into()))
-}
-
-fn take_back(host: &impl Host) {
-    if let Err(e) = host.lease(None) {
-        host.log(&format!("lease {e}"));
-    }
+    Err(Stop::LockFailed("macOS still reports the screen unlocked".into()))
 }
 
 fn finish(host: &impl Host, outcome: Outcome, line: String, warning: Option<String>) -> Outcome {
@@ -269,27 +276,6 @@ fn finish(host: &impl Host, outcome: Outcome, line: String, warning: Option<Stri
     }
     host.report(&Report { warning, ..Report::new(phase, line) });
     outcome
-}
-
-/// How long a session waits for the guard to act on its request to sleep.
-const GUARD_ANSWER: Duration = Duration::from_secs(10);
-
-/// End a session: `Some(session)` asks the guard to restore and sleep now, and
-/// waits for it to; `None` removes the lease and returns normal sleep.
-fn end(host: &impl Host, sleep_for: Option<&Session>, why: String) -> Outcome {
-    let handed_off = sleep_for.is_some_and(|session| {
-        let asked = host.lease(Some(session.lease(std::process::id(), Want::Sleep, host.now())));
-        if let Err(e) = &asked {
-            host.log(&format!("lease {e}"));
-        }
-        asked.is_ok() && host.lease_taken(GUARD_ANSWER)
-    });
-    if !handed_off {
-        take_back(host);
-    }
-    let warning = (sleep_for.is_some() && !handed_off)
-        .then(|| "the guard did not answer: normal sleep is back, but the Mac was not put to sleep".into());
-    finish(host, Outcome::Ended, why, warning)
 }
 
 fn already_running(pid: u32) -> String {
@@ -655,19 +641,28 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LeaseAction {
+        Write(Lease),
+        Wait(Duration),
+        Remove,
+    }
+
     struct Fake {
         mac: Mutex<MacState>,
         /// Applied to `mac` at the given wait.
         script: Mutex<Vec<(u32, MacState)>>,
         waits: Mutex<u32>,
         clock: Mutex<u64>,
-        leases: Mutex<Vec<Option<Lease>>>,
+        leases: Mutex<Vec<LeaseAction>>,
         reports: Mutex<Vec<Report>>,
         locks: Mutex<u32>,
         darkens: Mutex<u32>,
         guard: AtomicBool,
         guard_takes_sleep: bool,
-        lock_takes: bool,
+        lock_result: Result<bool, &'static str>,
+        failed_write: Option<Want>,
+        remove_fails: bool,
         other: Option<u32>,
         interrupt_at: Option<(u32, Interrupt)>,
         observe_fails_after: Option<(u32, u32)>,
@@ -697,7 +692,9 @@ mod tests {
             darkens: Mutex::new(0),
             guard: AtomicBool::new(true),
             guard_takes_sleep: true,
-            lock_takes: true,
+            lock_result: Ok(true),
+            failed_write: None,
+            remove_fails: false,
             other: None,
             interrupt_at: None,
             observe_fails_after: None,
@@ -720,7 +717,7 @@ mod tests {
         }
         fn lock(&self) -> Result<(), String> {
             *self.locks.lock().unwrap() += 1;
-            if self.lock_takes {
+            if self.lock_result? {
                 self.mac.lock().unwrap().locked = true;
             }
             Ok(())
@@ -731,13 +728,15 @@ mod tests {
             Ok(())
         }
         fn lease(&self, lease: Option<Lease>) -> Result<(), String> {
-            self.leases.lock().unwrap().push(lease);
-            Ok(())
-        }
-        fn lease_taken(&self, _: Duration) -> bool {
-            if self.guard_takes_sleep {
-                self.leases.lock().unwrap().push(None); // the guard removes it
+            self.leases.lock().unwrap().push(lease.map_or(LeaseAction::Remove, LeaseAction::Write));
+            match lease {
+                Some(l) if self.failed_write == Some(l.want) => Err("write denied".into()),
+                None if self.remove_fails => Err("remove denied".into()),
+                _ => Ok(()),
             }
+        }
+        fn lease_taken(&self, within: Duration) -> bool {
+            self.leases.lock().unwrap().push(LeaseAction::Wait(within));
             self.guard_takes_sleep
         }
         fn sleep_disabled(&self) -> Result<bool, String> {
@@ -775,7 +774,7 @@ mod tests {
         fn last_report(&self) -> Report {
             self.reports.lock().unwrap().last().cloned().unwrap()
         }
-        fn leases(&self) -> Vec<Option<Lease>> {
+        fn leases(&self) -> Vec<LeaseAction> {
             self.leases.lock().unwrap().clone()
         }
     }
@@ -805,15 +804,17 @@ mod tests {
         let f = fake();
         f.guard.store(false, Ordering::SeqCst);
         assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Ended);
-        assert_eq!(f.leases().last(), Some(&None), "lease removed, no sleep asked");
+        assert_release_attempt(&f);
         assert!(f.last_report().line.contains("Login Items"));
     }
 
     #[test]
     fn a_lock_that_does_not_take_starts_nothing() {
-        let f = Fake { lock_takes: false, ..fake() };
+        let f = Fake { lock_result: Ok(false), ..fake() };
         assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Failed);
-        assert_eq!(f.leases().last(), Some(&None), "the lease is taken back");
+        assert_release_attempt(&f);
+        assert_eq!(*f.waits.lock().unwrap(), NATIVE_PACE.lock_checks);
+        assert_eq!(*f.darkens.lock().unwrap(), 0);
         let r = f.last_report();
         assert_eq!(r.phase, Phase::Failed);
         assert!(r.line.contains("unlocked"), "{r:?}");
@@ -834,10 +835,15 @@ mod tests {
     #[test]
     fn a_stop_or_a_vanished_parent_restores_sleep_without_sleeping() {
         for (why, words) in [(Interrupt::Signal, "stopped"), (Interrupt::ParentGone, "mcmonad went away")] {
-            let f = Fake { interrupt_at: Some((8, why)), ..fake() };
-            assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Ended);
-            assert_eq!(f.leases().last(), Some(&None), "{why:?}: lease removed, no sleep asked");
-            assert!(f.last_report().line.starts_with(words), "{why:?}");
+            let last_check = NATIVE_PACE.lock_checks;
+            for at in [1, last_check, last_check + 1, 8] {
+                let f = Fake { lock_result: Ok(false), interrupt_at: Some((at, why)), ..fake() };
+                f.script.lock().unwrap().push((last_check, MacState { locked: true, ..mac() }));
+                assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Ended);
+                assert_release_attempt(&f);
+                assert_eq!(*f.darkens.lock().unwrap(), u32::from(at > last_check));
+                assert_eq!(f.last_report().line, format!("{words}; normal sleep is back"));
+            }
         }
     }
 
@@ -873,24 +879,75 @@ mod tests {
     }
 
     #[test]
-    fn heat_ends_it() {
+    fn heat_ends_it_even_when_the_guard_grace_period_just_ran_out() {
         let f = fake();
-        f.script.lock().unwrap().push((3, MacState { thermal: Thermal::Serious, locked: true, ..mac() }));
+        f.guard.store(false, Ordering::SeqCst);
+        let at = 1 + NATIVE_PACE.guard_grace;
+        f.script.lock().unwrap().push((at, MacState { thermal: Thermal::Serious, locked: true, ..mac() }));
         assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Ended);
         assert_eq!(f.last_report().line, "the Mac got hot (Serious); the Mac goes to sleep");
         assert_asked_sleep(&f);
     }
 
-    /// The session wrote a sleep request that is still good, and only the
-    /// guard took it away.
+    fn assert_release_attempt(f: &Fake) {
+        use LeaseAction::*;
+        let actions = f.leases();
+        assert!(matches!(actions.as_slice(), [Write(Lease { want: Want::Awake, .. }), Remove]), "{actions:?}");
+    }
+
     fn assert_asked_sleep(f: &Fake) {
-        let l = f.leases();
-        assert!(matches!(l.first(), Some(Some(Lease { want: Want::Awake, .. }))), "{l:?}");
-        match l[l.len() - 2] {
-            Some(Lease { want: Want::Sleep, until, .. }) => assert!(until > f.now(), "an expired request: {l:?}"),
-            other => panic!("no sleep request: {other:?} in {l:?}"),
+        use LeaseAction::*;
+        let actions = f.leases();
+        assert!(matches!(actions.as_slice(),
+            [Write(Lease { want: Want::Awake, .. }), Write(Lease { want: Want::Sleep, until, .. }), Wait(timeout)]
+            if *until > f.now() && *timeout == Duration::from_secs(10)
+        ), "{actions:?}");
+    }
+
+    #[test]
+    fn only_a_successful_lease_write_creates_a_cleanup_obligation() {
+        let f = Fake { failed_write: Some(Want::Awake), ..fake() };
+        assert_eq!(run_session(&f, NATIVE_PACE, 1, 20), Outcome::Failed);
+        assert!(matches!(f.leases().as_slice(), [LeaseAction::Write(Lease { want: Want::Awake, .. })]));
+        assert_eq!(*f.locks.lock().unwrap(), 0);
+        let denied = Report::new(Phase::Failed, "writing the lease failed: write denied");
+        assert_eq!(*f.reports.lock().unwrap(), [denied]);
+
+        let g = Fake { lock_result: Err("lock denied"), remove_fails: true, ..fake() };
+        assert_eq!(run_session(&g, NATIVE_PACE, 1, 20), Outcome::Failed);
+        assert_release_attempt(&g);
+        assert_eq!(*g.darkens.lock().unwrap(), 0);
+        let failed = Report::new(Phase::Failed, "locking the screen failed: lock denied");
+        assert_eq!(*g.reports.lock().unwrap(), [failed]);
+        assert_eq!(
+            &g.logs.lock().unwrap()[1..],
+            ["lease remove denied", "failed locking the screen failed: lock denied"]
+        );
+    }
+
+    #[test]
+    fn a_sleep_request_transfers_cleanup_only_after_acknowledgement() {
+        use LeaseAction::*;
+        // Start at 1000, confirm after one second and notice expiry at 1061.
+        let pid = std::process::id();
+        let awake = Write(Lease { pid, until: 1120, want: Want::Awake });
+        let sleep = Write(Lease { pid, until: 1121, want: Want::Sleep });
+        let wait = Wait(Duration::from_secs(10));
+        for (failed_write, guard_takes_sleep, expected, errors) in [
+            (None, true, vec![awake, sleep, wait], vec![]),
+            (None, false, vec![awake, sleep, wait, Remove], vec!["lease remove denied"]),
+            (Some(Want::Sleep), true, vec![awake, sleep, Remove], vec!["lease write denied", "lease remove denied"]),
+        ] {
+            let f = Fake { failed_write, guard_takes_sleep, remove_fails: true, ..fake() };
+            assert_eq!(run_session(&f, NATIVE_PACE, 1, 20), Outcome::Ended);
+            assert_eq!(f.leases(), expected);
+            let logs = f.logs.lock().unwrap();
+            assert_eq!(&logs[1..logs.len() - 1], errors);
+            let r = f.last_report();
+            assert_eq!(r.phase, Phase::Ended);
+            assert_eq!(r.line, "time is up; the Mac goes to sleep");
+            assert_eq!(r.warning.is_some(), failed_write.is_some() || !guard_takes_sleep);
         }
-        assert_eq!(l.last(), Some(&None), "{l:?}");
     }
 
     #[test]
@@ -900,7 +957,7 @@ mod tests {
         assert_eq!(run_session(&f, NATIVE_PACE, 30, 20), Outcome::Ended);
         let r = f.last_report();
         assert!(r.warning.as_deref().is_some_and(|w| w.contains("not put to sleep")), "{r:?}");
-        assert_eq!(f.leases().last(), Some(&None), "the session removed its own request");
+        assert_eq!(f.leases().last(), Some(&LeaseAction::Remove), "the session removed its own request");
         assert!(f.logs.lock().unwrap().last().is_some_and(|l| l.starts_with("end ") && l.contains("not put to sleep")));
     }
 
@@ -923,9 +980,9 @@ mod tests {
         assert_asked_sleep(&persistent);
 
         // Interrupt during lock confirmation takes back the lease without sleeping.
-        let interrupted = Fake { lock_takes: false, interrupt_at: Some((1, Interrupt::Signal)), ..fake() };
+        let interrupted = Fake { lock_result: Ok(false), interrupt_at: Some((1, Interrupt::Signal)), ..fake() };
         assert_eq!(run_session(&interrupted, NATIVE_PACE, 30, 20), Outcome::Ended);
-        assert_eq!(interrupted.leases().last(), Some(&None));
+        assert_release_attempt(&interrupted);
         assert!(interrupted.last_report().line.starts_with("stopped"));
 
         // Report formatting covers all phases and warnings.

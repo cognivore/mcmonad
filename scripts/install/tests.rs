@@ -142,6 +142,60 @@ fn failed_preparation_and_compilation_preserve_both_old_apps() {
 }
 
 #[test]
+fn each_directory_reverses_the_operation_that_installed_it() {
+    for existing in APPS {
+        isolated(|dir| {
+            let old = dir.join(existing);
+            fs::create_dir(&old).unwrap();
+            fs::write(old.join("version"), "old").unwrap();
+            let result = install(
+                dir,
+                |stage| {
+                    write_pair(stage, "new");
+                    Ok(())
+                },
+                || {
+                    for name in APPS {
+                        assert_eq!(fs::read(dir.join(name).join("version")).unwrap(), b"new");
+                    }
+                    Err(Failure::Invalid("Configuration failed"))
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(Failure::Invalid("Configuration failed"))
+            ));
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+            assert_eq!(fs::read(old.join("version")).unwrap(), b"old");
+        });
+    }
+}
+
+#[test]
+fn a_conflicting_core_is_rejected_before_and_after_staging() {
+    isolated(|dir| {
+        let link = dir.join(CORE);
+        let reusable = || reusable(dir, None, Signing::Original);
+        let result = pair::install(
+            dir,
+            reusable,
+            |stage| {
+                write_pair(stage, "new");
+                symlink(dir.join("elsewhere"), &link).unwrap();
+                Ok(())
+            },
+            || panic!("A conflict must stop the installation before compilation"),
+        );
+        for error in [result.unwrap_err(), reusable().unwrap_err()] {
+            assert!(matches!(error, Failure::Invalid(message)
+                if message.contains("real application directory")));
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(link.is_symlink());
+    });
+}
+
+#[test]
 fn failed_second_swap_reverses_the_first_without_touching_a_link() {
     isolated(|dir| {
         fs::create_dir(dir.join(APP)).unwrap();

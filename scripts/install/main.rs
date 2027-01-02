@@ -279,11 +279,9 @@ fn reusable(apps: &Path, expected: Option<BuildId>, signing: Signing) -> Result<
     let mut complete = true;
     for name in APPS {
         let app = apps.join(name);
-        match app.symlink_metadata() {
-            Ok(m) if m.is_dir() => identify(&app, name)?,
-            Ok(_) => return Err(Failure::Invalid("Expected a real application directory. Move the conflicting file or symlink aside.")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => complete = false,
-            Err(e) => return Err(Failure::Io("inspect the installed application", e)),
+        match pair::destination(&app)? {
+            pair::Rename::Swap => identify(&app, name)?,
+            pair::Rename::Exclusive => complete = false,
         }
     }
     if !complete || expected.is_none() {

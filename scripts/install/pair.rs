@@ -6,53 +6,49 @@ use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io;
 use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const RENAME_SWAP: u32 = 2;
-const RENAME_EXCL: u32 = 4;
+// Darwin's RENAME_SWAP and RENAME_EXCL are their own inverses when
+// the source and destination are reversed.
+#[derive(Clone, Copy)]
+pub(super) enum Rename {
+    Swap = 2,
+    Exclusive = 4,
+}
+
+pub(super) fn destination(path: &Path) -> Result<Rename> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(Rename::Swap),
+        Ok(_) => Err(Failure::Invalid(
+            "Expected a real application directory. Move the conflicting file or symlink aside.",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Rename::Exclusive),
+        Err(e) => Err(Failure::Io("inspect the installed application", e)),
+    }
+}
 
 unsafe extern "C" {
     fn renamex_np(from: *const i8, to: *const i8, flags: u32) -> i32;
 }
 
-fn rename(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+fn rename(from: &Path, to: &Path, mode: Rename) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both path buffers are NUL-terminated and live across the syscall.
-    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), mode as u32) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
     }
 }
 
-struct Change {
-    staged: PathBuf,
-    installed: PathBuf,
-    mode: u32,
-}
-
-impl Change {
-    fn publish(source: &Path, target: &Path, app: &str) -> Result<Self> {
-        let staged = source.join(app);
-        let installed = target.join(app);
-        let mode = match installed.symlink_metadata() {
-            Ok(m) if m.is_dir() => RENAME_SWAP,
-            Ok(_) => return Err(Failure::Invalid("Expected a real application directory. Move the conflicting file or symlink aside.")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => RENAME_EXCL,
-            Err(e) => return Err(Failure::Io("inspect the installed application", e)),
-        };
-        rename(&staged, &installed, mode).step("put the signed application in place")?;
-        Ok(Self {
-            staged,
-            installed,
-            mode,
-        })
-    }
-
-    fn undo(self) -> io::Result<()> {
-        rename(&self.installed, &self.staged, self.mode)
-    }
+// Check again after staging. Only a completed move has an undo action.
+fn publish(stage: &Path, target: &Path, name: &str) -> Result<impl FnOnce() -> io::Result<()>> {
+    let staged = stage.join(name);
+    let installed = target.join(name);
+    let mode = destination(&installed)?;
+    rename(&staged, &installed, mode).step("put the signed application in place")?;
+    Ok(move || rename(&installed, &staged, mode))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,7 +97,7 @@ pub fn install(
     let mut applied = Vec::with_capacity(APPS.len());
     let outcome = prepare(&stage).and_then(|()| {
         for name in APPS {
-            applied.push(Change::publish(&stage, target, name)?);
+            applied.push(publish(&stage, target, name)?);
         }
         finish()
     });
@@ -109,7 +105,7 @@ pub fn install(
         let failures: Vec<_> = applied
             .into_iter()
             .rev()
-            .filter_map(|change| change.undo().err())
+            .filter_map(|undo| undo().err())
             .collect();
         if !failures.is_empty() {
             // One or more old bundles are still here. Never clean those up.

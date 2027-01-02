@@ -366,10 +366,5 @@ replaceWindowIdentity old new ws
             Nothing   -> W.floating ws
         }
   where
-    replaceInWorkspace wsp = wsp { W.stack = fmap replaceInStack (W.stack wsp) }
-    replaceInStack stk = stk
-        { W.focus = sub (W.focus stk)
-        , W.up    = map sub (W.up stk)
-        , W.down  = map sub (W.down stk)
-        }
+    replaceInWorkspace wsp = wsp { W.stack = fmap (fmap sub) (W.stack wsp) }
     sub w = if w == old then new else w

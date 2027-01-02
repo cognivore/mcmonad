@@ -73,7 +73,9 @@ fn run() -> Result<(), Failure> {
             cmd.arg("--jobs").arg(jobs.to_string());
         }
         if task == "test" {
-            cmd.arg("--xunit-output").arg(&report);
+            // AppKit launch and the local socket fixtures share one main actor.
+            // Keep each real reply deadline independent of unrelated UI tests.
+            cmd.arg("--no-parallel").arg("--xunit-output").arg(&report);
         }
         let status = cmd
             .status()

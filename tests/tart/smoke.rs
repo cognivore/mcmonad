@@ -54,26 +54,29 @@ fn accessibility(guest: &Guest, password: Option<&[u8]>) -> Run<()> {
         let message = guest.ui(r#"tell process "universalAccessAuthWarn" to get value of every static text of window "Accessibility Access""#)?;
         Ok((!message.contains("MCMonadCore")).then(|| "a different request".into()))
     })?;
-    guest.ui(r#"tell process "universalAccessAuthWarn" to click button "Open System Settings" of window "Accessibility Access""#)?;
+    guest.ui_step("Opening the Accessibility pane in the guest",
+        r#"tell process "universalAccessAuthWarn" to click button "Open System Settings" of window "Accessibility Access""#)?;
     wait("the disabled MCMonadCore checkbox", 30, || {
         Ok((value()? != "0").then(|| "no unchecked row".into()))
     })?;
     if let Some(password) = password {
-        guest.ui(&format!("{settings}click {checkbox}"))?;
+        guest.ui_step("Selecting the unchecked MCMonadCore row", &format!("{settings}click {checkbox}"))?;
         wait("the guest's focused secure field", 15, || {
             let sheet = guest.ui(r#"tell process "System Settings" to get {frontmost, name of window 1, subrole of (first text field of sheet 1 of window "Accessibility" whose focused is true), name of button "Modify Settings" of sheet 1 of window 1}"#)?;
             Ok((sheet != "true, Accessibility, AXSecureTextField, Modify Settings")
                 .then(|| "an unexpected sheet or focus".into()))
         })?;
         guest.type_into_sheet(password)?;
-        guest.ui(r#"tell process "System Settings" to click button "Modify Settings" of sheet 1 of window "Accessibility""#)?;
+        guest.ui_step("Confirming the guest Accessibility change",
+            r#"tell process "System Settings" to click button "Modify Settings" of sheet 1 of window "Accessibility""#)?;
     } else {
         eprintln!("Enable only MCMonadCore in the guest's Accessibility pane and leave the pane open.");
     }
     wait("the MCMonadCore Accessibility grant", if password.is_some() { 15 } else { 180 }, || {
         Ok((value()? != "1").then(|| "unchecked".into()))
     })?;
-    guest.ui(r#"tell process "System Settings" to click button 1 of window "Accessibility""#)?;
+    guest.ui_step("Closing the verified Accessibility pane",
+        r#"tell process "System Settings" to click button 1 of window "Accessibility""#)?;
     guest.exec("Closing the first-launch alert", &["pkill", "-TERM", "-x", "-f", CORE])?;
     Ok(())
 }

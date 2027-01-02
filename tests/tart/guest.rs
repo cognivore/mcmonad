@@ -218,11 +218,15 @@ impl Guest {
     // System Events is already available to osascript via Understudy's SSH
     // session. No new automation grant for the guest agent is necessary.
     pub fn ui(&self, request: &str) -> Run<String> {
+        self.ui_step("Reading or operating the guest UI", request)
+    }
+
+    pub fn ui_step(&self, op: &'static str, request: &str) -> Run<String> {
         if request.contains('\'') {
             return Err(Failure::Setup("Unexpected quote in a fixture UI request."));
         }
         run(
-            "Reading or operating the guest UI",
+            op,
             "12",
             &[
                 "understudy",

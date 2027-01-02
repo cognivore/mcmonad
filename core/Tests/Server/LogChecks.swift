@@ -117,33 +117,31 @@ enum LogChecks {
         let id: UInt32 = 404
         defer { TitleHash.invalidate(windowId: id) }
         var reads = 0
-        var discoveries = 0
         var title: String?
-        func lookup(_ pid: pid_t? = nil) -> String {
-            TitleHash.hash(windowId: id, pid: pid, resolvePid: { _ in
-                discoveries += 1
-                return 22
-            }, readTitle: { _, _ in
+        func lookup(_ pid: pid_t) -> String {
+            guard let target = WindowTarget(observed: (id, pid)) else { return TitleHash.axerr }
+            return TitleHash.hash(target) { window, owner in
+                #expect(window == id && owner == pid)
                 reads += 1
                 return title
-            })
+            }
         }
         #expect(lookup(11) == TitleHash.axerr)
         title = "Draft 1"
         #expect(lookup(11) == TitleHash.digest("Draft 1"))
         title = "Draft 2"
         #expect(lookup(11) == TitleHash.digest("Draft 1"))
-        #expect(reads == 2 && discoveries == 0)
+        #expect(reads == 2)
         #expect(lookup(22) == TitleHash.digest("Draft 2"))
         title = nil
         #expect(lookup(33) == TitleHash.axerr)
-        #expect(lookup() == TitleHash.axerr)
+        #expect(lookup(22) == TitleHash.axerr)
         title = ""
-        #expect(lookup() == TitleHash.empty)
+        #expect(lookup(22) == TitleHash.empty)
         title = "Draft 3"
-        #expect(lookup() == TitleHash.empty)
+        #expect(lookup(22) == TitleHash.empty)
         TitleHash.invalidate(windowId: id)
-        #expect(lookup() == TitleHash.digest("Draft 3"))
-        #expect(reads == 7 && discoveries == 3)
+        #expect(lookup(22) == TitleHash.digest("Draft 3"))
+        #expect(reads == 7)
     }
 }

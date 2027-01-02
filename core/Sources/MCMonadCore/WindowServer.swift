@@ -27,7 +27,7 @@ package final class WindowServer {
             displays: { [weak displayManager] in displayManager?.assignedDisplays() ?? [] },
             setRole: { [weak displayManager] uuid, role in displayManager?.assign(role, to: uuid) },
             probe: AXAccess.probe,
-            bounds: { SkyLight.shared.getWindowBounds($0) }
+            bounds: { $0.resolve()?.frame }
         ))
     }
 

@@ -17,12 +17,15 @@ extension WindowTarget {
         self.init(observed: (id, pid))
     }
 
-    private func matches(_ window: WindowSnapshot) -> Bool {
+    func matches(_ window: WindowSnapshot) -> Bool {
         window.windowId == windowId && window.pid == pid
     }
 
-    func resolve(using query: (UInt32) -> WindowSnapshot?) -> WindowSnapshot? {
-        guard let value = query(windowId), matches(value) else { return nil }
+    // Read identity and geometry from one iterator position. A managed
+    // window can lose its document flags transiently during a Space change.
+    func resolve(using observe: (UInt32) -> SkyLightQuery.Observation = SkyLightQuery.observe) -> WindowSnapshot? {
+        guard case .present(let value) = observe(windowId), matches(value),
+              value.frame.hasOrderedFiniteEdges else { return nil }
         return value
     }
 

@@ -8,7 +8,8 @@ enum SkyLightEventChecks {
             lookups.append(name)
             return name
         }
-        #expect(direct.count == 22)
+        #expect(direct.count == 21)
+        #expect(!direct.values.contains("SLSGetWindowBounds"))
         #expect(lookups.count == direct.count)
         #expect(direct[.SLSUnregisterConnectionNotifyProc] == "SLSUnregisterConnectionNotifyProc")
         #expect(direct[.SLSUnregisterNotifyProc] == "SLSUnregisterNotifyProc")

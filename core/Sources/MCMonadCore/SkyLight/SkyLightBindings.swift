@@ -47,7 +47,7 @@ struct WindowSnapshot: Equatable, Sendable {
 // Read the entire required surface before publishing any function pointers.
 // Both spellings of the removal APIs have shipped.
 enum SkyLightSymbol: String, CaseIterable {
-    case SLSMainConnectionID, SLSDisableUpdate, SLSReenableUpdate, SLSGetWindowBounds
+    case SLSMainConnectionID, SLSDisableUpdate, SLSReenableUpdate
     case SLSWindowQueryWindows, SLSWindowQueryResultCopyWindows
     case SLSWindowIteratorAdvance, SLSWindowIteratorGetBounds
     case SLSWindowIteratorGetWindowID, SLSWindowIteratorGetPID, SLSWindowIteratorGetLevel
@@ -119,7 +119,6 @@ final class SkyLight: Sendable {
 
     private let _disableUpdate: @Sendable @convention(c) (Int32) -> Void
     private let _reenableUpdate: @Sendable @convention(c) (Int32) -> Void
-    private let _getWindowBounds: @Sendable @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> CGError
     private let _copySpacesForWindows: @Sendable @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
     private let _copyManagedDisplaySpaces: @Sendable @convention(c) (Int32) -> Unmanaged<CFArray>?
     private let _spaceGetType: @Sendable @convention(c) (Int32, UInt64) -> Int32
@@ -174,7 +173,6 @@ final class SkyLight: Sendable {
         iteratorGetTags = load(.SLSWindowIteratorGetTags)
         iteratorGetAttributes = load(.SLSWindowIteratorGetAttributes)
         iteratorGetParentID = load(.SLSWindowIteratorGetParentID)
-        _getWindowBounds = load(.SLSGetWindowBounds)
         _registerConnectionNotifyProc = load(.SLSRegisterConnectionNotifyProc)
         _unregisterConnectionNotifyProc = load(.SLSUnregisterConnectionNotifyProc)
         _requestNotificationsForWindows = load(.SLSRequestNotificationsForWindows)
@@ -183,16 +181,6 @@ final class SkyLight: Sendable {
         _copySpacesForWindows = load(.SLSCopySpacesForWindows)
         _copyManagedDisplaySpaces = load(.SLSCopyManagedDisplaySpaces)
         _spaceGetType = load(.SLSSpaceGetType)
-    }
-
-    // MARK: - Window bounds
-
-    func getWindowBounds(_ wid: UInt32) -> CGRect? {
-        let cid = getMainConnectionID()
-        guard cid != 0 else { return nil }
-        var rect = CGRect.zero
-        guard _getWindowBounds(cid, wid, &rect) == .success else { return nil }
-        return rect
     }
 
     // MARK: - Spaces

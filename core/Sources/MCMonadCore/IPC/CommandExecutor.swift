@@ -68,10 +68,10 @@ extension WindowServer {
         // assignment uses the same arrangement, even across a display change.
         let screens = displayManager.currentScreens()
         let batch = resolved.map { a, ax in
-            let current = skylight.getWindowBounds(a.windowId)
+            let current = a.target.resolve()?.frame
             FrameLog.emit(source: .preMove,
                           windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
-                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          tHash: TitleHash.hash(a.target),
                           result: current == nil ? "no-bounds" : nil,
                           extra: current == nil ? nil : "want=\(a.frame.compactDescription)")
             return (FramePlan(a, current: current, screens: screens), ax)
@@ -99,7 +99,7 @@ extension WindowServer {
             }
             let status = attribute.apply(to: ax)
             FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
-                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          tHash: TitleHash.hash(a.target),
                           result: status == .success ? "ok" : "err",
                           extra: "phase=\(phase) axStatus=\(status.rawValue)")
         }
@@ -118,10 +118,10 @@ extension WindowServer {
         // the window actually ended up where we asked.
         for (plan, _) in batch {
             let a = plan.assignment
-            let actual = skylight.getWindowBounds(a.windowId)
+            let actual = a.target.resolve()?.frame
             let delta = actual.map(a.delta)
             FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
-                          tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                          tHash: TitleHash.hash(a.target),
                           result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
                           extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
             if delta?.matches != true { scheduleReverify(a) }
@@ -139,12 +139,14 @@ extension WindowServer {
             catch { return }
             @MainActor func report(_ result: String, _ rect: CGRect? = nil) {
                 FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid, rect: rect,
-                              tHash: rect == nil ? nil : TitleHash.hash(windowId: a.windowId, pid: a.pid),
+                              tHash: rect == nil ? nil : TitleHash.hash(a.target),
                               result: result, extra: "want=\(a.frame.compactDescription) graceMs=500")
             }
             guard socketServer.isCurrent, parking.current(watch) != nil else { return report("superseded") }
-            guard let actual = SkyLightQuery.queryWindow(a.windowId) else { return report("no-bounds") }
-            guard let event = a.reverify(actual) else { return report("different-window") }
+            guard case .present(let actual) = SkyLightQuery.observe(a.windowId) else { return report("no-bounds") }
+            guard let event = a.reverify(actual) else {
+                return report(a.target.matches(actual) ? "no-bounds" : "different-window")
+            }
             guard !SkyLight.shared.spaceInfos(of: a.windowId).contains(where: \.isFullscreen)
             else { return report("fullscreen") }
             report(a.delta(actual.frame).matches ? "obeyed-late" : "still-defied", actual.frame)
@@ -154,7 +156,7 @@ extension WindowServer {
 
     private func logFocus(_ target: WindowTarget, extra: String? = nil) {
         FocusLog.emit(source: .cmdFocusWindow, windowId: target.windowId, pid: target.pid,
-                      tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid), extra: extra)
+                      tHash: TitleHash.hash(target), extra: extra)
     }
 
     /// Answer a `query-focused-window` by reporting the window macOS
@@ -215,8 +217,9 @@ extension WindowServer {
     /// skips native fullscreen. Never retarget a delayed park by number alone.
     @discardableResult
     private func park(_ targets: [WindowTarget], screens: [ScreenInfo]) -> [WindowTarget] {
-        let windows = targets.compactMap { target in
-            target.resolve(using: SkyLightQuery.queryWindow).map { (target, $0.frame) }
+        let windows = targets.compactMap { target -> (WindowTarget, CGRect)? in
+            guard let window = target.resolve(), window.isDocument else { return nil }
+            return (target, window.frame)
         }
         guard !windows.isEmpty else { return [] }
         var toCheck: [WindowTarget] = []
@@ -238,7 +241,7 @@ extension WindowServer {
                 let wrote = AXWindowService.move(window, to: target)
                 FrameLog.emit(source: .cmdHideMove,
                               windowId: wid, pid: window.pid, rect: target,
-                              tHash: TitleHash.hash(windowId: wid, pid: window.pid),
+                              tHash: TitleHash.hash(window),
                               result: wrote.rawValue,
                               extra: (stray ? "stray " : "") + "corner from=\(frame.origin.compactDescription)"
                                    + " screen=\(screen.compactDescription)")
@@ -266,7 +269,7 @@ extension WindowServer {
         for target in targets {
             let wid = target.windowId
             parking.shown(target)
-            guard let snap = target.resolve(using: SkyLightQuery.queryWindow) else { continue }
+            guard let snap = target.resolve(), snap.isDocument else { continue }
             let result = WindowFocus.raiseWindow(pid: snap.pid, windowId: wid)
             if result != "ok" {
                 FrameLog.emit(source: .cmdShowRaise, windowId: wid, pid: snap.pid, result: result)

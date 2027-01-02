@@ -1,6 +1,7 @@
 import ApplicationServices
 import CryptoKit
 import Foundation
+import MCWindowModel
 
 /// Correlate readings within one process without retaining or logging titles.
 /// A short digest can collide. Only the window ID and owner identify a window.
@@ -13,18 +14,17 @@ enum TitleHash {
 
     // Lookups and invalidations run on the same actor as window events.
     @MainActor static func hash(
-        windowId: UInt32, pid: pid_t? = nil,
-        resolvePid: (UInt32) -> pid_t? = { SkyLightQuery.queryWindow($0)?.pid },
+        _ target: WindowTarget,
         readTitle: (UInt32, pid_t) -> String? = {
             AXWindowService.findAXWindow(windowId: $0, pid: $1)?.read(kAXTitleAttribute).string
         }
     ) -> String {
-        if let hit = cache[windowId], pid == nil || pid == hit.pid { return hit.digest }
+        let windowId = target.windowId
+        if let hit = cache[windowId], target.pid == hit.pid { return hit.digest }
         cache[windowId] = nil
-        guard let owner = pid ?? resolvePid(windowId),
-              let title = readTitle(windowId, owner) else { return axerr }
+        guard let title = readTitle(windowId, target.pid) else { return axerr }
         let result = digest(title)
-        cache[windowId] = (owner, result)
+        cache[windowId] = (target.pid, result)
         return result
     }
 

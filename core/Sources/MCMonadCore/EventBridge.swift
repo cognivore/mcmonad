@@ -192,12 +192,12 @@ extension WindowServer {
 
         setOwner(snap.pid, for: snap.windowId)
         socketServer.send(.windowCreated(info))
-        if case .bySweep = found {
+        if case .bySweep = found, let target = managed.target(snap.windowId) {
             // Should be rare. A run of these means windows are being lost
             // somewhere upstream and the sweep is papering over it.
             logStderr(
                 "RECONCILE: adopt wid=\(snap.windowId) pid=\(snap.pid) "
-                    + "tHash=\(TitleHash.hash(windowId: snap.windowId, pid: snap.pid))\n"
+                    + "tHash=\(TitleHash.hash(target))\n"
             )
         }
     }
@@ -235,15 +235,13 @@ extension WindowServer {
             handleDestroyed(windowId, left: nil, event: "closed")
 
         case .frameChanged(let windowId):
-            if let bounds = SkyLight.shared.getWindowBounds(windowId) {
-                FrameLog.emit(source: .observed, windowId: windowId, rect: bounds,
-                              tHash: TitleHash.hash(windowId: windowId, pid: managed[windowId]))
-                socketServer.send(.windowFrameChanged(windowId: windowId, frame: bounds))
-            } else {
-                FrameLog.emit(source: .observed, windowId: windowId,
-                              tHash: TitleHash.hash(windowId: windowId, pid: managed[windowId]),
-                              result: "no-bounds")
+            guard let target = managed.target(windowId), let snapshot = target.resolve() else {
+                FrameLog.emit(source: .observed, windowId: windowId, result: "no-bounds")
+                break
             }
+            FrameLog.emit(source: .observed, windowId: windowId, pid: target.pid, rect: snapshot.frame,
+                          tHash: TitleHash.hash(target))
+            socketServer.send(.windowFrameChanged(windowId: windowId, frame: snapshot.frame))
 
         case .frontAppChanged(let pid):
             // Validate managed windows — catch closes that SkyLight missed

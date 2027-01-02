@@ -68,7 +68,7 @@ extension FrameAssignment {
     /// Report both late success and refusal. The brain closes an open
     /// repair on success and owns the retry budget for a refusal.
     func reverify(_ observed: WindowSnapshot) -> IPCEvent? {
-        guard observed.windowId == windowId, observed.pid == pid else { return nil }
+        guard target.matches(observed), observed.frame.hasOrderedFiniteEdges else { return nil }
         return .windowFrameDefied(windowId: observed.windowId, pid: observed.pid,
                                   want: frame, frame: observed.frame)
     }

@@ -25,10 +25,10 @@ package final class OverlayManager {
     private var windows: [Int: NSWindow] = [:]
     private var lastSnapshot: OverlaySnapshot?
 
-    private let bounds: (UInt32) -> CGRect?
+    private let bounds: (WindowTarget) -> CGRect?
     private let onEnable: () -> Void
 
-    package init(bounds: @escaping (UInt32) -> CGRect?, onEnable: @escaping () -> Void) {
+    package init(bounds: @escaping (WindowTarget) -> CGRect?, onEnable: @escaping () -> Void) {
         self.bounds = bounds
         self.onEnable = onEnable
     }
@@ -72,7 +72,7 @@ package final class OverlayManager {
 
             // Cache actual frames once per redraw (rather than in draw(_:))
             let entries: [OverlayRenderEntry] = screen.windows.map { entry in
-                let actual = bounds(entry.windowId)
+                let actual = WindowTarget(observed: (entry.windowId, entry.pid)).flatMap(bounds)
                 return OverlayRenderEntry(entry: entry, actualFrame: actual)
             }
             view.apply(

@@ -9,7 +9,7 @@ package struct WindowServices {
     package let displays: () -> [(AttachedDisplay, ScreenRole)]
     package let setRole: (String, ScreenRole) -> Void
     package let probe: () -> Void
-    package let bounds: (UInt32) -> CGRect?
+    package let bounds: (WindowTarget) -> CGRect?
 }
 
 /// The desktop can be left out at link time. Both builds accept the same

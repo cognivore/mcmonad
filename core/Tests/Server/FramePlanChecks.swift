@@ -24,10 +24,17 @@ enum FramePlanChecks {
 
     @Test static func aQueuedVisibilityChangeCannotAffectTheNextOwner() throws {
         let target = try JSONDecoder().decode(WindowTarget.self, from: Data(#"{"windowId":7,"pid":11}"#.utf8))
-        #expect(target.resolve { _ in snapshot(.zero) } == snapshot(.zero))
-        #expect(target.resolve { _ in nil } == nil)
-        #expect(target.resolve { _ in snapshot(.zero, pid: 12) } == nil)
-        #expect(target.resolve { _ in snapshot(.zero, id: 8) } == nil)
+        #expect(target.resolve { _ in .present(snapshot(.zero)) } == snapshot(.zero))
+        #expect(target.resolve { _ in .gone } == nil)
+        #expect(target.resolve { _ in .unavailable(.iterator) } == nil)
+        #expect(target.resolve { _ in .present(snapshot(.zero, pid: 12)) } == nil)
+        #expect(target.resolve { _ in .present(snapshot(.zero, id: 8)) } == nil)
+        let bad = snapshot(.init(x: 0, y: 1, width: 5, height: -3))
+        #expect(target.resolve { _ in .present(bad) } == nil)
+        let hidden = WindowSnapshot(windowId: 7, pid: 11, frame: .zero,
+                                    level: 0, tags: 0, attributes: 0, parentId: 0)
+        #expect(!hidden.isDocument)
+        #expect(target.resolve { _ in .present(hidden) } == hidden)
     }
 
     @Test static func activationChecksOwnershipAtEachAttempt() throws {
@@ -168,6 +175,7 @@ enum FramePlanChecks {
         let a = try assignment(want)
         let smaller = CGRect(x: -225.5, y: 21.25, width: 579.5, height: 478.5)
         #expect(a.delta(smaller).compactDescription == "(0,0.5,-21,-1.5)")
+        #expect(a.reverify(snapshot(.init(x: 0, y: 1, width: 5, height: -3))) == nil)
         #expect(a.reverify(snapshot(want, pid: 12)) == nil)
         #expect(a.reverify(snapshot(want, id: 8)) == nil)
         for component in [\CGRect.origin.x, \.origin.y, \.size.width, \.size.height] {
@@ -271,7 +279,7 @@ enum FramePlanChecks {
         let replacement = try assignment(frame, pid: 12).target
         var parking = Parking()
         func resolve(_ watch: Parking.Watch, _ seen: WindowSnapshot) -> WindowSnapshot? {
-            parking.current(watch)?.resolve { _ in seen }
+            parking.current(watch)?.resolve { _ in .present(seen) }
         }
         let old = parking.watch(first, .park)
         #expect(resolve(old, snapshot(frame, pid: 12)) == nil)

@@ -59,8 +59,9 @@ checkCommands = do
         "{\"cmd\":\"open-link\",\"id\":9,\"quiet\":true,\"from\":null,"
         <> "\"workspace\":\"2\",\"windowId\":17,\"pid\":42}"
     let reply = Control.Failed Control.Expired
-    matches (C.WorkspaceReply "r" (Just notice) reply) $ object
-        ["cmd" .= ("workspace-reply" :: Text), "id" .= ("r" :: Text),
+    let requestId = "00000000-0000-0000-0000-000000000007"
+    matches (C.WorkspaceReply requestId (Just notice) reply) $ object
+        ["cmd" .= ("workspace-reply" :: Text), "id" .= requestId,
          "from" .= (Nothing :: Maybe Text), "workspace" .= ("2" :: Text),
          "reply" .= decodeUtf8 (BL.toStrict (encode reply))]
     check (C.IgnoredAttributionReply frame [8]) $

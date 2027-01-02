@@ -59,83 +59,52 @@ package enum IPCCommand: Decodable, Sendable {
     case queryFocusedWindow(id: FocusQueryID)
     case desktop(DesktopCommand)
 
-    private enum CmdType: String, Decodable {
-        case setFrames = "set-frames"
-        case focusWindow = "focus-window"
-        case reveal
-        case hideWindows = "hide-windows"
-        case showWindows = "show-windows"
-        case queryWindows = "query-windows"
-        case queryScreens = "query-screens"
-        case registerHotkeys = "register-hotkeys"
-        case closeWindow = "close-window"
-        case setWorkspaceIndicator = "set-workspace-indicator"
-        case warpMouse = "warp-mouse"
-        case setDebugOverlays = "set-debug-overlays"
-        case setOverlayState = "set-overlay-state"
-        case queryFocusedWindow = "query-focused-window"
-        case showWindowPicker = "show-window-picker"
-        case showSpotlight = "show-spotlight"
-        case setTimers = "set-timers"
-        case setOcrIndex = "set-ocr-index"
-        case setLinkBrowsers = "set-link-browsers"
-        case openLink = "open-link"
-        case workspaceReply = "workspace-reply"
-        case ignoredAttributionReply = "ignored-attribution-reply"
-    }
-
     package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: WireKey.self)
-        let cmd = try container.decode(CmdType.self, forKey: .cmd)
-        switch cmd {
-        case .setFrames:
+        // Decode the wire spelling directly into the command that can be dispatched.
+        switch try container.decode(String.self, forKey: .cmd) {
+        case "set-frames":
             self = .setFrames(frames: try container.distinctWindows(.frames, by: \.windowId))
-        case .focusWindow:
+        case "focus-window":
             self = .focusWindow(try container.windowTarget())
-        case .reveal:
+        case "reveal":
             self = .reveal(window: try container.windowTargetIfPresent())
-        case .hideWindows:
+        case "hide-windows":
             self = .hideWindows(try container.distinctWindows(.windows, by: \.windowId))
-        case .showWindows:
+        case "show-windows":
             self = .showWindows(try container.distinctWindows(.windows, by: \.windowId))
-        case .queryWindows:
+        case "query-windows":
             self = .queryWindows
-        case .queryScreens:
+        case "query-screens":
             self = .queryScreens
-        case .registerHotkeys:
-            let hotkeys = try container.decode([HotkeySpec].self, forKey: .hotkeys)
-            self = .registerHotkeys(hotkeys: hotkeys)
-        case .closeWindow:
+        case "register-hotkeys":
+            self = .registerHotkeys(hotkeys: try container.decode([HotkeySpec].self, forKey: .hotkeys))
+        case "close-window":
             self = .closeWindow(try container.windowTarget())
-        case .setWorkspaceIndicator:
-            let tag = try container.decode(String.self, forKey: .tag)
-            self = .desktop(.setWorkspaceIndicator(tag: tag))
-        case .warpMouse:
+        case "set-workspace-indicator":
+            self = .desktop(.setWorkspaceIndicator(tag: try container.decode(String.self, forKey: .tag)))
+        case "warp-mouse":
             let x = try container.decode(Double.self, forKey: .x)
             let y = try container.decode(Double.self, forKey: .y)
             self = .warpMouse(x: x, y: y)
-        case .setDebugOverlays:
-            let on = try container.decode(Bool.self, forKey: .on)
-            self = .desktop(.setDebugOverlays(on: on))
-        case .setOverlayState:
-            let snap = try container.decode(OverlaySnapshot.self, forKey: .snapshot)
-            self = .desktop(.setOverlayState(snapshot: snap))
-        case .queryFocusedWindow:
+        case "set-debug-overlays":
+            self = .desktop(.setDebugOverlays(on: try container.decode(Bool.self, forKey: .on)))
+        case "set-overlay-state":
+            self = .desktop(.setOverlayState(snapshot: try container.decode(OverlaySnapshot.self, forKey: .snapshot)))
+        case "query-focused-window":
             self = .queryFocusedWindow(id: try container.decode(FocusQueryID.self, forKey: .id))
-        case .showWindowPicker:
+        case "show-window-picker":
             self = .desktop(.showSpotlight(mode: "window"))
-        case .showSpotlight:
+        case "show-spotlight":
             let mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "command"
             self = .desktop(.showSpotlight(mode: mode))
-        case .setTimers:
-            let timers = try container.decode([TimerSpec].self, forKey: .timers)
-            self = .desktop(.setTimers(timers: timers))
-        case .setOcrIndex:
-            let on = try container.decode(Bool.self, forKey: .on)
-            self = .desktop(.setOcrIndex(on: on))
-        case .setLinkBrowsers:
+        case "set-timers":
+            self = .desktop(.setTimers(timers: try container.decode([TimerSpec].self, forKey: .timers)))
+        case "set-ocr-index":
+            self = .desktop(.setOcrIndex(on: try container.decode(Bool.self, forKey: .on)))
+        case "set-link-browsers":
             self = .desktop(.setLinkBrowsers(bundleIds: try container.decode([String].self, forKey: .bundleIds)))
-        case .openLink:
+        case "open-link":
             let window = try container.windowTargetIfPresent()
             self = .desktop(.openLink(
                 id: try container.decode(Int.self, forKey: .id), window: window,
@@ -143,17 +112,22 @@ package enum IPCCommand: Decodable, Sendable {
                 from: try container.decodeIfPresent(String.self, forKey: .from),
                 workspace: try container.decodeIfPresent(String.self, forKey: .workspace)
             ))
-        case .workspaceReply:
+        case "workspace-reply":
             self = .desktop(.workspaceReply(
                 id: try container.decode(UUID.self, forKey: .id),
                 reply: try container.decode(String.self, forKey: .reply),
                 from: try container.decodeIfPresent(String.self, forKey: .from),
                 workspace: try container.decodeIfPresent(String.self, forKey: .workspace)
             ))
-        case .ignoredAttributionReply:
+        case "ignored-attribution-reply":
             let frame = try container.decode(FlatRect.self, forKey: .screenFrame).cgRect
             let windowIds = try container.decode([UInt32].self, forKey: .windowIds)
             self = .desktop(.ignoredAttributionReply(screenFrame: frame, windowIds: windowIds))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .cmd, in: container,
+                debugDescription: "Unknown command for window protocol \(windowProtocolVersion). No action was taken."
+            )
         }
     }
 }

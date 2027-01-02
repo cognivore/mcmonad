@@ -32,6 +32,18 @@ enum WindowCommandChecks {
         try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8))
     }
 
+    @Test static func unknownCommandIsRefusedWithoutEchoingTheInput() {
+        do {
+            _ = try decode(#"{"cmd":"PRIVATE-TAG","windowId":5,"pid":17}"#)
+            Issue.record("An unrecognized command reached the executor")
+        } catch DecodingError.dataCorrupted(let context) {
+            #expect(context.codingPath.map(\.stringValue) == ["cmd"])
+            #expect(!context.debugDescription.contains("PRIVATE-TAG"))
+        } catch {
+            Issue.record("Expected an unknown command diagnostic at the cmd field")
+        }
+    }
+
     @Test static func announceWindowIdentityProtocol() throws {
         struct Greeting: Decodable {
             let event: String

@@ -240,19 +240,15 @@ serialToWindowSet layout allTags screens saved =
 -- ---------------------------------------------------------------------------
 -- Lazy restore
 
--- | Share each saved prefix with the next placement. A single lookup is
--- lazy in the rest of the desktop. Bulk restore uses the same traversal.
+-- | For display order @a,b,c@ the scan yields @[], [a], [b,a], [c,b,a]@.
+-- Each head identifies a window. The shared tail lists its predecessors
+-- nearest first, and a single lookup can stop at the match.
 placements :: Ord a => W.StackSet String l a sid sd -> [(a, PendingWindow a)]
-placements ws = concatMap workspace (W.workspaces ws)
-  where
-    workspace wsp = case W.stack wsp of
-        Nothing -> []
-        Just st -> go [] (W.integrate st)
-          where
-            go _ [] = []
-            go seen (w:rest) =
-                (w, PendingWindow (W.tag wsp) seen (W.focus st == w)
-                    (fromRect <$> Map.lookup w (W.floating ws))) : go (w:seen) rest
+placements ws =
+    [ (w, PendingWindow (W.tag wsp) before (W.focus st == w)
+        (fromRect <$> Map.lookup w (W.floating ws)))
+    | wsp <- W.workspaces ws, Just st <- [W.stack wsp]
+    , w:before <- scanl (flip (:)) [] (W.integrate st) ]
 
 -- | Filter each stack once. As with repeated 'W.delete', focus moves
 -- down to the next surviving window, then up if none remain below.

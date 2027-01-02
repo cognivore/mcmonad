@@ -311,6 +311,13 @@ prop_saved_placements = forAll genPendingCase $ \(ws, live) ->
         , placementOf (WindowRef 999999 999) ws === Nothing
         ]
 
+prop_placement_stops_at_target :: Property
+prop_placement_stops_at_target = once $
+    let later = error "A single placement lookup read past the requested window."
+        stack = SerStack leftFocus [leftOther] (rightFocus : later)
+        ws = restored savedState { ssStacks = [("L", Just stack)] }
+    in placementOf leftFocus ws === Just (PendingWindow "L" [leftOther] True Nothing)
+
 -- The split is exact: confirmed windows stay, every other saved window
 -- is pending, nothing is in both places and nothing is lost.
 prop_pending_partition_is_exact :: Property
@@ -496,6 +503,7 @@ properties =
        prop_serialToWindowSet_surplus_screens_keep_later_affinity)
     , ("pending: partition is exact", prop_pending_partition_is_exact)
     , ("pending: order, focus and floating frames", prop_saved_placements)
+    , ("pending: a single lookup stops at its target", prop_placement_stops_at_target)
     , ("pending: merge back is identity", prop_pending_merge_is_identity)
     , ("pending: return order is irrelevant", prop_pending_place_order_independent)
     , ("pending: placing a member is identity", prop_pending_place_member_is_identity)

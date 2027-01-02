@@ -33,29 +33,9 @@ package struct OverlayWindowEntry: Codable, Sendable {
     @FlatRect package var frame: CGRect
     package let isFocused: Bool
     package let isFloating: Bool
+}
 
-    private enum CodingKeys: String, CodingKey {
-        case windowId, pid, appName, title, bundleId, workspaceTag
-        case frame, isFocused, isFloating
-    }
-
-    package init(
-        windowId: UInt32, pid: Int32,
-        appName: String?, title: String?, bundleId: String?,
-        workspaceTag: String?, frame: CGRect,
-        isFocused: Bool, isFloating: Bool
-    ) {
-        self.windowId = windowId
-        self.pid = pid
-        self.appName = appName
-        self.title = title
-        self.bundleId = bundleId
-        self.workspaceTag = workspaceTag
-        self._frame = FlatRect(frame)
-        self.isFocused = isFocused
-        self.isFloating = isFloating
-    }
-
+extension OverlayWindowEntry {
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         windowId = try c.decode(UInt32.self, forKey: .windowId)
@@ -77,14 +57,6 @@ package struct OverlayScreenEntry: Codable, Sendable {
     package let workspaceTag: String
     package let isActive: Bool
     package let windows: [OverlayWindowEntry]
-
-    package init(screenId: Int, frame: CGRect, workspaceTag: String, isActive: Bool, windows: [OverlayWindowEntry]) {
-        self.screenId = screenId
-        self._frame = FlatRect(frame)
-        self.workspaceTag = workspaceTag
-        self.isActive = isActive
-        self.windows = windows
-    }
 }
 
 /// A workspace not displayed on any screen.
@@ -132,17 +104,6 @@ package struct OverlaySnapshot: Codable, Sendable {
             repeated.insert(window.windowId)
         }
         return repeated.isEmpty ? rows : rows.filter { !repeated.contains($0.window.windowId) }
-    }
-
-
-    package init(
-        debugOverlays: Bool, screens: [OverlayScreenEntry],
-        hiddenWorkspaces: [OverlayHiddenWorkspace], ignoredWindows: [OverlayIgnoredWindow]
-    ) {
-        self.debugOverlays = debugOverlays
-        self.screens = screens
-        self.hiddenWorkspaces = hiddenWorkspaces
-        self.ignoredWindows = ignoredWindows
     }
 }
 

@@ -95,10 +95,6 @@ package struct ScreenInfo: Codable, Sendable {
     package let name: String
     package let role: ScreenRole
 
-    private enum CodingKeys: String, CodingKey {
-        case screenId, frame, uuid, name, role
-    }
-
     package init(screenId: Int, frame: CGRect, uuid: String, name: String, role: ScreenRole) {
         self.screenId = screenId
         self._frame = FlatRect(frame)

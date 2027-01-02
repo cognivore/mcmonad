@@ -77,11 +77,9 @@ package final class AwakeController {
                     logger.error("awake guard registration failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guardStatus = status
-                    guardBusy = false
-                }
+            DispatchQueue.main.async { [status] in
+                guardStatus = status
+                guardBusy = false
             }
         }
     }
@@ -109,7 +107,7 @@ package final class AwakeController {
     // MARK: Sessions
 
     /// One `awake` process, shared with the thread that reads it.
-    private final class Session: @unchecked Sendable {
+    private final class Session: Sendable {
         let process = Process()
         /// Held open for the session's life; see the type's comment.
         let stdin = Pipe()
@@ -134,6 +132,9 @@ package final class AwakeController {
             return
         }
         session = s
+        previewTask?.cancel()
+        previewTask = nil
+        previewWanted = nil
         report = nil
         outcome = nil
         lastPreview = nil
@@ -146,12 +147,12 @@ package final class AwakeController {
                 buffer.append(chunk)
                 for line in AwakeProtocol.takeLines(&buffer) {
                     let decoded = AwakeProtocol.decode(line)
-                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(decoded, from: s) } }
+                    DispatchQueue.main.async { self?.received(decoded, from: s) }
                 }
             }
             s.process.waitUntilExit()
             let status = s.process.terminationStatus
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.finished(s, status: status) } }
+            DispatchQueue.main.async { self?.finished(s, status: status) }
         }
     }
 
@@ -197,41 +198,34 @@ package final class AwakeController {
         case unreadable(String)
     }
 
-    /// How long an answer stands for the same length; the battery moves.
-    private static let previewLife: TimeInterval = 10
     /// The longest one `awake check` may take before it is stopped.
     nonisolated private static let checkDeadline: TimeInterval = 5
-    private var lastPreview: (length: String, answer: Preview, at: Date)?
-    /// The length whose check is out, if one is.
-    private var previewAsking: String?
-    /// The newest other length typed while that check was out.
+    private var lastPreview: (length: String, answer: Preview, expires: ContinuousClock.Instant)?
+    private var previewTask: Task<Void, Never>?
     private var previewWanted: String?
-    /// Fires on the main actor when a new answer is in.
     package var onPreview: (() -> Void)?
 
-    /// awake's answer for `length` if it is in and fresh; otherwise ask
-    /// (one check at a time, the newest length wins) and say so.
+    /// The launcher can return to an earlier length while a check runs.
+    /// Only the latest request may publish, including a return to a cache hit.
     package func preview(_ length: String) -> Preview {
-        if let last = lastPreview, last.length == length, Date().timeIntervalSince(last.at) < Self.previewLife {
+        if let last = lastPreview, last.length == length, .now < last.expires {
+            previewWanted = nil
             return last.answer
         }
-        if previewAsking != length {
-            previewWanted = length
-            askNextPreview()
-        }
+        previewWanted = length
+        askNextPreview()
         return .asking
     }
 
     private func askNextPreview() {
-        guard previewAsking == nil, let length = previewWanted else { return }
-        previewAsking = length
-        previewWanted = nil
-        Task { [weak self, cli] in
+        guard previewTask == nil, let length = previewWanted else { return }
+        previewTask = Task { [weak self, cli] in
             let answer = await Self.check(cli: cli, length: length)
-            guard let self else { return }
-            previewAsking = nil
-            lastPreview = (length, answer, Date())
-            askNextPreview()
+            guard let self, !Task.isCancelled else { return }
+            previewTask = nil
+            guard previewWanted == length else { return askNextPreview() }
+            previewWanted = nil
+            lastPreview = (length, answer, .now + .seconds(10))
             onPreview?()
         }
     }

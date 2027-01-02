@@ -18,6 +18,26 @@ enum AwakeChecks {
         }
     }
 
+    @MainActor
+    @Test static func onlyTheCurrentPreviewCanRefreshTheLauncher() async {
+        // An empty reply gives a known failure without starting a real
+        // session. Even a failed check must belong to the current length.
+        let checker = AwakeController(cli: "/usr/bin/true")
+        var refreshes: [AwakeController.Preview] = []
+        checker.onPreview = { [weak checker] in
+            if let checker { refreshes.append(checker.preview("2h")) }
+        }
+        #expect(checker.preview("1h") == .asking)
+        #expect(checker.preview("2h") == .asking)
+        await waitFor("the latest preview") { refreshes.last.map { $0 != .asking } ?? false }
+        let current = checker.preview("2h")
+        guard case .unreadable = current else {
+            Issue.record("An empty check must report an unreadable answer")
+            return
+        }
+        #expect(refreshes == [current])
+    }
+
     @Test static func checkVerb() {
         expect(AwakeVerb.words(in: "awake 2h") == "2h", "awake + a length")
         expect(AwakeVerb.words(in: "Awake: 1 hour 30 minutes") == "1 hour 30 minutes", "dictated, words kept for awake")

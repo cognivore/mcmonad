@@ -325,6 +325,34 @@ fn launcher(guest: &Guest) -> Run<()> {
     guest.ui("key code 53")?;
     expect(guest, "the menu opens window search and returns to Terminal", Some(Terminal), &[(Terminal, Full)])?;
 
+    // The guest starts with one desktop icon and no user timers.
+    // Cancel only the row for the timer just created.
+    let items = |count| {
+        wait("the expected number of status items", 8, || {
+            let actual = guest.ui(&format!("count menu bar items of last menu bar of {core}"))?;
+            Ok((actual != format!("{count}")).then(|| format!("Expected {count} status items")))
+        })
+    };
+    items(1)?;
+    guest.ui("key code 35 using option down")?;
+    field("RUN", "")?;
+    guest.ui(r#"keystroke "timer 27 fixturetea""#)?;
+    field("RUN", "timer 27 fixturetea")?;
+    guest.ui("key code 36")?;
+    items(2)?;
+    for index in 1..=2 {
+        let icon = format!("menu bar item {index} of last menu bar of {core}");
+        guest.ui(&format!("click {icon}"))?;
+        let row = format!(r#"(first menu item of menu 1 of {icon} whose name contains "fixturetea")"#);
+        if guest.ui(&format!("exists {row}"))? == "true" {
+            guest.ui(&format!("click {row}"))?;
+            break;
+        }
+        guest.ui("key code 53")?;
+    }
+    items(1)?;
+    expect(guest, "the timer menu cancels the named countdown", Some(Terminal), &[(Terminal, Full)])?;
+
     // Reject the confirmation before a search can send anything. Escape
     // must reach the sheet, then the field, exactly once each.
     guest.ui("key code 35 using option down")?;

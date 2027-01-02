@@ -40,11 +40,11 @@
     "capture": {
       "flake": false,
       "locked": {
-        "lastModified": 1798842826,
-        "narHash": "sha256-b10a2WMadvNliDqtFHJRRlp6tVI7rhY1SactYWjTVDQ=",
+        "lastModified": 1798864837,
+        "narHash": "sha256-k3Jgsd1zvapIDR6cadoQmsDBKJemB8Ff35eTmnotcqc=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-capture",
-        "rev": "2e4bc902361398460eec0aaa715b2b964c6a127c",
+        "rev": "e7a24f0df1a7f563d8cc5810995d601e112ddf25",
         "type": "github"
       },
       "original": {

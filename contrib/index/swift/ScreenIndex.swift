@@ -87,41 +87,50 @@ package final class ScreenIndex {
     static let pruneEvery: TimeInterval = 300
 
     package private(set) var availability: Availability = .disabled
-    private var pages: [UInt32: WindowPage] = [:]
-    private var entries: [UInt32: Entry] = [:]
-    private(set) var history = TextHistory()
-    private var pulse = InputPulse()
-    private var policy = GlancePolicy()
-    /// Unambiguous windows in screen-first order.
-    private var order: [UInt32] = []
-    private var focused: UInt32?
-    /// Each managed window's process, to know which belong to the app that
-    /// holds secure input.
-    private var pids: [UInt32: Int32] = [:]
-    /// The running pass: windows not yet looked at, displayed first.
-    private var pass: [UInt32] = []
-    private var forced = false
-    /// The user's last input as of the pass that ran last; the next idle
-    /// pass waits for input after it.
-    private var passInputMark: Date?
-    package private(set) var lastPassEnded: Date?
-    private(set) var lastGlance: Date?
-    private var lastPrune = Date.distantPast
+    private typealias Reading = (page: WindowPage, entry: Entry)
+
+    /// A disabled index retains neither text nor evidence of earlier reads.
+    private struct Session {
+        var readings: [UInt32: Reading] = [:]
+        var scheduled = false
+        var history = TextHistory()
+        var pulse = InputPulse()
+        var policy = GlancePolicy()
+        /// Unambiguous windows in screen-first order.
+        var order: [UInt32] = []
+        var focused: UInt32?
+        /// Each managed window's process, to know which belong to the app that
+        /// holds secure input.
+        var pids: [UInt32: Int32] = [:]
+        /// The running pass: windows not yet looked at, displayed first.
+        var pass: [UInt32] = []
+        var forced = false
+        /// The user's last input as of the pass that ran last; the next idle
+        /// pass waits for input after it.
+        var passInputMark: Date?
+        var lastPassEnded: Date?
+        var lastGlance: Date?
+        var lastPrune = Date.distantPast
+        /// Since when the preflight has said "not granted", without a break. A
+        /// deploy replaces and re-signs the bundle under the still-running old
+        /// daemon, whose preflight then fails for a while before the launcher
+        /// kills it; acting on one failed check turned every deploy into a
+        /// system prompt. Cycles now come every few seconds, so the grace is a
+        /// time, not a count.
+        var deniedSince: ContinuousClock.Instant?
+    }
+    private var session = Session()
+    var history: TextHistory { session.history }
+    var lastGlance: Date? { session.lastGlance }
+    package var lastPassEnded: Date? { session.lastPassEnded }
+
     private var periodic: Timer?
-    private var scheduled = false
     /// A read holds only the IDs that still belong to its original
     /// owners. Revocation is permanent for the duration of this read.
     private var inFlight: Set<UInt32>?
     private var openedSettings = false
     private var noticedReplacement = false
-    /// Since when the preflight has said "not granted", without a break. A
-    /// deploy replaces and re-signs the bundle under the still-running old
-    /// daemon, whose preflight then fails for a while before the launcher
-    /// kills it; acting on one failed check turned every deploy into a
-    /// system prompt. Cycles now come every few seconds, so the grace is a
-    /// time, not a count.
-    private var deniedSince: Date?
-    private static let deniedFor: TimeInterval = 90
+    private static let deniedFor: Duration = .seconds(90)
 
     /// Fires after a cycle that changed at least one entry, and after every
     /// step of a forced pass so the launcher can show it moving.
@@ -131,9 +140,9 @@ package final class ScreenIndex {
 
     package var isEnabled: Bool { availability != .disabled }
     /// Windows the running pass has still to look at.
-    package var passRemaining: Int { pass.count }
+    package var passRemaining: Int { session.pass.count }
 
-    package func entry(for windowId: UInt32) -> Entry? { entries[windowId] }
+    package func entry(for windowId: UInt32) -> Entry? { session.readings[windowId]?.entry }
 
     /// One line for the menubar.
     package var status: String {
@@ -142,7 +151,7 @@ package final class ScreenIndex {
         case .denied: return "needs Screen Recording"
         case .ready:
             let last = [lastGlance, lastPassEnded].compactMap { $0 }.max().map { "last read \(Self.hhmm($0))" } ?? "nothing read yet"
-            return "\(entries.count) windows · \(history.lineCount) lines from the last day · \(last) · reads a window you work in at most every \(Int(GlancePolicy.every / 60)) min, all after \(Int(Self.idleAfter / 60)) min without input"
+            return "\(session.readings.count) windows · \(history.lineCount) lines from the last day · \(last) · reads a window you work in at most every \(Int(GlancePolicy.every / 60)) min, all after \(Int(Self.idleAfter / 60)) min without input"
         }
     }
 
@@ -160,11 +169,11 @@ package final class ScreenIndex {
     /// window when secure input is on and no app is named.
     private func guardedWindows() -> Set<UInt32> {
         guard IsSecureEventInputEnabled() else { return [] }
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        guard let pid = (session?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else {
-            return Set(order)
+        let metadata = CGSessionCopyCurrentDictionary() as? [String: Any]
+        guard let pid = (metadata?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else {
+            return Set(session.order)
         }
-        return Set(pids.filter { $0.value == pid }.keys)
+        return Set(session.pids.filter { $0.value == pid }.keys)
     }
 
     /// The HID system's running counts of keys, clicks and scroll steps.
@@ -178,30 +187,21 @@ package final class ScreenIndex {
     // MARK: - Control (from the brain and the launcher)
 
     package func setEnabled(_ on: Bool) {
+        guard on != isEnabled else { return }
         if on {
-            guard availability == .disabled else { return }
             availability = .ready
-            periodic = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.tickInput() }
+            periodic = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.tickInput() }
             }
             Self.logger.info("screen index enabled")
             requestSoon(after: 0.5)
         } else {
-            guard availability != .disabled else { return }
             availability = .disabled
             periodic?.invalidate()
             periodic = nil
-            pages.removeAll()
-            entries.removeAll()
-            history.removeAll()
             inFlight?.removeAll()
-            order.removeAll()
-            pids.removeAll()
-            focused = nil
-            policy = GlancePolicy()
-            pulse = InputPulse()
-            pass.removeAll()
-            forced = false
+            session = Session()
             Self.logger.info("screen index disabled; memory cleared")
         }
     }
@@ -213,15 +213,14 @@ package final class ScreenIndex {
         guard isEnabled else { return }
         let windows = snapshot.uniqueWindows
         let current = Dictionary(uniqueKeysWithValues: windows.map { ($0.window.windowId, $0.window.pid) })
-        let kept = Set(current.keys.filter { pids[$0] == current[$0] })
-        pids = current
-        order = windows.map(\.window.windowId)
-        focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused && current[$0.windowId] != nil }?.windowId
-        history.noteWindows(windows.map { w, tag in (w.windowId, w.pid, w.appName ?? "?", w.title ?? "", tag) }, at: Date())
-        for id in pages.keys where !kept.contains(id) { pages.removeValue(forKey: id) }
-        for id in entries.keys where !kept.contains(id) { entries.removeValue(forKey: id) }
-        policy.keep(only: kept)
-        pass.removeAll { !kept.contains($0) }
+        let kept = Set(current.keys.filter { session.pids[$0] == current[$0] })
+        session.pids = current
+        session.order = windows.map(\.window.windowId)
+        session.focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused && current[$0.windowId] != nil }?.windowId
+        session.history.noteWindows(windows.map { w, tag in (w.windowId, w.pid, w.appName ?? "?", w.title ?? "", tag) }, at: Date())
+        for id in session.readings.keys where !kept.contains(id) { session.readings[id] = nil }
+        session.policy.keep(only: kept)
+        session.pass.removeAll { !kept.contains($0) }
         inFlight?.formIntersection(kept)
     }
 
@@ -229,20 +228,20 @@ package final class ScreenIndex {
     package func reindexNow() {
         guard isEnabled else { return }
         inFlight?.removeAll()
-        pass = order
-        forced = true
-        passInputMark = Date()
+        session.pass = session.order
+        session.forced = true
+        session.passInputMark = Date()
         requestSoon(after: 0)
     }
 
     /// Run a cycle soon, coalescing bursts into one.
     package func requestSoon(after delay: TimeInterval = 0.8) {
-        guard isEnabled, !scheduled else { return }
-        scheduled = true
+        guard let periodic, !session.scheduled else { return }
+        session.scheduled = true
         Task { @MainActor [weak self] in
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-            guard let self else { return }
-            self.scheduled = false
+            guard let self, self.periodic === periodic else { return }
+            self.session.scheduled = false
             await self.cycle()
         }
     }
@@ -252,24 +251,24 @@ package final class ScreenIndex {
     private func tickInput() {
         guard isEnabled else { return }
         let now = Date()
-        let score = pulse.note(Self.inputCounts(), at: now)
-        if let f = focused {
-            if Self.secondsSinceInput() < Self.tick { history.noteInput(f, at: now) }
-            if InputPulse.isIntense(score) { policy.noteIntense(f, at: now) }
+        let score = session.pulse.note(Self.inputCounts(), at: now)
+        if let f = session.focused {
+            if Self.secondsSinceInput() < Self.tick { session.history.noteInput(f, at: now) }
+            if InputPulse.isIntense(score) { session.policy.noteIntense(f, at: now) }
         }
-        if now.timeIntervalSince(lastPrune) >= Self.pruneEvery {
-            lastPrune = now
-            history.prune(now: now)
+        if now.timeIntervalSince(session.lastPrune) >= Self.pruneEvery {
+            session.lastPrune = now
+            session.history.prune(now: now)
         }
         requestSoon(after: 0)
     }
 
     /// What the history says about `windows` for a question with `terms`.
     package func evidence(windows: [UInt32], terms: [String], budget: Int) -> (windows: [UInt32: HistoryEvidence.ForWindow], closed: [HistoryEvidence.Closed]) {
-        let onScreen: (UInt32) -> Set<String> = { [pages] id in
-            Set((pages[id]?.rows ?? []).map(TextHistory.key))
+        let onScreen: (UInt32) -> Set<String> = { [readings = session.readings] id in
+            Set((readings[id]?.page.rows ?? []).map(TextHistory.key))
         }
-        return HistoryEvidence.select(history, windows: windows, onScreen: onScreen, terms: terms,
+        return HistoryEvidence.select(session.history, windows: windows, onScreen: onScreen, terms: terms,
                                       budget: budget, clock: Self.hhmm)
     }
 
@@ -280,32 +279,34 @@ package final class ScreenIndex {
         let idle = Self.secondsSinceInput()
         let lastInput = Date(timeIntervalSinceNow: -idle)
         let awake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
-        if forced, pass.isEmpty { endPass(); return }
-        if pass.isEmpty, !forced, awake, idle >= Self.idleAfter,
-           passInputMark.map({ lastInput.timeIntervalSince($0) > 1 }) ?? true {
+        let idlePass = awake && idle >= Self.idleAfter
+        if session.pass.isEmpty, !session.forced, idlePass,
+           session.passInputMark.map({ lastInput.timeIntervalSince($0) > 1 }) ?? true {
             // An idle pass starts once the user has been quiet for
             // `idleAfter` and has been back since the last pass began. The
             // last-input instant is recomputed each tick from a running
             // idle counter, so it drifts by milliseconds; a second's
             // tolerance keeps that drift from counting as a return.
-            passInputMark = lastInput
-            pass = order
-            if !pass.isEmpty {
-                Self.logger.info("screen index: idle pass over \(self.pass.count, privacy: .public) windows")
+            session.passInputMark = lastInput
+            session.pass = session.order
+            if !session.pass.isEmpty {
+                Self.logger.info("screen index: idle pass over \(self.session.pass.count, privacy: .public) windows")
             }
         }
         // A pass goes on while the user stays away and the display is awake
         // (or at once for "!"); otherwise the window they work in, if it is
         // due. No window of the app holding secure input is read either way.
         let guarded = guardedWindows()
-        let inPass = !pass.isEmpty && (forced || (idle >= Self.idleAfter && awake))
-        if inPass, !guarded.isEmpty {
-            pass.removeAll { guarded.contains($0) }
-            if pass.isEmpty { endPass(); return }
+        let inPass = session.forced || (idlePass && !session.pass.isEmpty)
+        let ids: [UInt32]
+        if inPass {
+            if !guarded.isEmpty { session.pass.removeAll { guarded.contains($0) } }
+            guard !session.pass.isEmpty else { endPass(); return }
+            ids = session.pass
+        } else {
+            guard awake, let id = session.policy.due(at: Date(), preferring: session.focused, skip: guarded) else { return }
+            ids = [id]
         }
-        let due = inPass || !awake ? nil : policy.due(at: Date(), preferring: focused, skip: guarded)
-        let ids = inPass ? pass : due.map { [$0] } ?? []
-        guard !ids.isEmpty else { return }
 
         // Only now, with something to read, ask whether reading is allowed.
         // A deploy replaced the bundle under this process: TCC no longer
@@ -316,21 +317,21 @@ package final class ScreenIndex {
                 noticedReplacement = true
                 Self.logger.info("executable replaced on disk; index paused until the restart")
             }
-            if forced { endPass(completed: false) }
+            if session.forced { endPass(completed: false) }
             return
         }
         guard CGPreflightScreenCaptureAccess() else {
-            let since = deniedSince ?? Date()
-            deniedSince = since
-            if Date().timeIntervalSince(since) >= Self.deniedFor { markDenied() }
-            if forced { endPass(completed: false) }
+            let since = session.deniedSince ?? .now
+            session.deniedSince = since
+            if since.duration(to: .now) >= Self.deniedFor { markDenied() }
+            if session.forced { endPass(completed: false) }
             return
         }
-        deniedSince = nil
+        session.deniedSince = nil
         if availability == .denied { availability = .ready }
 
         await step(ids: ids, inPass: inPass) {
-            await Self.look(ids: ids, pids: pids, pages: pages, displays: CaptureGeometry.attachedDisplays(),
+            await Self.look(ids: ids, pids: session.pids, readings: session.readings, displays: CaptureGeometry.attachedDisplays(),
                             budget: inPass ? Self.passBudget : Self.glanceBudget, limit: inPass ? Self.readsPerStep : 1)
         }
     }
@@ -340,28 +341,29 @@ package final class ScreenIndex {
     /// Only publish results for owners present throughout the asynchronous read.
     func step(ids: [UInt32], inPass: Bool, capture: () async -> Batch) async {
         guard isEnabled, inFlight == nil else { return }
-        inFlight = Set(ids.filter { pids[$0] != nil })
+        inFlight = Set(ids.filter { session.pids[$0] != nil })
         defer { inFlight = nil }
         let started = Date()
         let (looked, examined) = await capture()
         guard isEnabled, let authorised = inFlight, !authorised.isEmpty else {
-            if forced { requestSoon(after: 0) }
+            if session.forced { requestSoon(after: 0) }
             return
         }
         let now = Date()
         let known = authorised.subtracting(guardedWindows())
-        var changed = 0, read = 0, pixels = 0
+        var changed = false, read = 0, pixels = 0
         for (id, result) in looked where known.contains(id) {
             let (page, work) = result
-            pages[id] = page
-            policy.noteGlanced(id, at: now)
+            session.policy.noteGlanced(id, at: now)
             if work.reads > 0 { read += 1; pixels += work.readPixels }
-            history.record(id, rows: work.newRows, replaced: work.replacedRows, at: now)
-            history.touch(id, rows: page.rows, at: now)
+            session.history.record(id, rows: work.newRows, replaced: work.replacedRows, at: now)
+            session.history.touch(id, rows: page.rows, at: now)
             let text = page.text
-            if entries[id]?.text != text {
-                entries[id] = Entry(text: text, lower: text.lowercased(), textHash: text.hashValue)
-                changed += 1
+            if let cached = session.readings[id]?.entry, cached.text == text {
+                session.readings[id] = (page, cached)
+            } else {
+                session.readings[id] = (page, Entry(text: text, lower: text.lowercased(), textHash: text.hashValue))
+                changed = true
             }
             if let fault = work.fault {
                 Self.logger.error("screen index: recognition failed: \(fault.reason, privacy: .public)")
@@ -372,33 +374,35 @@ package final class ScreenIndex {
         // one that was read: else it is due again every tick, and while it
         // is focused no other owed window is ever looked at.
         for id in (inPass ? Array(examined) : ids) where known.contains(id) && looked[id] == nil {
-            policy.noteGlanced(id, at: now)
+            session.policy.noteGlanced(id, at: now)
         }
-        if !inPass, !known.isDisjoint(with: looked.keys) { lastGlance = now }
+        if !inPass, !known.isDisjoint(with: looked.keys) { session.lastGlance = now }
         if inPass {
             // Nothing examined means the window list itself failed: end the
             // pass rather than spin on it.
             if examined.isEmpty { endPass(completed: false); return }
-            pass.removeAll { examined.contains($0) }
+            session.pass.removeAll { examined.contains($0) }
         }
         if read > 0 {
             let ms = Int(now.timeIntervalSince(started) * 1000)
-            Self.logger.info("screen index: \(inPass ? "pass" : "look", privacy: .public) read \(read, privacy: .public) of \(looked.count, privacy: .public) window(s), \(pixels, privacy: .public) px in \(ms, privacy: .public) ms, \(self.pass.count, privacy: .public) left in pass")
+            Self.logger.info("screen index: \(inPass ? "pass" : "look", privacy: .public) read \(read, privacy: .public) of \(looked.count, privacy: .public) window(s), \(pixels, privacy: .public) px in \(ms, privacy: .public) ms, \(self.session.pass.count, privacy: .public) left in pass")
         }
-        if changed > 0 || (inPass && forced) { onUpdated?() }
-        guard inPass else { return }
-        if pass.isEmpty {
+        // A progress handler can revoke this batch by disabling indexing
+        // or asking for a new pass before this one announces completion.
+        if changed || (inPass && session.forced) { onUpdated?() }
+        guard inPass, inFlight?.isEmpty == false else { return }
+        if session.pass.isEmpty {
             endPass()
         } else {
-            requestSoon(after: forced ? 0 : 1)   // finish the pass without waiting for the tick
+            requestSoon(after: session.forced ? 0 : 1)   // finish the pass without waiting for the tick
         }
     }
 
     private func endPass(completed: Bool = true) {
-        let wasForced = forced
-        forced = false
-        pass.removeAll()
-        if completed { lastPassEnded = Date() }
+        let wasForced = session.forced
+        session.forced = false
+        session.pass.removeAll()
+        if completed { session.lastPassEnded = Date() }
         Self.logger.info("screen index: \(wasForced ? "forced" : "idle", privacy: .public) pass \(completed ? "done" : "unavailable", privacy: .public)")
         onPassEnded?(wasForced)
     }
@@ -412,7 +416,7 @@ package final class ScreenIndex {
     /// until `limit` of them needed reading; `examined` is every id looked
     /// at (a window that cannot be captured counts as examined).
     private nonisolated static func look(
-        ids: [UInt32], pids: [UInt32: Int32], pages: [UInt32: WindowPage],
+        ids: [UInt32], pids: [UInt32: Int32], readings: [UInt32: Reading],
         displays: [CaptureGeometry.Display], budget: Int, limit: Int
     ) async -> Batch {
         let capture: WindowCapture
@@ -437,7 +441,7 @@ package final class ScreenIndex {
                 logger.debug("Capture failed for wid=\(id): \(error.localizedDescription, privacy: .private)")
                 continue
             }
-            var page = pages[id] ?? WindowPage()
+            var page = readings[id]?.page ?? WindowPage()
             guard let work = page.read(image, budget: budget, fullBudget: passBudget) else { continue }
             if work.reads > 0 { readCount += 1 }
             out[id] = (page, work)
@@ -454,10 +458,16 @@ package final class ScreenIndex {
         // query does that) and open the pane, once per process. No
         // CGRequestScreenCaptureAccess: its dialog is what a deploy's
         // dying old daemon used to pop.
-        guard !openedSettings else { return }
+        guard !openedSettings, let periodic else { return }
         openedSettings = true
-        Task { @MainActor in
-            await Self.registerInScreenRecordingPane()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            @MainActor func stillDenied() -> Bool {
+                self.periodic === periodic && self.availability == .denied &&
+                !self.executableReplaced() && !CGPreflightScreenCaptureAccess()
+            }
+            if stillDenied() { await Self.registerInScreenRecordingPane() }
+            guard stillDenied() else { self.openedSettings = false; return }
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                 NSWorkspace.shared.open(url)
             }

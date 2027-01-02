@@ -188,10 +188,6 @@ struct TextHistory: Sendable {
             windows[id]?.lines[line.slot] = nil
         }
     }
-
-    mutating func removeAll() {
-        windows = [:]
-    }
 }
 
 // MARK: - Evidence for a question

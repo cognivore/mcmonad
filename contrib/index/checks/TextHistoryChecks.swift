@@ -420,6 +420,37 @@ enum TextHistoryChecks {
         }
         #expect(index.entry(for: 7)?.text.contains("Owner-specific") == true)
         #expect(index.passRemaining == 0)
+        #expect(index.history.lineCount > 0)
+        #expect(index.lastPassEnded != nil)
+        #expect(index.lastGlance == nil)
+
+        // Control can reenter the index from the last progress update.
+        // A retired pass must not mark the new session as complete.
+        var completions: [Bool] = []
+        index.onPassEnded = { completions.append($0) }
+        index.onUpdated = { [weak index] in
+            index?.setEnabled(false)
+            index?.setEnabled(true)
+        }
+        index.reindexNow()
+        await index.step(ids: [7], inPass: true) { reading }
+        #expect(completions.isEmpty)
+        #expect(index.lastPassEnded == nil)
+        #expect(index.history.lineCount == 0 && index.history.windows.isEmpty)
+        #expect(index.entry(for: 7) == nil)
+        #expect(index.status.contains("nothing read yet"))
+
+        report(7, "New pass")
+        index.onUpdated = { [weak index] in index?.reindexNow() }
+        index.reindexNow()
+        await index.step(ids: [7], inPass: true) { reading }
+        #expect(completions.isEmpty && index.passRemaining == 1)
+        index.onUpdated = nil
+        await index.step(ids: [7], inPass: true) { reading }
+        #expect(completions == [true] && index.passRemaining == 0)
+        let entry = index.entry(for: 7)
+        #expect(entry?.lower == page.text.lowercased())
+        #expect(entry?.textHash == page.text.hashValue)
     }
 
     @Test static func checkHistoryKeysAndRecords() {
@@ -562,9 +593,6 @@ enum TextHistoryChecks {
         h.record(7, rows: ["$ git commit"], replaced: ["$ git com"], at: t0.addingTimeInterval(320))
         #expect(h.windows[7]?.sightings.contains { $0.text == "$ git com" } == true)
         #expect(h.windows[7]?.sightings.first { $0.text == "$ git commit" }?.lastSeen == t0.addingTimeInterval(320))
-
-        h.removeAll()
-        #expect(h.lineCount == 0 && h.windows.isEmpty)
     }
 
     @Test static func checkPruneTiesActiveMinutesAndGlobalCap() throws {

@@ -119,7 +119,7 @@ package struct ScreenInfo: Codable, Sendable {
 
 /// A complete window address from a command or a native observation.
 /// This establishes two positive numbers, not continued ownership.
-package struct WindowTarget: Decodable, Equatable, Sendable {
+package struct WindowTarget: Decodable, Hashable, Sendable {
     package let windowId: UInt32
     package let pid: Int32
 
@@ -151,17 +151,23 @@ package struct FrameAssignment: Codable, Sendable {
         package var compactDescription: String { CGRect.formatQuad(x, y, w, h) }
     }
 
-    package let windowId: UInt32
-    package let pid: Int32
+    package let target: WindowTarget
+    package var windowId: UInt32 { target.windowId }
+    package var pid: Int32 { target.pid }
     @FlatRect package var frame: CGRect
+
+    package func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: WireKey.self)
+        try c.encode(windowId, forKey: .windowId)
+        try c.encode(pid, forKey: .pid)
+        try c.encode(_frame, forKey: .frame)
+    }
 
     package func delta(_ actual: CGRect) -> Delta { Delta(from: frame, to: actual) }
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: WireKey.self)
-        let target = try c.windowTarget()
-        windowId = target.windowId
-        pid = target.pid
+        target = try c.windowTarget()
         let rect = try c.decode(FlatRect.self, forKey: .frame)
         // Match Kernel.Geometry.validFrame before CGRect can normalise a negative size.
         guard rect.w >= 0, rect.h >= 0,

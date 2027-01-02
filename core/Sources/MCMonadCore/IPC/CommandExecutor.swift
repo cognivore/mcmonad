@@ -43,7 +43,7 @@ extension WindowServer {
         // analysis tools still grep cleanly. Detailed per-assignment
         // events come through FrameLog below.
         logStderr("CMD: set-frames count=\(frames.count)\n")
-        for frame in frames { parking.placed(frame) }
+        for frame in frames { parking.placed(frame.target) }
         FrameLog.emit(source: .cmdSetFramesBegin, extra: "count=\(frames.count)")
         let skylight = SkyLight.shared
 
@@ -132,7 +132,7 @@ extension WindowServer {
     /// leave us without a confirmed placement. Give the app one grace
     /// period. Only a fresh observation can spend the brain's retry budget.
     private func scheduleReverify(_ a: FrameAssignment) {
-        let watch = parking.watch(a)
+        let watch = parking.watch(a.target, .place)
         Task { @MainActor in
             defer { parking.finish(watch) }
             do { try await Task.sleep(nanoseconds: 500_000_000) }
@@ -142,7 +142,7 @@ extension WindowServer {
                               tHash: rect == nil ? nil : TitleHash.hash(windowId: a.windowId, pid: a.pid),
                               result: result, extra: "want=\(a.frame.compactDescription) graceMs=500")
             }
-            guard socketServer.isCurrent, parking.isWatching(watch) else { return report("superseded") }
+            guard socketServer.isCurrent, parking.current(watch) != nil else { return report("superseded") }
             guard let actual = SkyLightQuery.queryWindow(a.windowId) else { return report("no-bounds") }
             guard let event = a.reverify(actual) else { return report("different-window") }
             guard !SkyLight.shared.spaceInfos(of: a.windowId).contains(where: \.isFullscreen)
@@ -186,24 +186,18 @@ extension WindowServer {
     /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
     /// a window hanging below its display up onto the one beside it some time
     /// after accepting the park, and reports no move when it does.
-    private func watchParked(_ moved: [WindowSnapshot]) {
+    private func watchParked(_ moved: [WindowTarget]) {
         guard !moved.isEmpty else { return }
-        let watches = moved.map { parking.watch($0) }
+        let watches = moved.map { parking.watch($0, .park) }
         Task { @MainActor in
             defer { for watch in watches { parking.finish(watch) } }
             for wait in Self.parkWatchDelays {
                 do { try await Task.sleep(for: wait) }
                 catch { return }
-                guard socketServer.isCurrent, watches.contains(where: parking.isWatching) else { return }
-                let screens = displayManager.currentScreens()
-                let back = watches.compactMap { watch -> WindowSnapshot? in
-                    guard parking.isWatching(watch),
-                          let snap = SkyLightQuery.queryWindow(watch.windowId),
-                          parking.returned(watch, observed: snap, screens: screens)
-                    else { return nil }
-                    return snap
-                }
-                park(back, screens: screens)
+                guard socketServer.isCurrent else { return }
+                let pending = watches.compactMap(parking.current)
+                guard !pending.isEmpty else { return }
+                park(pending, screens: displayManager.currentScreens())
             }
         }
     }
@@ -211,9 +205,8 @@ extension WindowServer {
     private func executeHideWindows(_ targets: [WindowTarget]) {
         logStderr("CMD: hide-windows ids=\(targets.map(\.windowId))\n")
         guard !targets.isEmpty else { return }
-        for target in targets { parking.hiding(target.windowId, pid: target.pid) }
-        let windows = targets.compactMap { $0.resolve(using: SkyLightQuery.queryWindow) }
-        watchParked(park(windows, screens: displayManager.currentScreens()))
+        for target in targets { parking.hiding(target) }
+        watchParked(park(targets, screens: displayManager.currentScreens()))
     }
 
     /// Keep a two-point corner on screen. AppKit can pull a fully hidden
@@ -221,30 +214,37 @@ extension WindowServer {
     /// AX resolves the original window number within its owner's process and
     /// skips native fullscreen. Never retarget a delayed park by number alone.
     @discardableResult
-    private func park(_ windows: [WindowSnapshot], screens: [ScreenInfo]) -> [WindowSnapshot] {
+    private func park(_ targets: [WindowTarget], screens: [ScreenInfo]) -> [WindowTarget] {
+        let windows = targets.compactMap { target in
+            target.resolve(using: SkyLightQuery.queryWindow).map { (target, $0.frame) }
+        }
         guard !windows.isEmpty else { return [] }
-        var moved: [WindowSnapshot] = []
-        // Batch the moves so the window server repaints once per switch.
-        SkyLight.shared.disableUpdate()
-        defer { SkyLight.shared.reenableUpdate() }
-        for snap in windows {
-            let wid = snap.windowId
-            switch parking.plan(snap, screens: screens) {
+        var moved: [WindowTarget] = []
+        // Suspend updates only for a batch that actually needs a move.
+        var suspended = false
+        defer { if suspended { SkyLight.shared.reenableUpdate() } }
+        for (window, frame) in windows {
+            let wid = window.windowId
+            switch parking.plan(window, from: frame, screens: screens) {
             case .noScreen:
-                FrameLog.emit(source: .cmdHideMove, windowId: wid, pid: snap.pid, result: "no-screen")
+                FrameLog.emit(source: .cmdHideMove, windowId: wid, pid: window.pid, result: "no-screen")
             case .alreadyParked:
                 continue
             case .move(let target, let screen, let stray):
+                if !suspended {
+                    SkyLight.shared.disableUpdate()
+                    suspended = true
+                }
                 let wrote = AXWindowService.setFrame(
-                    target, windowId: wid, pid: snap.pid, currentHint: snap.frame
+                    target, windowId: wid, pid: window.pid, currentHint: frame
                 )
                 FrameLog.emit(source: .cmdHideMove,
-                              windowId: wid, pid: snap.pid, rect: target,
-                              tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
+                              windowId: wid, pid: window.pid, rect: target,
+                              tHash: TitleHash.hash(windowId: wid, pid: window.pid),
                               result: wrote.rawValue,
-                              extra: (stray ? "stray " : "") + "corner from=\(snap.frame.origin.compactDescription)"
+                              extra: (stray ? "stray " : "") + "corner from=\(frame.origin.compactDescription)"
                                    + " screen=\(screen.compactDescription)")
-                if wrote == .ok { moved.append(snap) }
+                if wrote == .ok { moved.append(window) }
             }
         }
         return moved
@@ -262,7 +262,7 @@ extension WindowServer {
         logStderr("CMD: show-windows ids=\(targets.map(\.windowId))\n")
         for target in targets {
             let wid = target.windowId
-            parking.shown(wid, pid: target.pid)
+            parking.shown(target)
             guard let snap = target.resolve(using: SkyLightQuery.queryWindow) else { continue }
             let result = WindowFocus.raiseWindow(pid: snap.pid, windowId: wid)
             if result != "ok" {

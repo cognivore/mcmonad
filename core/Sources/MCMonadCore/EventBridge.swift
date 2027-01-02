@@ -56,7 +56,7 @@ extension WindowServer {
         if managed[id] != owner {
             TitleHash.invalidate(windowId: id)
             if let old = managed[id] {
-                parking.retired(id, pid: old)
+                if let target = WindowTarget(observed: (id, old)) { parking.retired(target) }
                 drag.retired(id, pid: old)
             }
             if owner != nil {

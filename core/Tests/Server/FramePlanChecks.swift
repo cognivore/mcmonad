@@ -96,7 +96,7 @@ enum FramePlanChecks {
         #expect(!FrameAssignment.Delta(from: want, to: CGRect(x: CGFloat.infinity, y: 705.5, width: 1146, height: 300)).matches)
     }
 
-    @Test static func overlappingDisplaysStillOfferAParkingCorner() {
+    @Test static func overlappingDisplaysStillOfferAParkingCorner() throws {
         // The lower displays share both bottom corners. Neither corner
         // of the top display is safe, even before any vertical clamp.
         let screens = [
@@ -106,14 +106,15 @@ enum FramePlanChecks {
         ].enumerated().map { id, frame in
             ScreenInfo(screenId: id, frame: frame, uuid: "u\(id)", name: "s\(id)", role: .primary)
         }
-        let window = snapshot(CGRect(x: 150, y: 50, width: 400, height: 300))
+        let frame = CGRect(x: 150, y: 50, width: 400, height: 300)
+        let window = try assignment(frame).target
         var parking = Parking()
-        guard case let .move(target, _, _) = parking.plan(window, screens: screens) else {
+        guard case let .move(target, _, _) = parking.plan(window, from: frame, screens: screens) else {
             Issue.record("A visible window needs a parking target.")
             return
         }
-        #expect(target.size == window.frame.size)
-        #expect(parking.plan(snapshot(target), screens: screens) == .alreadyParked)
+        #expect(target.size == frame.size)
+        #expect(parking.plan(window, from: target, screens: screens) == .alreadyParked)
         #expect(isAlreadyParked(target.offsetBy(dx: 0, dy: -250), screens: screens))
     }
 
@@ -184,56 +185,76 @@ enum FramePlanChecks {
         }
     }
 
+    @Test static func assignmentKeepsItsFlatWireIdentity() throws {
+        let frame = CGRect(x: -3, y: 7.5, width: 0, height: 14)
+        let original = try assignment(frame, id: .max, pid: .max)
+        let data = try JSONEncoder().encode(original)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(fields.keys) == ["windowId", "pid", "frame"])
+        let copy = try JSONDecoder().decode(FrameAssignment.self, from: data)
+        #expect(copy.target == original.target && copy.frame == frame)
+    }
+
     @Test static func aStaleAssignmentCannotCancelTheNewOwnersWatch() throws {
         let frame = CGRect(x: 5, y: 10, width: 160, height: 120)
         var parking = Parking()
-        let watch = parking.watch(snapshot(frame, pid: 12))
-        parking.placed(try assignment(frame))
-        #expect(parking.isWatching(watch))
-        parking.placed(try assignment(frame, pid: 12))
-        #expect(!parking.isWatching(watch))
+        let new = try assignment(frame, pid: 12).target
+        let old = try assignment(frame).target
+        let watch = parking.watch(new, .park)
+        parking.placed(old)
+        #expect(parking.current(watch) != nil)
+        // Failed resolution schedules a delayed observation even for a
+        // stale placement. It must not replace the new owner's hide watch.
+        let stale = parking.watch(old, .place)
+        #expect(parking.current(watch) != nil)
+        parking.finish(stale)
+        #expect(parking.current(watch) != nil)
+        parking.placed(new)
+        #expect(parking.current(watch) == nil)
     }
 
     @Test static func rapidSwitchesRetireOnlyObsoleteFrameChecks() throws {
         let frame = CGRect(x: 0, y: 30, width: 3440, height: 1410)
-        let target = try assignment(frame)
+        let target = try assignment(frame).target
+        let other = try assignment(frame, pid: 12).target
         var parking = Parking()
-        let first = parking.watch(target)
-        parking.shown(7, pid: 11)
-        parking.hiding(7, pid: 12)
-        #expect(parking.isWatching(first))
-        parking.hiding(7, pid: 11) // even if the window is already off screen
-        #expect(!parking.isWatching(first))
-        let hidden = parking.watch(snapshot(frame))
-        parking.hiding(7, pid: 11)
-        #expect(parking.isWatching(hidden))
+        let first = parking.watch(target, .place)
+        parking.shown(target)
+        parking.hiding(other)
+        #expect(parking.current(first) != nil)
+        parking.hiding(target) // even if the window is already off screen
+        #expect(parking.current(first) == nil)
+        let hidden = parking.watch(target, .park)
+        parking.hiding(target)
+        #expect(parking.current(hidden) != nil)
         parking.placed(target)
-        let second = parking.watch(target)
+        let second = parking.watch(target, .place)
         parking.finish(first)
-        #expect(!parking.isWatching(first) && !parking.isWatching(hidden))
-        #expect(parking.isWatching(second))
+        #expect(parking.current(first) == nil && parking.current(hidden) == nil)
+        #expect(parking.current(second) != nil)
         parking.placed(target)
-        #expect(!parking.isWatching(second))
-        let last = parking.watch(target)
-        parking.retired(7, pid: 11)
-        #expect(!parking.isWatching(last))
+        #expect(parking.current(second) == nil)
+        let last = parking.watch(target, .place)
+        parking.retired(target)
+        #expect(parking.current(last) == nil)
     }
 
-    @Test static func aRepeatedHideCanSeeAnEscapeBeforeTheTimerFires() {
-        let visible = snapshot(CGRect(x: 1100, y: 100, width: 400, height: 300))
+    @Test static func aRepeatedHideCanSeeAnEscapeBeforeTheTimerFires() throws {
+        let frame = CGRect(x: 1100, y: 100, width: 400, height: 300)
+        let visible = try assignment(frame).target
         var parking = Parking()
-        let initial = parking.plan(visible, screens: row)
+        let initial = parking.plan(visible, from: frame, screens: row)
         guard case let .move(corner, _, false) = initial else {
             Issue.record("A first hide needs the ordinary parking corner.")
             return
         }
-        let old = parking.watch(visible)
-        #expect(parking.plan(snapshot(corner), screens: row) == .alreadyParked)
+        let old = parking.watch(visible, .park)
+        #expect(parking.plan(visible, from: corner, screens: row) == .alreadyParked)
         parking.finish(old)
-        #expect(parking.plan(visible, screens: row) == initial)
-        let current = parking.watch(visible)
-        parking.hiding(visible.windowId, pid: visible.pid)
-        let escaped = parking.plan(visible, screens: row)
+        #expect(parking.plan(visible, from: frame, screens: row) == initial)
+        let current = parking.watch(visible, .park)
+        parking.hiding(visible)
+        let escaped = parking.plan(visible, from: frame, screens: row)
         guard case let .move(fallback, _, true) = escaped else {
             Issue.record("The same window came back during its watch. A repeated hide must use the free edge.")
             return
@@ -241,47 +262,46 @@ enum FramePlanChecks {
         #expect(fallback != corner)
         #expect(isAlreadyParked(fallback.offsetBy(dx: 0, dy: -500), screens: row))
         parking.finish(current)
-        #expect(parking.plan(visible, screens: row) == escaped)
+        #expect(parking.plan(visible, from: frame, screens: row) == escaped)
     }
 
-    @Test static func onlyTheCurrentHideCanMoveAWindowAgain() {
+    @Test static func onlyTheCurrentHideCanMoveAWindowAgain() throws {
         let frame = CGRect(x: 1100, y: 100, width: 400.25, height: 300.5)
-        let first = snapshot(frame)
-        let replacement = snapshot(frame, pid: 12)
+        let first = try assignment(frame).target
+        let replacement = try assignment(frame, pid: 12).target
         var parking = Parking()
-        func returned(_ watch: Parking.Watch, _ seen: WindowSnapshot) -> Bool {
-            parking.returned(watch, observed: seen, screens: row)
+        func resolve(_ watch: Parking.Watch, _ seen: WindowSnapshot) -> WindowSnapshot? {
+            parking.current(watch)?.resolve { _ in seen }
         }
-        let old = parking.watch(first)
-        #expect(!returned(old, replacement))
-        #expect(!returned(old, snapshot(frame, id: 8)))
-        parking.shown(first.windowId, pid: replacement.pid)
-        #expect(parking.isWatching(old))
-        parking.shown(first.windowId, pid: first.pid)
-        #expect(!returned(old, first))
-        let current = parking.watch(first)
-        #expect(!returned(old, first))
+        let old = parking.watch(first, .park)
+        #expect(resolve(old, snapshot(frame, pid: 12)) == nil)
+        #expect(resolve(old, snapshot(frame, id: 8)) == nil)
+        parking.shown(replacement)
+        #expect(parking.current(old) == first)
+        parking.shown(first)
+        #expect(resolve(old, snapshot(frame)) == nil)
+        let current = parking.watch(first, .park)
+        #expect(resolve(old, snapshot(frame)) == nil)
         parking.finish(old)
-        #expect(parking.isWatching(current))
+        #expect(parking.current(current) == first)
 
         let corner = CGRect(origin: CGPoint(x: 1999, y: 799), size: frame.size)
         let ordinary = Parking.Plan.move(target: corner, screen: row[1].frame, stray: false)
-        #expect(parking.plan(first, screens: []) == .noScreen)
-        #expect(parking.plan(snapshot(corner), screens: row) == .alreadyParked)
-        #expect(!returned(current, snapshot(corner)))
-        #expect(returned(current, first))
-        let retried = parking.plan(first, screens: row)
+        #expect(parking.plan(first, from: frame, screens: []) == .noScreen)
+        #expect(parking.plan(first, from: corner, screens: row) == .alreadyParked)
+        #expect(resolve(current, snapshot(frame))?.frame == frame)
+        let retried = parking.plan(first, from: frame, screens: row)
         parking.finish(current)
-        #expect(parking.plan(first, screens: row) == retried)
-        #expect(!parking.isWatching(current))
-        #expect(parking.plan(replacement, screens: row) == ordinary)
-        guard case .move(let safe, _, true) = parking.plan(first, screens: row) else {
+        #expect(parking.plan(first, from: frame, screens: row) == retried)
+        #expect(parking.current(current) == nil)
+        #expect(parking.plan(replacement, from: frame, screens: row) == ordinary)
+        guard case .move(let safe, _, true) = parking.plan(first, from: frame, screens: row) else {
             Issue.record("The window that came back needs a free edge on later hides.")
             return
         }
         #expect(safe.size == frame.size && safe.origin.y == 799)
-        parking.retired(first.windowId, pid: first.pid)
-        #expect(parking.plan(first, screens: row) == ordinary)
+        parking.retired(first)
+        #expect(parking.plan(first, from: frame, screens: row) == ordinary)
         #expect(safe.origin.x == -399.25 || safe.origin.x == 2999)
         #expect(isAlreadyParked(safe.offsetBy(dx: 0, dy: -500), screens: row))
     }

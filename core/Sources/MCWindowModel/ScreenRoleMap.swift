@@ -53,47 +53,41 @@ package enum ScreenRoleMap {
     package static func assign(explicit: [String: ScreenRole], displays: [AttachedDisplay]) -> [String: ScreenRole] {
         var result: [String: ScreenRole] = [:]
         var free = ScreenRole.allCases
+        func claim(_ role: ScreenRole, for display: AttachedDisplay) {
+            result[display.uuid] = role
+            free.removeAll { $0 == role }
+        }
+
         let main = displays.first { $0.isMain } ?? displays.first
         // A setup without the display chosen as primary is led by the main
         // display, whatever role was chosen for it alongside that primary.
         let primaryAttached = displays.contains { explicit[$0.uuid] == .primary }
-        let honoured = primaryAttached ? explicit : explicit.filter { $0.key != main?.uuid }
         // Explicit first, one display per role: a role named twice goes to
         // the display whose uuid sorts first, so the outcome is stable.
         for d in displays.sorted(by: { $0.uuid < $1.uuid }) {
-            guard let role = honoured[d.uuid], free.contains(role) else { continue }
-            result[d.uuid] = role
-            free.removeAll { $0 == role }
+            guard primaryAttached || d.uuid != main?.uuid,
+                  let role = explicit[d.uuid], free.contains(role) else { continue }
+            claim(role, for: d)
         }
         let anchor = main?.frame.center ?? .zero
         let unmapped = displays
             .filter { result[$0.uuid] == nil }
             .sorted { $0.frame.centerDistance(to: anchor) < $1.frame.centerDistance(to: anchor) }
         for d in unmapped {
-            let wanted: ScreenRole
-            if d.isMain || d.uuid == main?.uuid {
-                wanted = .primary
-            } else {
-                let dx = d.frame.midX - anchor.x
-                let dy = d.frame.midY - anchor.y
-                if abs(dx) >= abs(dy) {
-                    wanted = dx > 0 ? .secondary : .tertiary
-                } else {
-                    wanted = .auxPrimary
-                }
-            }
-            let role = free.contains(wanted) ? wanted : free.first
-            guard let role else { break }   // more displays than roles: the rest stay unmapped
-            result[d.uuid] = role
-            free.removeAll { $0 == role }
+            let dx = d.frame.midX - anchor.x
+            let dy = d.frame.midY - anchor.y
+            let wanted: ScreenRole =
+                if d.isMain || d.uuid == main?.uuid { .primary }
+                else if abs(dx) >= abs(dy) { dx > 0 ? .secondary : .tertiary }
+                else { .auxPrimary }
+            guard let role = free.contains(wanted) ? wanted : free.first else { break }
+            claim(role, for: d)
         }
         // A side role nobody beside the main display took goes to the
         // nearest display guessed above or below it.
         for side in [ScreenRole.secondary, .tertiary] where free.contains(side) {
             guard let d = unmapped.first(where: { result[$0.uuid].map(isAuxiliary) ?? false }) else { break }
-            free.append(result[d.uuid]!)
-            result[d.uuid] = side
-            free.removeAll { $0 == side }
+            claim(side, for: d)
         }
         return result
     }

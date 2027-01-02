@@ -21,32 +21,50 @@ let windowServer: [Target] = [
     .testTarget(name: "ServerChecks", dependencies: ["MCWindowModel", "MCWindowServer", "MCLocalSocket"], path: "Tests/Server"),
 ]
 
-func contrib(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {
-    .target(name: "MC" + name, dependencies: dependencies, path: "Contrib/\(name.lowercased())/swift")
+// Each suite depends on its own library. An empty checks list adds no
+// other dependencies. A nil list means this library has no suite.
+func contrib(_ name: String, _ dependencies: [Target.Dependency] = [], checks: [Target.Dependency]?) -> [Target] {
+    let path = "Contrib/\(name.lowercased())"
+    let library = Target.target(name: "MC" + name, dependencies: dependencies, path: path + "/swift")
+    guard let checks else { return [library] }
+    return [library, .testTarget(
+        name: name + "Checks",
+        dependencies: [.target(name: library.name)] + checks,
+        path: path + "/checks"
+    )]
 }
+
+let featureTargets = [
+    contrib("Search", checks: []),
+    contrib("Notice", checks: nil),
+    contrib("Capture", ["MCSearch", "MCWindowModel"], checks: ["MCIndex", "MCWindowModel"]),
+    contrib("Index", ["MCWindowModel", "MCCapture", "MCSearch"],
+            checks: ["MCCapture", "MCSearch", "MCWindowModel"]),
+    contrib("Later", ["MCProcess", "MCWindowModel", "MCCapture", "MCNotice"],
+            checks: ["MCCapture", "MCWindowModel"]),
+    contrib("Ask", ["MCProcess", "MCWindowModel", "MCSearch", "MCLog"], checks: ["MCWindowModel"]),
+    contrib("Awake", ["MCProcess"], checks: []),
+    contrib("Voice", ["MCObjCGuard"], checks: []),
+    contrib("Timer", ["MCWindowModel", "MCNotice"], checks: ["MCWindowModel"]),
+    contrib("Overlay", ["MCWindowModel", "MCLog", "MCNotice"], checks: nil),
+    contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"],
+            checks: ["MCLinkWire"]),
+    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCLocalSocket"],
+            checks: ["MCWindowModel", "MCLocalSocket"]),
+    contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"],
+            checks: ["MCWindowModel", "MCAsk", "MCAwake"]),
+    contrib("Launcher", [
+        "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
+        "MCVoice", "MCIndex", "MCAsk", "MCLater", "MCAwake",
+    ], checks: ["MCWindowModel", "MCAsk", "MCLater", "MCNotice", "MCIndex"]),
+].joined()
 
 let desktop: [Target] = [
     .target(name: "MCProcess"),
     .testTarget(name: "ProcessChecks", dependencies: ["MCProcess"], path: "Tests/Process"),
     .target(name: "MCObjCGuard", path: "Contrib/voice/guard"),
     .target(name: "MCLinkWire", path: "Contrib/links/wire"),
-    contrib("Search"),
-    contrib("Notice"),
-    contrib("Capture", ["MCSearch", "MCWindowModel"]),
-    contrib("Index", ["MCWindowModel", "MCCapture", "MCSearch"]),
-    contrib("Later", ["MCProcess", "MCWindowModel", "MCCapture", "MCNotice"]),
-    contrib("Ask", ["MCProcess", "MCWindowModel", "MCSearch", "MCLog"]),
-    contrib("Awake", ["MCProcess"]),
-    contrib("Voice", ["MCObjCGuard"]),
-    contrib("Timer", ["MCWindowModel", "MCNotice"]),
-    contrib("Overlay", ["MCWindowModel", "MCLog", "MCNotice"]),
-    contrib("Links", ["MCLinkWire", "MCWindowModel", "MCWindowServer", "MCNotice", "MCLog"]),
-    contrib("Query", ["MCLinkWire", "MCWindowModel", "MCLocalSocket"]),
-    contrib("Menu", ["MCWindowModel", "MCAsk", "MCAwake", "MCNotice"]),
-    contrib("Launcher", [
-        "MCWindowModel", "MCWindowServer", "MCLog", "MCNotice", "MCSearch",
-        "MCVoice", "MCIndex", "MCAsk", "MCLater", "MCAwake",
-    ]),
+] + featureTargets + [
     .executableTarget(name: "mcmonad-links", dependencies: ["MCLinkWire", "MCLocalSocket"], path: "Contrib/links/helper"),
     .executableTarget(
         name: "mcmonad-core",
@@ -68,27 +86,7 @@ let desktop: [Target] = [
             ]),
         ]
     ),
-    checks("Ask", ["MCWindowModel"]),
-    checks("Awake"),
-    checks("Capture", ["MCIndex", "MCWindowModel"]),
-    checks("Index", ["MCCapture", "MCSearch", "MCWindowModel"]),
-    checks("Later", ["MCCapture", "MCWindowModel"]),
-    checks("Launcher", ["MCWindowModel", "MCAsk", "MCLater", "MCNotice", "MCIndex"]),
-    checks("Links", ["MCLinkWire"]),
-    checks("Menu", ["MCWindowModel", "MCAsk", "MCAwake"]),
-    checks("Query", ["MCWindowModel", "MCLocalSocket"]),
-    checks("Search"),
-    checks("Timer", ["MCWindowModel"]),
-    checks("Voice"),
 ]
-
-func checks(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {
-    .testTarget(
-        name: name + "Checks",
-        dependencies: [.target(name: "MC" + name)] + dependencies,
-        path: "Contrib/\(name.lowercased())/checks"
-    )
-}
 
 // An independently vendored build can omit the whole Contrib directory.
 let hasDesktop = FileManager.default.fileExists(atPath: Context.packageDirectory + "/Contrib")

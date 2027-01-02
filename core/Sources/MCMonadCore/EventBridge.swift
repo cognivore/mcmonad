@@ -262,17 +262,12 @@ extension WindowServer {
             // (parking is done via AX, which SkyLight doesn't resync on) —
             // read the live AX frame instead, same ground truth parking
             // itself writes to.
-            guard let pid = managed[wid],
+            guard let pid = managed[wid], let window = WindowTarget(observed: (wid, pid)),
                   let frame = AXWindowService.readFrame(windowId: wid, pid: pid),
                   isAlreadyParked(frame, screens: screens),
                   let home = homeScreen(for: frame, among: screens)
             else { continue }
-            AXWindowService.setFrame(
-                centeredFrame(of: frame.size, on: home.frame),
-                windowId: wid,
-                pid: pid,
-                currentHint: frame
-            )
+            AXWindowService.move(window, to: centeredFrame(of: frame.size, on: home.frame))
         }
     }
 }

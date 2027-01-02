@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import MCWindowModel
 @testable import MCWindowServer
 import Testing
 
@@ -70,7 +71,18 @@ enum AXWindowChecks {
         #expect(AXWindowService.decodeFrame(position: position.value, size: size.value) == staged)
     }
 
-    @Test static func singleWindowGrowthAndAdmission() {
+    @Test static func aMoveNeverWritesTheWindowSize() throws {
+        let frame = CGRect(x: 9, y: 6, width: 400, height: 300)
+        func writes(_ previous: CGRect?) throws -> [String] {
+            try #require(AXFrameAttribute.movement(to: frame, resizeFrom: previous)).map(\.name)
+        }
+        #expect(try writes(nil) == [kAXPositionAttribute])
+        #expect(try writes(frame) == [kAXSizeAttribute, kAXPositionAttribute])
+        #expect(try writes(frame.insetBy(dx: 4, dy: 5)) == [kAXPositionAttribute, kAXSizeAttribute])
+    }
+
+    @Test static func singleWindowGrowthAndAdmission() throws {
+        let window = try #require(WindowTarget(observed: (7, getpid())))
         let frame = CGRect(x: -1, y: 12, width: 800, height: 600)
         #expect(!FramePlan.grows(frame, from: nil))
         #expect(!FramePlan.grows(frame, from: frame.insetBy(dx: 0.25, dy: 0.25)))
@@ -81,7 +93,7 @@ enum AXWindowChecks {
         for value in [CGFloat.zero, -1, .infinity, .nan] {
             for target in [CGRect(x: 1, y: 2, width: value, height: 3),
                            CGRect(x: 1, y: 2, width: 3, height: value)] {
-                let rejected = AXWindowService.setFrame(target, windowId: 0, pid: 0)
+                let rejected = AXWindowService.move(window, to: target)
                 #expect(rejected == .invalid)
             }
         }

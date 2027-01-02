@@ -19,7 +19,7 @@ final class MouseDragChecks {
             underPointer.map { ($0, bounds ?? initial) }
         }, write: { target, frame, hint in
             #expect(target.windowId == 7 && target.pid == 41)
-            #expect(hint == initial)
+            #expect(hint == (type == .rightMouseDragged ? initial : nil))
             writes.append(frame)
         }, read: { target in
             #expect(target.windowId == 7 && target.pid == 41)

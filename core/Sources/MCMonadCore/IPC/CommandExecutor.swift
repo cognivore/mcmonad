@@ -79,7 +79,7 @@ extension WindowServer {
 
         // Suppress AXEnhancedUserInterface on every involved app for the
         // duration of the writes AND the phase-5 readback. The hide path
-        // already gets this via AXWindowService.setFrame; without it here,
+        // already gets this via AXWindowService.move; without it here,
         // a browser that has flipped the flag on (Chrome/LibreWolf do once
         // their a11y engine engages — a native-fullscreen round-trip is a
         // reliable trigger) has these tile/unpark writes acknowledged but
@@ -186,9 +186,9 @@ extension WindowServer {
     /// where coming back shows nothing (`fallbackParkOrigin`). macOS may pull
     /// a window hanging below its display up onto the one beside it some time
     /// after accepting the park, and reports no move when it does.
-    private func watchParked(_ moved: [WindowTarget]) {
-        guard !moved.isEmpty else { return }
-        let watches = moved.map { parking.watch($0, .park) }
+    private func watchParked(_ toCheck: [WindowTarget]) {
+        guard !toCheck.isEmpty else { return }
+        let watches = toCheck.map { parking.watch($0, .park) }
         Task { @MainActor in
             defer { for watch in watches { parking.finish(watch) } }
             for wait in Self.parkWatchDelays {
@@ -219,7 +219,7 @@ extension WindowServer {
             target.resolve(using: SkyLightQuery.queryWindow).map { (target, $0.frame) }
         }
         guard !windows.isEmpty else { return [] }
-        var moved: [WindowTarget] = []
+        var toCheck: [WindowTarget] = []
         // Suspend updates only for a batch that actually needs a move.
         var suspended = false
         defer { if suspended { SkyLight.shared.reenableUpdate() } }
@@ -235,19 +235,22 @@ extension WindowServer {
                     SkyLight.shared.disableUpdate()
                     suspended = true
                 }
-                let wrote = AXWindowService.setFrame(
-                    target, windowId: wid, pid: window.pid, currentHint: frame
-                )
+                let wrote = AXWindowService.move(window, to: target)
                 FrameLog.emit(source: .cmdHideMove,
                               windowId: wid, pid: window.pid, rect: target,
                               tHash: TitleHash.hash(windowId: wid, pid: window.pid),
                               result: wrote.rawValue,
                               extra: (stray ? "stray " : "") + "corner from=\(frame.origin.compactDescription)"
                                    + " screen=\(screen.compactDescription)")
-                if wrote == .ok { moved.append(window) }
+                // An AX timeout can mean the app applied the write late.
+                // Recheck the frame and owner before each bounded retry.
+                switch wrote {
+                case .ok, .err, .unresolved: toCheck.append(window)
+                case .invalid, .fullscreen: break
+                }
             }
         }
-        return moved
+        return toCheck
     }
 
     /// Bring windows to the front, in the order given (the last ends up

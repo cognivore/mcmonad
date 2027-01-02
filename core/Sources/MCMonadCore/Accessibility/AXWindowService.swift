@@ -157,6 +157,15 @@ struct AXFrameAttribute {
         }
     }
 
+    // Prepare everything before changing the app. A position-only move
+    // must work even when the window refuses all size writes.
+    static func movement(to frame: CGRect, resizeFrom previous: CGRect?) -> [Self]? {
+        guard let position = Self(.position(frame.origin), for: frame) else { return nil }
+        guard let previous else { return [position] }
+        guard let size = Self(.size, for: frame) else { return nil }
+        return FramePlan.grows(frame, from: previous) ? [position, size] : [size, position]
+    }
+
     func apply(to window: AXUIElement) -> AXError {
         AXUIElementSetAttributeValue(window, name as CFString, value)
     }
@@ -252,24 +261,10 @@ package enum AXWindowService {
         case invalid
     }
 
-    /// Write position and size to a window via AX, unless it is in native
-    /// fullscreen.
-    ///
-    /// Write order follows OmniWM's heuristic:
-    /// - If the window is **growing**, write position first then size
-    ///   (avoids clipping against screen edge before the move).
-    /// - If the window is **shrinking** (or unknown), write size first then position
-    ///   (avoids temporary overlap before the shrink).
-    ///
-    /// The `currentHint` parameter is optional. When provided, it determines
-    /// grow vs. shrink ordering. When nil, defaults to size-first (shrink order).
+    /// Move a window. Only a resize gesture also requests a size change.
     @discardableResult
-    static func setFrame(
-        _ targetFrame: CGRect,
-        windowId: UInt32,
-        pid: pid_t,
-        currentHint: CGRect? = nil
-    ) -> FrameWrite {
+    static func move(_ target: WindowTarget, to targetFrame: CGRect, resizeFrom previous: CGRect? = nil) -> FrameWrite {
+        let windowId = target.windowId, pid = target.pid
         guard targetFrame.size.width > 0,
               targetFrame.size.height > 0,
               targetFrame.origin.x.isFinite,
@@ -284,25 +279,21 @@ package enum AXWindowService {
         }
 
         guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
-            logger.debug("AX window not found for setFrame: wid=\(windowId) pid=\(pid)")
+            logger.debug("AX window not found for move: wid=\(windowId) pid=\(pid)")
             return .unresolved
         }
 
         guard !isFullscreen(axWindow) else { return .fullscreen }
 
-        // Prepare both before touching application state. A failed component
-        // does not prevent the second write or restoration of the app flag.
-        guard let position = AXFrameAttribute(.position(targetFrame.origin), for: targetFrame),
-              let size = AXFrameAttribute(.size, for: targetFrame) else {
+        guard let attributes = AXFrameAttribute.movement(to: targetFrame, resizeFrom: previous) else {
             logger.error("AXValueCreate failed for wid=\(windowId)")
             return .err
         }
         let suppressed = suppressEnhancedUserInterface(pids: [pid])
         defer { restoreEnhancedUserInterface(suppressed) }
 
-        let growing = FramePlan.grows(targetFrame, from: currentHint)
         var outcome = FrameWrite.ok
-        for attribute in growing ? [position, size] : [size, position] {
+        for attribute in attributes {
             let status = attribute.apply(to: axWindow)
             if status != .success {
                 logger.debug("\(attribute.name) write failed for wid=\(windowId): \(status.rawValue)")

@@ -53,8 +53,8 @@ final class MouseDragHandler {
     func consume(
         _ type: CGEventType, at point: CGPoint, option: Bool,
         hit: @MainActor (CGPoint) -> (WindowTarget, CGRect)? = MouseDragHandler.window,
-        write: @MainActor (WindowTarget, CGRect, CGRect) -> Void = { target, frame, hint in
-            AXWindowService.setFrame(frame, windowId: target.windowId, pid: target.pid, currentHint: hint)
+        write: @MainActor (WindowTarget, CGRect, CGRect?) -> Void = { target, frame, previous in
+            AXWindowService.move(target, to: frame, resizeFrom: previous)
         },
         read: @MainActor (WindowTarget) -> CGRect? = { AXWindowService.readFrame(windowId: $0.windowId, pid: $0.pid) }
     ) -> Bool {
@@ -77,7 +77,9 @@ final class MouseDragHandler {
         guard let drag = active else { return false }
         let target = drag.target
         switch (drag.action, type) {
-        case (.move, .leftMouseDragged), (.resize, .rightMouseDragged):
+        case (.move, .leftMouseDragged):
+            write(target, drag.frame(at: point), nil)
+        case (.resize, .rightMouseDragged):
             write(target, drag.frame(at: point), drag.initial)
         case (.move, .leftMouseUp), (.resize, .rightMouseUp):
             active = nil

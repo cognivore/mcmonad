@@ -4,37 +4,36 @@ import MCNotice
 import MCSearch
 import MCWindowModel
 
-/// A snapshot for one opening of the launcher. Index text is read on demand.
+/// Snapshot the windows on opening. Only command mode needs an app scan.
 @MainActor
-struct LauncherCatalog {
-    let commands: [LauncherRow]
+final class LauncherCatalog {
     let windows: [LauncherRow]
+    private let loadCommands: () -> [LauncherRow]
+    private(set) lazy var commands = loadCommands()
 
-    init(apps: [AppIndex.AppEntry], displays: [(AttachedDisplay, ScreenRole)],
+    init(apps: @escaping () -> [AppIndex.AppEntry], displays: [(AttachedDisplay, ScreenRole)],
          snapshot: OverlaySnapshot?, summariesEnabled: Bool) {
-        var run: [LauncherRow] = [.timer(.prompt), .screenshot(.interactive), .whatsUp(enabled: summariesEnabled)]
-        for (display, current) in displays {
-            let size = display.frame.displaySizeLabel
-            for role in ScreenRole.allCases where role != current {
-                run.append(LauncherRow(
-                    title: "Screen \(display.name) (\(size), now \(current.label)) → make \(role.label)",
-                    action: .setScreenRole(uuid: display.uuid, role: role),
-                    haystack: "screen display monitor \(display.name) \(current.label) \(role.label)".lowercased()
-                ))
+        windows = snapshot?.windows.map { .window($0.window, tag: $0.tag) } ?? []
+        loadCommands = {
+            var run: [LauncherRow] = [.timer(.prompt), .screenshot(.interactive), .whatsUp(enabled: summariesEnabled)]
+            for (display, current) in displays {
+                let size = display.frame.displaySizeLabel
+                for role in ScreenRole.allCases where role != current {
+                    run.append(LauncherRow(
+                        title: "Screen \(display.name) (\(size), now \(current.label)) → make \(role.label)",
+                        action: .setScreenRole(uuid: display.uuid, role: role),
+                        haystack: "screen display monitor \(display.name) \(current.label) \(role.label)".lowercased()
+                    ))
+                }
             }
-        }
 
-        // Keep the built-in Screenshot command in place of the system app.
-        for app in apps where app.bundleId != "com.apple.screenshot.launcher" {
-            let key = RecentUse.app(bundleId: app.bundleId, path: app.url.path)
-            run.append(LauncherRow(title: app.name, action: .launchApp(app), haystack: app.haystack, recentKey: key))
+            // Keep the built-in Screenshot command in place of the system app.
+            for app in apps() where app.bundleId != "com.apple.screenshot.launcher" {
+                let key = RecentUse.app(bundleId: app.bundleId, path: app.url.path)
+                run.append(LauncherRow(title: app.name, action: .launchApp(app), haystack: app.haystack, recentKey: key))
+            }
+            return run
         }
-        commands = run
-        windows = Self.windowRows(snapshot)
-    }
-
-    static func windowRows(_ snapshot: OverlaySnapshot?) -> [LauncherRow] {
-        snapshot?.windows.map { .window($0.window, tag: $0.tag) } ?? []
     }
 }
 

@@ -91,7 +91,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var mode: Mode = .command
     private var state: LauncherPage = .browsing
 
-    private var appIndex = AppIndex()
+    private let appIndex = AppIndex()
     private let notice = LinkNotice()
     private let screenshotPicker = ScreenshotRegionPicker()
     private let askRunner: AskRunner
@@ -153,7 +153,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         if opening {
             later.refresh()
             let catalog = LauncherCatalog(
-                apps: appIndex.applications(), displays: desktop.displays(),
+                apps: { [appIndex] in appIndex.applications() }, displays: desktop.displays(),
                 snapshot: desktop.snapshot, summariesEnabled: desktop.summaries.isEnabled
             )
             // "At a given moment": re-read the displayed windows as the launcher opens.

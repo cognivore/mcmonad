@@ -18,7 +18,7 @@ import os
 /// is managed like any other. Nothing about app launch touches the StackSet,
 /// so — unlike window focus — it does not round-trip through Haskell.
 @MainActor
-struct AppIndex {
+final class AppIndex {
     // nonisolated so the NSWorkspace.openApplication completion (a Sendable
     // closure that runs off the main actor) can log launch failures.
     nonisolated private static let logger = Logger(
@@ -49,7 +49,7 @@ struct AppIndex {
         self.roots = roots
     }
 
-    mutating func applications(at now: ContinuousClock.Instant = .now) -> [AppEntry] {
+    func applications(at now: ContinuousClock.Instant = .now) -> [AppEntry] {
         if let cache, now < cache.until { return cache.apps }
         let fm = FileManager.default
         var result: [AppEntry] = []

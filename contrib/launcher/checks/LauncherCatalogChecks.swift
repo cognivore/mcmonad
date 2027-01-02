@@ -34,7 +34,7 @@ enum LauncherCatalogChecks {
     @Test static func displayRoleLabelsHandleOutOfRangeDimensions() throws {
         let frame = CGRect(x: 0, y: 0, width: 1e30, height: 800.75)
         let display = AttachedDisplay(uuid: "test", name: "Wide", frame: frame, isMain: false)
-        let rows = LauncherCatalog(apps: [], displays: [(display, .primary)], snapshot: nil, summariesEnabled: false).commands
+        let rows = LauncherCatalog(apps: { [] }, displays: [(display, .primary)], snapshot: nil, summariesEnabled: false).commands
         let first = try #require(rows.first { $0.title.hasPrefix("Screen Wide ") })
         #expect(first.title.contains("(?×800, now "))
     }
@@ -71,7 +71,7 @@ enum LauncherCatalogChecks {
         try fm.createSymbolicLink(at: system.appendingPathComponent("Gone.app"),
                                   withDestinationURL: root.appendingPathComponent("Missing.app"))
 
-        var index = AppIndex(roots: [home.path, system.path, utilities.path])
+        let index = AppIndex(roots: [home.path, system.path, utilities.path])
         let start = ContinuousClock.now
         let first = index.applications(at: start)
         #expect(first.count == 3)
@@ -92,7 +92,7 @@ enum LauncherCatalogChecks {
         }
         let display = AttachedDisplay(uuid: "test", name: "Display", frame: .zero, isMain: true)
         let catalog = LauncherCatalog(
-            apps: [app("Acorn", "test.acorn"), app("Screenshot", "com.apple.screenshot.launcher")],
+            apps: { [app("Acorn", "test.acorn"), app("Screenshot", "com.apple.screenshot.launcher")] },
             displays: [(display, .primary)], snapshot: nil, summariesEnabled: false
         )
         let recent = RecentUse()
@@ -136,7 +136,16 @@ enum LauncherCatalogChecks {
          {"windowId":3,"pid":30,"title":"Draft","frame":{"x":0,"y":0,"w":20,"h":20}}]}]}
         """
         let snapshot = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(json.utf8))
-        let rows = LauncherCatalog.windowRows(snapshot)
+        var scans = 0
+        let catalog = LauncherCatalog(
+            apps: { scans += 1; return [] }, displays: [], snapshot: snapshot, summariesEnabled: false
+        )
+        let rows = catalog.windows
+        #expect(scans == 0)
+        let titles = catalog.commands.map(\.title)
+        #expect(!titles.isEmpty)
+        #expect(catalog.commands.map(\.title) == titles)
+        #expect(scans == 1)
         #expect(rows.map(\.title) == ["Notes   ·  A", "? — Draft   ·  B", "? — Draft   ·  B"])
         let recent = RecentUse()
         let query = LauncherQuery("Draft", summariesEnabled: false)

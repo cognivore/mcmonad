@@ -100,7 +100,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var askTicker: Timer?
     private static let indexDeadline: TimeInterval = 120
     private let voice = VoiceInput()
-    private var permission = VoicePermission.unknown
+    private var permission = VoicePermission.idle
     private let results = LauncherResults()
 
     /// The catalog and the window to restore or describe for Later belong to one opening.
@@ -244,7 +244,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     private func updateHint() {
         view.hintLabel.stringValue = state.hint(
-            mode: mode, availableModes: availableModes, voiceDenied: permission == .denied,
+            mode: mode, availableModes: availableModes, voiceDenied: view.micButton.isHidden,
             listening: voice.isListening, screenDenied: desktop.index.availability == .denied, now: Date()
         )
     }
@@ -606,40 +606,40 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     /// The system's permission prompt must appear before the pop-up panel,
     /// which would otherwise cover it.
     package func primeVoiceAuthorization() {
-        guard permission.request(listen: false) == .request else { return }
-        if voice.needsAuthorizationPrompt { NSApp.activate(ignoringOtherApps: true) }
-        requestVoicePermission()
+        requestVoicePermission(listen: false)
     }
 
     private func beginVoice() {
         guard !voice.isListening, interactive else { return }
-        let effect = permission.request(listen: true)
-        if permission.isWaiting {
-            view.hintLabel.stringValue = "Requesting microphone & speech permission…"
-        }
-        switch effect {
-        case .request: requestVoicePermission()
-        case .start: voice.start()
-        case .none: break
+        requestVoicePermission(listen: true)
+    }
+
+    private func requestVoicePermission(listen: Bool) {
+        let first = permission.request(listen: listen)
+        let access = voice.access
+        if first, access != .prompt { return readyForVoice(access) }
+        if listen { view.hintLabel.stringValue = "Requesting microphone & speech permission…" }
+        guard first else { return }
+        if !listen { NSApp.activate(ignoringOtherApps: true) }
+        Task { [weak self, voice] in
+            await voice.requestAuthorization()
+            self?.readyForVoice(voice.access)
         }
     }
 
-    private func requestVoicePermission() {
-        voice.requestAuthorization { [weak self] granted in
-            Task { @MainActor in
-                guard let self else { return }
-                let listen = self.permission.resolve(granted: granted)
-                guard self.isOpen else { return }
-                self.updateHint()
-                guard listen, !self.approval.isOpen else { return }
-                if granted {
-                    self.voice.start()
-                } else {
-                    self.view.micButton.isHidden = true
-                    self.view.hintLabel.stringValue =
-                        "Voice unavailable — grant Microphone & Speech Recognition in System Settings."
-                }
-            }
+    private func readyForVoice(_ access: VoiceInput.Access) {
+        let listen = permission.resolve()
+        guard isOpen else { return }
+        let denied = access != .granted
+        let changed = view.micButton.isHidden != denied
+        view.micButton.isHidden = denied
+        updateHint()
+        guard listen, !approval.isOpen else { return }
+        if !denied {
+            voice.start()
+        } else if changed {
+            view.hintLabel.stringValue =
+                "Voice unavailable — grant Microphone & Speech Recognition in System Settings."
         }
     }
 

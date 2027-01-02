@@ -19,8 +19,8 @@ import os
 /// cannot feed the next microphone session.
 ///
 /// Permissions degrade gracefully: if speech-recognition or microphone
-/// authorization is unavailable, `requestAuthorization` reports `false`, the
-/// controller hides the mic affordance, and everything else keeps working.
+/// authorization is unavailable, the controller hides the mic affordance
+/// and leaves the keyboard usable.
 @MainActor
 package final class VoiceInput {
     package init() {}
@@ -113,45 +113,42 @@ package final class VoiceInput {
     /// restarts; only `stop()` clears it.
     package private(set) var isListening = false
 
-    /// True when speech or mic permission is still undecided, i.e. requesting
-    /// authorization now would surface a system prompt. Used to decide whether
-    /// to bring the daemon forward so that prompt is actually visible.
-    package var needsAuthorizationPrompt: Bool {
-        SFSpeechRecognizer.authorizationStatus() == .notDetermined
-            || AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-    }
-
     // MARK: - Authorization
 
-    /// Request both speech-recognition and microphone permission. Calls back
-    /// with the combined result. The handler runs on a background queue (TCC),
-    /// so it is @Sendable to keep the compiler from inferring main-actor
-    /// isolation — which the runtime would then trap on.
-    package func requestAuthorization(_ completion: @escaping @Sendable (Bool) -> Void) {
+    /// A snapshot for one attempt. Recheck on the next attempt because the
+    /// user can change either permission in System Settings.
+    package enum Access {
+        case granted, denied, prompt
+
+        init(speech: SFSpeechRecognizerAuthorizationStatus, mic: AVAuthorizationStatus) {
+            switch (speech, mic) {
+            case (.authorized, .authorized): self = .granted
+            case (.notDetermined, _), (.authorized, .notDetermined): self = .prompt
+            default: self = .denied
+            }
+        }
+    }
+
+    package var access: Access {
         guard recognizer != nil else {
             Self.logger.error("requestAuth: recognizer is nil (locale unsupported)")
-            completion(false)
-            return
+            return .denied
         }
-        SFSpeechRecognizer.requestAuthorization { @Sendable speechStatus in
-            Self.logger.info("requestAuth: speechStatus=\(speechStatus.rawValue, privacy: .public)")
-            guard speechStatus == .authorized else {
-                completion(false)
-                return
-            }
-            let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-            Self.logger.info("requestAuth: micStatus=\(micStatus.rawValue, privacy: .public)")
-            switch micStatus {
-            case .authorized:
-                completion(true)
-            case .notDetermined:
-                AVCaptureDevice.requestAccess(for: .audio) { @Sendable micOK in
-                    Self.logger.info("requestAuth: micGranted=\(micOK, privacy: .public)")
-                    completion(micOK)
-                }
-            default:
-                completion(false)
-            }
+        return Access(speech: SFSpeechRecognizer.authorizationStatus(),
+                      mic: AVCaptureDevice.authorizationStatus(for: .audio))
+    }
+
+    package func requestAuthorization() async {
+        let speech = await withCheckedContinuation { reply in
+            SFSpeechRecognizer.requestAuthorization { @Sendable in reply.resume(returning: $0) }
+        }
+        Self.logger.info("requestAuth: speechStatus=\(speech.rawValue, privacy: .public)")
+        guard speech == .authorized else { return }
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        Self.logger.info("requestAuth: micStatus=\(mic.rawValue, privacy: .public)")
+        if mic == .notDetermined {
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            Self.logger.info("requestAuth: micGranted=\(granted, privacy: .public)")
         }
     }
 

@@ -248,31 +248,35 @@ enum LauncherInteractionChecks {
     @Test static func permissionCanOutliveTheField() {
         for prime in [false, true] {
             for stop in [false, true] {
-                for grant in [false, true] {
-                    var permission = VoicePermission.unknown
-                    if prime {
-                        let startup = permission.request(listen: false)
-                        #expect(startup == .request)
-                    }
-                    let first = permission.request(listen: true)
-                    #expect(first == (prime ? .none : .request))
-                    let second = permission.request(listen: true)
-                    #expect(second == .none)
-                    if stop { permission.stop() }
-                    let wantsAudio = permission.resolve(granted: grant)
-                    #expect(wantsAudio == !stop)
-                    #expect(permission == (grant ? .granted : .denied))
-                    let duplicate = permission.resolve(granted: !grant)
-                    #expect(!duplicate)
-                    let reopen = permission.request(listen: true)
-                    #expect(reopen == (grant ? .start : .none))
+                var permission = VoicePermission.idle
+                if prime {
+                    let startup = permission.request(listen: false)
+                    #expect(startup && !permission.isWaiting)
                 }
+                let first = permission.request(listen: true)
+                #expect(first == !prime)
+                let second = permission.request(listen: true)
+                #expect(!second && permission.isWaiting)
+                if stop { permission.stop() }
+                let wantsAudio = permission.resolve()
+                #expect(wantsAudio == !stop)
+                #expect(permission == .idle)
+                let duplicate = permission.resolve()
+                #expect(!duplicate)
+                let reopen = permission.request(listen: true)
+                #expect(reopen, "A new search must recheck the system permissions.")
             }
         }
-        var prime = VoicePermission.unknown
-        _ = prime.request(listen: false)
-        let wantsAudio = prime.resolve(granted: true)
+        var pending = VoicePermission.idle
+        _ = pending.request(listen: false)
+        let wantsAudio = pending.resolve()
         #expect(!wantsAudio)
+        _ = pending.request(listen: true)
+        let prime = pending.request(listen: false)
+        #expect(!prime && pending.isWaiting)
+        pending.stop()
+        let resumed = pending.request(listen: true)
+        #expect(!resumed && pending.isWaiting)
     }
 
     @Test static func approvalBelongsToExactlyOneSheetAndQuery() throws {
@@ -575,7 +579,7 @@ enum LauncherInteractionChecks {
         #expect(lateEnd == nil)
 
         // Permission waiting flag tracks only an active audio request.
-        var permission = VoicePermission.unknown
+        var permission = VoicePermission.idle
         #expect(!permission.isWaiting)
         _ = permission.request(listen: false)
         #expect(!permission.isWaiting)

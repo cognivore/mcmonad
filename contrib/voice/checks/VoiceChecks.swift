@@ -25,6 +25,23 @@ enum VoiceChecks {
         return buffer
     }
 
+    @Test static func accessFollowsBothCurrentDecisions() {
+        let speech: [SFSpeechRecognizerAuthorizationStatus] = [.authorized, .notDetermined, .denied, .restricted]
+        let microphone: [AVAuthorizationStatus] = [.authorized, .notDetermined, .denied, .restricted]
+        for recognition in speech {
+            for recording in microphone {
+                let access = VoiceInput.Access(speech: recognition, mic: recording)
+                #expect((access == .granted) == (recognition == .authorized && recording == .authorized))
+                let needsConsent = recognition == .notDetermined
+                    || (recognition == .authorized && recording == .notDetermined)
+                #expect((access == .prompt) == needsConsent)
+            }
+        }
+        let afterSettings = [AVAuthorizationStatus.denied, .authorized, .restricted, .authorized]
+        #expect(afterSettings.map { VoiceInput.Access(speech: .authorized, mic: $0) }
+            == [.denied, .granted, .denied, .granted])
+    }
+
     @Test static func replacingARequestDoesNotBlockOnDelivery() throws {
         let tap = VoiceInput.RequestHolder()
         let started = DispatchSemaphore(value: 0)

@@ -24,38 +24,26 @@ enum LauncherKey: Equatable {
     }
 }
 
-/// A permission prompt can outlive the launcher. A grant starts dictation only
-/// if the open field still wants it. Priming at startup never requests audio.
+/// A permission prompt can outlive the launcher. Only a field that still
+/// wants audio may start listening when the prompt closes.
 enum VoicePermission: Equatable {
-    case unknown
+    case idle
     case pending(listen: Bool)
-    case granted
-    case denied
-
-    enum Effect { case request, start, none }
 
     var isWaiting: Bool { self == .pending(listen: true) }
 
-    mutating func request(listen: Bool) -> Effect {
-        switch self {
-        case .unknown:
-            self = .pending(listen: listen)
-            return .request
-        case .pending:
-            if listen { self = .pending(listen: true) }
-            return .none
-        case .granted: return listen ? .start : .none
-        case .denied: return .none
-        }
+    mutating func request(listen: Bool) -> Bool {
+        let first = self == .idle
+        self = .pending(listen: listen || isWaiting)
+        return first
     }
 
     mutating func stop() {
-        if case .pending = self { self = .pending(listen: false) }
+        if isWaiting { self = .pending(listen: false) }
     }
 
-    mutating func resolve(granted: Bool) -> Bool {
-        guard case .pending(let listen) = self else { return false }
-        self = granted ? .granted : .denied
-        return listen
+    mutating func resolve() -> Bool {
+        defer { self = .idle }
+        return isWaiting
     }
 }

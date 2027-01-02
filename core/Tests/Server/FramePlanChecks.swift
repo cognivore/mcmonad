@@ -207,12 +207,13 @@ enum FramePlanChecks {
                 var actual = want
                 actual[keyPath: component] += delta
                 #expect(a.delta(actual).matches == (abs(delta) < 1.5))
-                guard case let .windowFrameDefied(wid, pid, target, observed) = a.reverify(snapshot(actual))
+                guard case let .windowFrameDefied(assignment, observed) = a.reverify(snapshot(actual))
                 else {
                     Issue.record("Both a late success and a refusal must reach the repair owner.")
                     continue
                 }
-                #expect(wid == 7 && pid == 11 && target == want && observed == actual)
+                #expect(assignment.windowId == 7 && assignment.pid == 11)
+                #expect(assignment.frame == want && observed == actual)
             }
         }
     }

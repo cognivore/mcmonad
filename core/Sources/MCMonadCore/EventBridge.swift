@@ -15,11 +15,11 @@ extension WindowTarget {
         if let record = describe(windowId) {
             guard WindowTarget(record: record) == self else { return nil }
             if let title = record[kCGWindowName as String] as? String {
-                return .windowTitleChanged(windowId: windowId, pid: pid, title: title)
+                return .windowTitleChanged(self, title: title)
             }
         }
         return read(windowId, pid).map {
-            .windowTitleChanged(windowId: windowId, pid: pid, title: $0[kAXTitleAttribute].string)
+            .windowTitleChanged(self, title: $0[kAXTitleAttribute].string)
         }
     }
 }
@@ -63,13 +63,13 @@ extension WindowServer {
         socketServer.send(.frontAppChanged(pid: pid))
     }
 
-    private func focused(_ id: UInt32, pid: pid_t) {
+    private func focused(_ target: WindowTarget) {
         desktop?.receive(.focusObserved)
-        guard desktop?.isFocusEcho(pid) != true else { return }
-        FocusLog.emit(source: .emitFocusedWindowChanged, windowId: id, pid: pid,
+        guard desktop?.isFocusEcho(target.pid) != true else { return }
+        FocusLog.emit(source: .emitFocusedWindowChanged, windowId: target.windowId, pid: target.pid,
                       extra: "via=axFocusedWindowChanged")
-        socketServer.send(.focusedWindowChanged(windowId: id, pid: pid))
-        desktop?.receive(.windowFocused(id))
+        socketServer.send(.focusedWindowChanged(target))
+        desktop?.receive(.windowFocused(target.windowId))
     }
 
     private func setOwner(_ owner: pid_t?, for id: UInt32) {
@@ -78,7 +78,7 @@ extension WindowServer {
             TitleHash.invalidate(windowId: id)
             if let old = managed.target(id) {
                 parking.retired(old)
-                drag.retired(id, pid: old.pid)
+                drag.retired(old)
             }
             if owner != nil {
                 do { try SkyLight.shared.subscribe(to: id) }
@@ -88,7 +88,7 @@ extension WindowServer {
         for action in managed.setOwner(owner, for: id) {
             switch action {
             case .start(let pid):
-                let tracker = AXFocusTracker(pid: pid) { [weak self] in self?.focused($0, pid: $1) }
+                let tracker = AXFocusTracker(pid: pid) { [weak self] in self?.focused($0) }
                 focusTrackers[pid] = tracker
                 tracker.start()
             case .stop(let pid):

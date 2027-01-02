@@ -26,7 +26,9 @@ struct WorkspaceDesktop: LauncherServices, MenuServices {
     let awake: AwakeController?
 
     var snapshot: OverlaySnapshot? { query.snapshot }
-    func focus(_ id: UInt32, _ pid: Int32) { services.send(.menuFocusWindow(windowId: id, pid: pid)) }
+    func focus(_ id: UInt32, _ pid: Int32) {
+        if let target = WindowTarget(observed: (id, pid)) { services.send(.menuFocusWindow(target)) }
+    }
     func view(_ tag: String) { services.send(.menuViewWorkspace(tag: tag)) }
     func displays() -> [(AttachedDisplay, ScreenRole)] { services.displays() }
     func setScreenRole(_ uuid: String, _ role: ScreenRole) { services.setRole(uuid, role) }

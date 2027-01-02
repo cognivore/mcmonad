@@ -386,7 +386,8 @@ enum WindowCommandChecks {
     }
 
     @Test static func eventEncodingPreservesNullsOmissionsAndFlatFrames() throws {
-        let titleNil = try jsonObject(IPCEvent.windowTitleChanged(windowId: 7, pid: 42, title: nil))
+        let target = try #require(WindowTarget(observed: (7, 42)))
+        let titleNil = try jsonObject(IPCEvent.windowTitleChanged(target, title: nil))
         #expect(Set(titleNil.keys) == ["event", "windowId", "pid", "title"])
         #expect(titleNil["title"] is NSNull)
 
@@ -410,7 +411,21 @@ enum WindowCommandChecks {
 
         let rectA = CGRect(x: 1, y: 2, width: 30, height: 40)
         let rectB = CGRect(x: 5, y: 6, width: 70, height: 80)
-        let defied = try jsonObject(IPCEvent.windowFrameDefied(windowId: 7, pid: 42, want: rectA, frame: rectB))
+        let requested = try JSONDecoder().decode(FrameAssignment.self, from: Data(
+            #"{"windowId":7,"pid":42,"frame":{"x":1,"y":2,"w":30,"h":40}}"#.utf8
+        ))
+        let defied = try jsonObject(IPCEvent.windowFrameDefied(requested, frame: rectB))
+        #expect(defied["windowId"] as? Int == 7 && defied["pid"] as? Int == 42)
+        for (event, name) in [
+            (IPCEvent.windowDragCompleted(target, frame: rectB), "window-drag-completed"),
+            (.menuFocusWindow(target), "menu-focus-window"),
+            (.mouseEnteredWindow(target), "mouse-entered-window"),
+            (.focusedWindowChanged(target), "focused-window-changed"),
+        ] {
+            let encoded = try jsonObject(event)
+            #expect(encoded["event"] as? String == name)
+            #expect(encoded["windowId"] as? Int == 7 && encoded["pid"] as? Int == 42)
+        }
         #expect(defied["event"] as? String == "window-frame-defied")
         #expect(defied["want"] as? [String: Int] == ["x": 1, "y": 2, "w": 30, "h": 40])
         #expect(defied["frame"] as? [String: Int] == ["x": 5, "y": 6, "w": 70, "h": 80])

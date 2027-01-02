@@ -38,6 +38,7 @@ enum WindowChecks {
             (3, (7, -1), nil),
             (.max - 1, (.max, .max), (.max, .max)),
         ]
+        let unsolicited = try #require(WindowTarget(observed: (8, 9)))
         for (id, observation, expected) in cases {
             server.onCommand = { [weak server] command in
                 guard case .queryFocusedWindow(let request) = command else {
@@ -46,7 +47,7 @@ enum WindowChecks {
                 }
                 let target = WindowTarget(observed: observation)
                 server?.send(.focusedWindowQueryReply(id: request, target: target))
-                server?.send(.focusedWindowChanged(windowId: 8, pid: 9))
+                server?.send(.focusedWindowChanged(unsolicited))
             }
             let line = #"{"cmd":"query-focused-window","id":\#(id)}"# + "\n"
             try await peer.write(Data(line.utf8))
@@ -66,10 +67,11 @@ enum WindowChecks {
         try await peer.close()
     }
 
-    @Test static func checkTitleEvent() {
+    @Test static func checkTitleEvent() throws {
+        let target = try #require(WindowTarget(observed: (7, 42)))
         for title: String? in ["HMRC tax filing system in Rust", "", nil] {
-            let data = try! JSONEncoder().encode(IPCEvent.windowTitleChanged(windowId: 7, pid: 42, title: title))
-            let object = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+            let data = try JSONEncoder().encode(IPCEvent.windowTitleChanged(target, title: title))
+            let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
             #expect(object["event"] as? String == "window-title-changed")
             #expect(object["windowId"] as? Int == 7 && object["pid"] as? Int == 42)
             #expect(object["title"] as? String == title)

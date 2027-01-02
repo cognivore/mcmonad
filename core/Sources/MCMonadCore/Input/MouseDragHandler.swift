@@ -40,12 +40,12 @@ final class MouseDragHandler {
     }
 
     private var active: Drag?
-    var onDragCompleted: ((_ windowId: UInt32, _ pid: Int32, _ frame: CGRect) -> Void)?
+    var onDragCompleted: ((WindowTarget, CGRect) -> Void)?
 
     func cancel() { active = nil }
 
-    func retired(_ id: UInt32, pid: pid_t) {
-        if active?.target.windowId == id, active?.target.pid == pid { cancel() }
+    func retired(_ target: WindowTarget) {
+        if active?.target == target { cancel() }
     }
 
     /// Return true only for events owned by this gesture. Option is
@@ -89,7 +89,7 @@ final class MouseDragHandler {
                 Self.logger.debug(
                     "Drag completed: wid=\(target.windowId) final=\(frame.origin.x),\(frame.origin.y) \(frame.width)x\(frame.height)"
                 )
-                onDragCompleted?(target.windowId, target.pid, frame)
+                onDragCompleted?(target, frame)
             }
         default:
             return false

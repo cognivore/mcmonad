@@ -74,8 +74,8 @@ final class MouseDragChecks {
 
     @Test func moveUsesOriginalOwnerAndPublishesOnlyObservedGeometry() {
         var completed: [CGRect] = []
-        handler.onDragCompleted = { id, pid, frame in
-            #expect(id == 7 && pid == 41)
+        handler.onDragCompleted = { target, frame in
+            #expect(target.windowId == 7 && target.pid == 41)
             completed.append(frame)
         }
         #expect(!send(.leftMouseDown))
@@ -158,12 +158,12 @@ final class MouseDragChecks {
         #expect(writes.isEmpty)
     }
 
-    @Test func retiringTheGrabbedOwnerStopsFurtherWrites() {
+    @Test func retiringTheGrabbedOwnerStopsFurtherWrites() throws {
         #expect(send(.leftMouseDown, initial.origin, option: true))
-        handler.retired(7, pid: 40)
-        handler.retired(8, pid: 41)
+        handler.retired(try #require(WindowTarget(observed: (7, 40))))
+        handler.retired(try #require(WindowTarget(observed: (8, 41))))
         #expect(send(.leftMouseDragged, initial.origin))
-        handler.retired(7, pid: 41)
+        handler.retired(try #require(WindowTarget(observed: (7, 41))))
         #expect(!send(.leftMouseDragged))
         #expect(!send(.leftMouseUp))
         #expect(writes == [initial])

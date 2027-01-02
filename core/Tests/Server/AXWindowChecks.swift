@@ -21,7 +21,7 @@ enum AXWindowChecks {
             })
         }
         func expectTitle(_ record: [String: Any]?, _ expected: String?) {
-            guard case .windowTitleChanged(7, 11, let title) = event(record) else {
+            guard case .windowTitleChanged(target, let title) = event(record) else {
                 Issue.record("A title change for the same owner was lost")
                 return
             }
@@ -46,9 +46,9 @@ enum AXWindowChecks {
     @MainActor @Test static func retiredObserverCannotReportIntoAReusedPid() async {
         var notices: [UInt32] = []
         func tracker() -> AXFocusTracker {
-            AXFocusTracker(pid: 17) { id, pid in
-                #expect(pid == 17)
-                notices.append(id)
+            AXFocusTracker(pid: 17) { target in
+                #expect(target.pid == 17)
+                notices.append(target.windowId)
             }
         }
         let held = tracker()
@@ -60,6 +60,7 @@ enum AXWindowChecks {
         let stale = active.enqueue(11)
         active = tracker()
         #expect(retired == nil)
+        await active.enqueue(0).value
         let current = active.enqueue(22)
         await inFlight.value
         await stale.value

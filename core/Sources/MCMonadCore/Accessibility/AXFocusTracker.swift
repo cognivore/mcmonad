@@ -1,4 +1,5 @@
 import AppKit
+import MCWindowModel
 @preconcurrency import ApplicationServices
 import os
 
@@ -9,12 +10,14 @@ private let logger = Logger(subsystem: "com.mcmonad.core", category: "AXFocusTra
 @MainActor
 final class AXFocusTracker {
     private let pid: pid_t
-    private var notify: ((UInt32, pid_t) -> Void)?
+    private var notify: ((UInt32) -> Void)?
     private var observer: AXObserver?
 
-    init(pid: pid_t, notify: @escaping (UInt32, pid_t) -> Void) {
+    init(pid: pid_t, notify: @escaping (WindowTarget) -> Void) {
         self.pid = pid
-        self.notify = notify
+        self.notify = { id in
+            if let target = WindowTarget(observed: (id, pid)) { notify(target) }
+        }
     }
 
     func start() {
@@ -41,7 +44,7 @@ final class AXFocusTracker {
         // A background app can remember focus without owning the keyboard.
         if let id = Self.initialFocus(pid, frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
                                      read: { WindowFocus.focusedWindow(of: app)?.id }) {
-            notify?(id, pid)
+            notify?(id)
         }
     }
 
@@ -58,8 +61,7 @@ final class AXFocusTracker {
     @discardableResult
     nonisolated func enqueue(_ id: UInt32) -> Task<Void, Never> {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            notify?(id, pid)
+            self?.notify?(id)
         }
     }
 }

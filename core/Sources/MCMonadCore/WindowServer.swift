@@ -52,8 +52,8 @@ package final class WindowServer {
         }
         socketServer.onClientDisconnected = { [weak self] in self?.disconnect() }
         hotkeyManager.onHotkeyPressed = { [weak self] in self?.socketServer.send(.hotkeyPressed(hotkeyId: $0)) }
-        drag.onDragCompleted = { [weak self] id, pid, frame in
-            self?.socketServer.send(.windowDragCompleted(windowId: id, pid: pid, frame: frame))
+        drag.onDragCompleted = { [weak self] target, frame in
+            self?.socketServer.send(.windowDragCompleted(target, frame: frame))
         }
         displayManager.onScreensChanged = { [weak self] screens in
             self?.socketServer.send(.screensChanged(screens: screens))

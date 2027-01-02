@@ -1,5 +1,6 @@
 @testable import MCLinkWire
 @testable import MCLinks
+import MCWindowModel
 import Testing
 import Foundation
 
@@ -46,5 +47,53 @@ enum LinkChecks {
         precondition(!echo(7, borrowing: false, settling: true, front: 7))
         precondition(!echo(3, borrowing: true, settling: true, front: 7))
         precondition(!echo(7, borrowing: false, settling: false, front: 3))
+    }
+
+    @MainActor @Test static func browserFocusWaitsForTheRequestedWindow() async throws {
+        let target = try #require(WindowTarget(observed: (41, 12)))
+        let reused = try #require(WindowTarget(observed: (41, 22)))
+        func router() -> LinkRouter {
+            LinkRouter { _ in Issue.record("Choosing a local browser window sent an unexpected request.") }
+        }
+        for quiet in [false, true] {
+            let absent = await router().focusForDelivery(
+                nil, quiet: quiet,
+                focus: { _ in Issue.record("No target to focus.") },
+                front: { Issue.record("No target to inspect."); return nil },
+                makeMain: { _ in Issue.record("No browser to update."); return false },
+                wait: { _ in Issue.record("No target to wait for.") }
+            )
+            #expect(!absent)
+
+            // Confirm at every poll and once beyond the budget. The browser
+            // gets 150 ms to follow a foreground change that the brain began.
+            let grace = quiet ? 0 : 15
+            let limit = grace + 60
+            for confirmation in 0...limit {
+                var reads = 0
+                var requests: [Int] = []
+                var waits: [UInt64] = []
+                let picked = await router().focusForDelivery(target, quiet: quiet, focus: {
+                    #expect($0 == target)
+                    requests.append(reads)
+                }, front: {
+                    reads += 1
+                    // A reused number does not make another app's window ours.
+                    return reads < confirmation ? reused : target
+                }, makeMain: {
+                    #expect($0 == target && reads >= confirmation)
+                    return reads > confirmation
+                }, wait: { waits.append($0) })
+
+                let requested = confirmation >= grace
+                let confirmed = confirmation < limit
+                #expect(picked == confirmed)
+                #expect(reads == min(confirmation + 1, limit))
+                #expect(requests == (requested ? [grace] : []))
+                var expected = Array<UInt64>(repeating: 10_000_000, count: confirmation)
+                if requested && confirmed { expected.append(120_000_000) }
+                #expect(waits == expected)
+            }
+        }
     }
 }

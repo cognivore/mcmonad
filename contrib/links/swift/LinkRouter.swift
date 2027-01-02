@@ -23,8 +23,8 @@ package final class LinkRouter {
     private static let focusPolls = 60
     /// Left to the browser to notice its new window, and to act on the link.
     private static let borrowSettle: UInt64 = 120_000_000
-    /// Echoes of a quiet delivery arrive this long after it.
-    private static let echoSeconds: TimeInterval = 2
+    /// Ignore echoes for two seconds after a quiet delivery.
+    private static var echoDeadline: Date { Date().addingTimeInterval(2) }
     /// A borrowed focus takes keystrokes with it: wait for a pause in typing.
     private static let typingPause: TimeInterval = 0.7
     private static let typingPolls = 100
@@ -42,14 +42,13 @@ package final class LinkRouter {
     private var waiting: [Int: WebLink] = [:]
     private var lastId = 0
     private var line: Task<Void, Never>?
-    private var borrowing = false
-    private var settlingUntil = Date.distantPast
     /// The browser window last seen with the keyboard; nil until one is.
     private var lastUsed: WindowTarget?
     /// The same for each browser by itself: where a link given to it goes.
     private var lastUsedOf: [pid_t: UInt32] = [:]
-    /// The browser a quiet link was last given to, whose echoes to drop.
-    private var lent: pid_t?
+    /// A browser can echo briefly on either side of the handoff. Only
+    /// while its focus is borrowed does the echo have no expiry.
+    private var echo: (browser: pid_t, expiry: Date?)?
 
     package init(send: @escaping (IPCEvent) -> Void) { self.send = send }
 
@@ -160,14 +159,14 @@ package final class LinkRouter {
         let before = line
         line = Task { @MainActor in
             await before?.value
-            if quiet { lent = target?.pid ?? pid(of: browser) }
             let deliver = { await self.deliver(link, id: id, to: browser, activates: !quiet) }
             let (picked, delivered) = quiet
-                ? await borrow(target, while: deliver) : (await show(target), await deliver())
+                ? await borrow(target, from: browser, while: deliver)
+                : (await focusForDelivery(target, quiet: false), await deliver())
             logStderr("LINK: id=\(id) browser=\(browser.id) quiet=\(quiet) target=\(target.map { String($0.windowId) } ?? "-") picked=\(picked)\n")
             guard delivered else { return notice.show("\(browser.name) could not open a link") }
             if quiet {
-                settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
+                echo?.expiry = Self.echoDeadline
                 notice.show(linkNoticeText(site: link.url.host ?? browser.name, from: from, to: picked ? workspace : nil, browser: browser.name))
             }
         }
@@ -188,42 +187,57 @@ package final class LinkRouter {
 
     // MARK: - Making a window the last active one
 
-    private func show(_ target: WindowTarget?) async -> Bool {
+    /// A foreground link gives the brain's focus request a head start.
+    /// When we request focus ourselves, let the browser settle once both
+    /// its focused window and main window agree with the chosen target.
+    func focusForDelivery(
+        _ target: WindowTarget?, quiet: Bool,
+        focus: @MainActor (WindowTarget) -> Void = WindowFocus.focus,
+        front: @MainActor () -> WindowTarget? = WindowFocus.frontmostFocusedWindow,
+        makeMain: @MainActor (WindowTarget) -> Bool = WindowFocus.makeMain,
+        wait: @MainActor (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) }
+    ) async -> Bool {
         guard let target else { return false }
-        if await inFront(target, polls: Self.focusPolls / 4) { return true }
-        WindowFocus.focus(target)
-        guard await inFront(target, polls: Self.focusPolls) else { return false }
-        try? await Task.sleep(nanoseconds: Self.borrowSettle)
-        return true
+        let gracePolls = quiet ? 0 : Self.focusPolls / 4
+        for poll in 0..<(gracePolls + Self.focusPolls) {
+            if poll == gracePolls { focus(target) }
+            if front() == target, makeMain(target) {
+                remember(target)
+                if poll >= gracePolls { await wait(Self.borrowSettle) }
+                return true
+            }
+            await wait(Self.poll)
+        }
+        return false
     }
 
     /// Focus the window, hand the link over, and give the focus back. The
     /// link goes while the window has the focus: the browser looks for its
     /// active window when it handles the link, not when it was sent.
     private func borrow(
-        _ target: WindowTarget?, while deliver: () async -> Bool
+        _ target: WindowTarget?, from browser: Browser, while deliver: () async -> Bool
     ) async -> (picked: Bool, delivered: Bool) {
-        defer { settlingUntil = Date().addingTimeInterval(Self.echoSeconds) }
-        settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
+        let pid = target?.pid ?? NSRunningApplication.runningApplications(withBundleIdentifier: browser.id)
+            .first?.processIdentifier
+        echo = pid.map { ($0, Self.echoDeadline) }
+        defer { echo?.expiry = Self.echoDeadline }
         guard let target else { return (false, await deliver()) }
         if lastUsedOf[target.pid] == target.windowId { return (true, await deliver()) }
+        func launcherIsOpen() -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() }
         for _ in 0..<Self.launcherPolls where launcherIsOpen() {
             try? await Task.sleep(nanoseconds: 10 * Self.poll)
         }
         if launcherIsOpen() { return (false, await deliver()) }
-        for _ in 0..<Self.typingPolls where Self.secondsSinceKey() < Self.typingPause {
+        for _ in 0..<Self.typingPolls
+        where CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < Self.typingPause {
             try? await Task.sleep(nanoseconds: 10 * Self.poll)
         }
         let front = NSWorkspace.shared.frontmostApplication
         let window = WindowFocus.frontmostFocusedWindow()
-        borrowing = true
-        defer { borrowing = false }
-        WindowFocus.focus(target)
-        let picked = await inFront(target, polls: Self.focusPolls)
-        if picked { try? await Task.sleep(nanoseconds: Self.borrowSettle) }
+        echo = (target.pid, nil)
+        let picked = await focusForDelivery(target, quiet: true)
         let delivered = await deliver()
         if picked { try? await Task.sleep(nanoseconds: Self.borrowSettle) }
-        settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
         if let window {
             WindowFocus.focus(window)
         } else {
@@ -234,32 +248,6 @@ package final class LinkRouter {
             try? await Task.sleep(nanoseconds: Self.poll)
         }
         return (picked, delivered)
-    }
-
-    /// Wait until the window is both the focused and the main window of the
-    /// application in front. Browsers go by the main one, which can lag.
-    private func inFront(_ target: WindowTarget, polls: Int) async -> Bool {
-        for _ in 0..<polls {
-            if let now = WindowFocus.frontmostFocusedWindow(), now == target,
-               WindowFocus.makeMain(target) {
-                remember(now)
-                return true
-            }
-            try? await Task.sleep(nanoseconds: Self.poll)
-        }
-        return false
-    }
-
-    private func launcherIsOpen() -> Bool {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
-    }
-
-    private static func secondsSinceKey() -> TimeInterval {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-    }
-
-    private func pid(of browser: Browser) -> pid_t? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: browser.id).first?.processIdentifier
     }
 
     private func browser(of pid: pid_t) -> Browser? {
@@ -283,8 +271,9 @@ package final class LinkRouter {
 
     /// Whether to keep a focus report from the brain (see `isDeliveryEcho`).
     package func isEcho(of pid: pid_t) -> Bool {
-        guard borrowing || Date() < settlingUntil else { return false }
-        return isDeliveryEcho(reported: pid, browser: lent, borrowing: borrowing, settling: true,
-                              frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        guard let echo else { return false }
+        let settling = echo.expiry.map { Date() < $0 } ?? false
+        return isDeliveryEcho(reported: pid, browser: echo.browser, borrowing: echo.expiry == nil, settling: settling,
+                              frontmost: settling ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil)
     }
 }

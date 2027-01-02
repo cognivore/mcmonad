@@ -20,6 +20,7 @@ import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Runtime.Config (MConfig(..))
 import qualified MCMonad.Runtime.Focus as Focus
 import MCMonad.Runtime.Operations
+import MCMonad.Wire.Event (windowRef)
 
 eventLoop :: EventReader -> (Event -> M ()) -> [Event] -> M ()
 eventLoop reader dispatch deferred = do
@@ -67,23 +68,33 @@ tryCollapseBurst reader event = do
 -- A click, a control request or another lifecycle event must see the
 -- desktop at its own position in the stream. Keep unknown cases ordered.
 pairBurst :: Desktop l -> Int32 -> [Event] -> Maybe (WindowRef, WindowInfo, [Event])
-pairBurst ws pid events =
-    case filter stateful events of
-        WindowCreated info : WindowDestroyed wid : rest -> pair wid info rest
-        WindowDestroyed wid : WindowCreated info : rest -> pair wid info rest
+pairBurst ws pid events = do
+    (prefix, a:xs) <- pure (span inert events)
+    (middle, b:rest) <- pure (span inert xs)
+    (wid, info) <- case (a, b) of
+        (WindowCreated wi, WindowDestroyed w) -> Just (w, wi)
+        (WindowDestroyed w, WindowCreated wi) -> Just (w, wi)
         _ -> Nothing
+    guard (wiPid info == pid && pid `notElem` [wiPid wi | WindowCreated wi <- rest])
+    let destroyedIds = Set.fromList [w | WindowDestroyed w <- rest]
+    guard (not (destroyedByOwner destroyedIds windowsBefore))
+    old <- findByWindowId wid windowsBefore
+    guard (canReplace ws old (windowRef info))
+    pure (old, info, prefix ++ middle ++ rest)
   where
-    stateful Ready = False
-    stateful QueryWindowsResponse{} = False
-    stateful QueryScreensResponse{} = False
-    stateful IgnoredEvent{} = False
-    stateful _ = True
-    sameOwner = (== Just pid) . eventPid ws
-    pair wid info rest = do
-        guard (wiPid info == pid && not (any sameOwner rest))
-        old <- findByWindowId wid (stackWindows ws)
-        guard (canReplace ws old (WindowRef (wiWindowId info) pid))
-        pure (old, info, filter (not . sameOwner) events)
+    inert Ready = True
+    inert QueryWindowsResponse{} = True
+    inert QueryScreensResponse{} = True
+    inert IgnoredEvent{} = True
+    inert _ = False
+    windowsBefore = stackWindows ws
+    -- Resolve only the numbers in the tail. The first owner wins even
+    -- if a damaged input contains the same window number twice.
+    destroyedByOwner _ [] = False
+    destroyedByOwner ids (WindowRef number owner:more)
+        | Set.null ids = False
+        | Set.member number ids = owner == pid || destroyedByOwner (Set.delete number ids) more
+        | otherwise = destroyedByOwner ids more
 
 handleEvent :: (Event -> Maybe (M ())) -> Bool -> MConfig Layout
             -> Map.Map Int (M ()) -> Event -> M ()
@@ -126,7 +137,7 @@ created cfg info = do
         manage info (manageHook cfg)
         pending <- gets pendingScratchpad
         forM_ pending $ \name -> do
-            let w = WindowRef (wiWindowId info) (wiPid info)
+            let w = windowRef info
             modify $ \s -> s
                 { scratchpads = Map.insert name w (scratchpads s), pendingScratchpad = Nothing }
             windows (W.float w (W.RationalRect 0.1 0.05 0.8 0.6))

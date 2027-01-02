@@ -21,12 +21,12 @@ import Data.Word (Word32)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (WindowInfo(..), metadataFromInfo)
 import MCMonad.Kernel (stackWindows, canReplace, placeManaged, replaceWindowIdentity)
 import MCMonad.ManageHook (ManageHook, runManageHook)
 import MCMonad.Persistence (placementOf, placePending)
 import MCMonad.Runtime.Display (windows)
 import MCMonad.Runtime.StateFile (maybeSaveState)
+import MCMonad.Wire.Event (WindowInfo(..), metadataFromInfo, windowRef)
 
 -- A browser can destroy its last normal window on entering native full
 -- screen and recreate it hours later. Remember only that process's last
@@ -99,9 +99,6 @@ pruneRecent lifetime capacity now entries
         . M.toList $ fresh
   where
     fresh = M.filter (\(_, at) -> recent lifetime now at) entries
-
-windowRef :: WindowInfo -> WindowRef
-windowRef wi = WindowRef (wiWindowId wi) (wiPid wi)
 
 -- | Route a replacement after the hook, so a first-placement rule cannot
 -- undo a later workspace choice made by the user.

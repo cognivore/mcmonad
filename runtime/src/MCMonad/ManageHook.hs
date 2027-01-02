@@ -28,7 +28,7 @@ import Data.Text (Text)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.IPC (WindowInfo(..))
+import MCMonad.Wire.Event (WindowInfo(..), windowRef)
 
 -- ---------------------------------------------------------------------------
 -- Types
@@ -44,10 +44,10 @@ newtype Query a = Query (ReaderT WindowInfo M a)
 type ManageHook = Query (Endo WindowSet)
 
 instance Semigroup a => Semigroup (Query a) where
-    Query a <> Query b = Query $ (<>) <$> a <*> b
+    (<>) = liftA2 (<>)
 
 instance Monoid a => Monoid (Query a) where
-    mempty = Query $ return mempty
+    mempty = pure mempty
 
 -- ---------------------------------------------------------------------------
 -- Running hooks
@@ -68,12 +68,7 @@ composeAll = mconcat
 -- transformation. Returns 'mempty' if none match.
 composeOne :: [Query (Maybe (Endo WindowSet))] -> ManageHook
 composeOne [] = mempty
-composeOne (q:qs) = Query $ do
-    Query inner <- return q
-    result <- inner
-    case result of
-        Just endo -> return endo
-        Nothing   -> let Query rest = composeOne qs in rest
+composeOne (q:qs) = q >>= maybe (composeOne qs) pure
 
 -- | Identity hook -- does nothing.
 idHook :: ManageHook
@@ -156,43 +151,34 @@ hasFullscreenButton = Query $ asks wiHasFullscreenButton
 -- ---------------------------------------------------------------------------
 -- Actions
 
+onWindow :: (WindowRef -> WindowSet -> WindowSet) -> ManageHook
+onWindow edit = Query $ asks (Endo . edit . windowRef)
+
 -- | Float the window over its whole screen: the stored rectangle is the
 -- unit 'W.RationalRect' (0, 0, 1, 1), which 'Operations.windows' resolves
 -- against the screen and writes on every layout pass. To float a window
 -- where its application put it, use 'doFloatNative'.
 doFloat :: ManageHook
-doFloat = Query $ do
-    wi <- ask
-    let wr = WindowRef (wiWindowId wi) (wiPid wi)
-    return $ Endo $ W.float wr (W.RationalRect 0 0 1 1)
+doFloat = onWindow $ \w -> W.float w (W.RationalRect 0 0 1 1)
 
 -- | Shift the window to the named workspace.
 doShift :: String -> ManageHook
-doShift ws = Query $ do
-    wi <- ask
-    let wr = WindowRef (wiWindowId wi) (wiPid wi)
-    return $ Endo $ \wset -> W.shiftWin ws wr wset
+doShift tag = onWindow (W.shiftWin tag)
 
 -- | Ignore the window: remove it from the 'WindowSet' entirely so it is
 -- not managed. The window will keep its original position.
 doIgnore :: ManageHook
-doIgnore = Query $ do
-    wi <- ask
-    let wr = WindowRef (wiWindowId wi) (wiPid wi)
-    return $ Endo $ W.delete' wr
+doIgnore = onWindow W.delete'
 
 -- | Float at the application's position and size. Restore that frame
 -- after parking, translating it if the workspace changed displays.
 doFloatNative :: ManageHook
-doFloatNative = Query $ do
-    wi <- ask
-    let wr = WindowRef (wiWindowId wi) (wiPid wi)
-    lift $ modify $ \s -> s
-        -- Seed with its frame at manage time, so a park/restore cycle
-        -- before the first 'WindowFrameChanged' still has somewhere to
-        -- restore it to.
-        { nativeFloats = M.insert wr (wiFrame wi) (nativeFloats s) }
-    return $ Endo $ W.float wr (W.RationalRect 0 0 1 1)
+doFloatNative = do
+    wi <- Query ask
+    -- Seed the frame before the first park can move it off screen.
+    Query $ lift $ modify $ \s -> s
+        { nativeFloats = M.insert (windowRef wi) (wiFrame wi) (nativeFloats s) }
+    doFloat
 
 -- ---------------------------------------------------------------------------
 -- Default manage hook

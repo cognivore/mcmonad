@@ -9,7 +9,6 @@ import Data.Maybe (isJust)
 import qualified Data.Set as Set
 
 import MCMonad.Core
-import MCMonad.IPC (ScreenInfo(..), WindowInfo(..), metadataFromInfo)
 import MCMonad.Kernel (stackWindows)
 import MCMonad.Kernel.Affinity (placeForRoles)
 import MCMonad.Persistence
@@ -18,6 +17,7 @@ import MCMonad.Persistence
 import MCMonad.Runtime.Config (MConfig(..))
 import MCMonad.Runtime.Profile (Profile)
 import qualified MCMonad.Runtime.Queries as Queries
+import MCMonad.Wire.Event (ScreenInfo(..), WindowInfo, metadataFromInfo, windowRef)
 import MCMonad.Runtime.StateFile (keepStateCopyFor, loadExtrasFor, loadStateFor, pidAlive)
 
 type Initialize = [ScreenInfo] -> [WindowInfo] -> IO (MState, [WindowInfo])
@@ -63,11 +63,10 @@ prepare profile cfg = case tags of
         let layout = layoutHook cfg
             desktop = restoreLayouts layout (seLayouts extras)
                     $ serialToWindowSet layout tags geometry saved
-            ref wi = WindowRef (wiWindowId wi) (wiPid wi)
-            metadata = Map.fromList [(ref wi, metadataFromInfo wi) | wi <- live]
+            metadata = Map.fromList [(windowRef wi, metadataFromInfo wi) | wi <- live]
             (confirmed, absent) = partitionPending (Map.keysSet metadata) desktop
             restored = Set.fromList (stackWindows confirmed)
-            unmatched = filter ((`Set.notMember` restored) . ref) live
+            unmatched = filter ((`Set.notMember` restored) . windowRef) live
         -- An empty enumeration can mean display sleep. Keep every missing
         -- placement until its process is gone, probing each PID only once.
         let owners = Set.map wrPid (Map.keysSet absent)

@@ -5,7 +5,7 @@
 -- | Decode the daemon's events, including responses to explicit queries.
 module MCMonad.Wire.Event
     ( protocolVersion, Event(..), WindowInfo(..), ScreenInfo(..)
-    , parseIgnoredFact, metadataFromInfo, eventLogSummary
+    , parseIgnoredFact, windowRef, metadataFromInfo, eventLogSummary
     ) where
 
 import Data.Aeson ((.:), (.:?), (.!=))
@@ -163,6 +163,10 @@ data ScreenInfo = ScreenInfo
     , siFrame    :: !Rectangle
     , siRole     :: !ScreenRole
     } deriving (Show, Generic)
+
+-- | Keep the process owner with the window number through every arrival.
+windowRef :: WindowInfo -> WindowRef
+windowRef wi = WindowRef (wiWindowId wi) (wiPid wi)
 
 -- | Project the metadata subset of a 'WindowInfo' for caching in the
 -- 'MCMonad.Core.MState' window-metadata map.

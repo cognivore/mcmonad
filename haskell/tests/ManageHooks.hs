@@ -16,7 +16,7 @@ import System.FilePath ((</>))
 import MCMonad
     ( Full(..), Layout(..), MConfig(..), Rectangle(..), WindowRef(..)
     , Departed(..), PendingWindow(..), Query(..), appName, debugOverlays
-    , defaultConfig, doFloatNative, doIgnore, gets, ignoredWindows, io, modify
+    , composeOne, defaultConfig, doFloatNative, doIgnore, gets, ignoredWindows, io, modify
     , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata )
 
 import Replay
@@ -29,7 +29,12 @@ main = replayWith config "manage hooks" replay
         , manageHook = hook
         , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report)])
         }
-    hook = do
+    hook = composeOne
+        [ pure Nothing
+        , Just <$> classify
+        , error "The first matching hook must stop the search."
+        ]
+    classify = do
         app <- appName
         case app of
             Just "ignored" -> doIgnore

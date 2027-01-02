@@ -425,11 +425,11 @@
     "voice": {
       "flake": false,
       "locked": {
-        "lastModified": 1798843086,
-        "narHash": "sha256-ejj0dZKrd7x7fBZr0eaDIQvCOnKSABhrAFsulUiZfqQ=",
+        "lastModified": 1798873047,
+        "narHash": "sha256-aD+31iye2Fai5k0Fs4Rz2EPxEt7C/DnGR6ds9HXsPrg=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-voice",
-        "rev": "79cb0e65c291cd033f25814d5cc38e5bab00cfcd",
+        "rev": "09584651554f5a3149a4b0b1cb57c39b7e9a9c7a",
         "type": "github"
       },
       "original": {

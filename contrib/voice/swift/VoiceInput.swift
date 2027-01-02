@@ -35,36 +35,37 @@ package final class VoiceInput {
     /// actor when a session is (re)started. A lock keeps the swap safe.
     /// `SFSpeechAudioBufferRecognitionRequest.append` is documented as safe to
     /// call from the tap callback.
-    private final class RequestHolder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var request: SFSpeechAudioBufferRecognitionRequest?
-        private var appended = 0
+    final class RequestHolder: Sendable {
+        // Speech requests are Objective-C objects. Only the tap appends
+        // samples. Each append holds its request alive across replacement.
+        private let tap = OSAllocatedUnfairLock(
+            uncheckedState: (request: SFSpeechAudioBufferRecognitionRequest?.none, count: 0)
+        )
+
+        func set(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+            var replacement = (request: next, count: 0)
+            tap.withLockUnchecked { swap(&$0, &replacement) }
+            withExtendedLifetime(replacement) {} // Release the old request outside the lock.
+        }
+
         func append(_ buffer: AVAudioPCMBuffer) {
-            lock.lock()
-            let r = request
-            appended += 1
-            let n = appended
-            lock.unlock()
-            r?.append(buffer)
-            // Diagnostic: confirm real audio is flowing — and that it isn't
-            // all-zero. macOS can report the mic as authorized yet feed a
-            // silent (all-zero) stream when the TCC grant didn't truly land at
-            // the HAL layer; logging peak amplitude distinguishes "no audio"
-            // from "silent audio" from "real audio".
-            if n == 1 || n % 100 == 0 {
-                var peak: Float = 0
-                if let ch = buffer.floatChannelData?[0] {
-                    for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(ch[i])) }
-                }
-                let peakStr = String(format: "%.4f", peak)
-                VoiceInput.logger.info("tap: appended \(n) buffers (frames=\(buffer.frameLength) peak=\(peakStr, privacy: .public))")
+            let (request, count) = tap.withLockUnchecked { state in
+                state.count += 1
+                return state
+            }
+            request?.append(buffer)
+            // A granted mic can still feed silence after a permission change.
+            if count == 1 || count.isMultiple(of: 100) {
+                let peak = Self.peakAmplitude(of: buffer)
+                VoiceInput.logger.info("tap: appended \(count) buffers (frames=\(buffer.frameLength) peak=\(peak, format: .fixed(precision: 4), privacy: .public))")
             }
         }
-        func set(_ r: SFSpeechAudioBufferRecognitionRequest?) {
-            lock.lock()
-            request = r
-            appended = 0
-            lock.unlock()
+
+        static func peakAmplitude(of buffer: AVAudioPCMBuffer) -> Float {
+            guard buffer.format.channelCount > 0, let samples = buffer.floatChannelData?[0] else { return 0 }
+            var peak: Float = 0
+            for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(samples[i * buffer.stride])) }
+            return peak
         }
     }
 
@@ -339,9 +340,9 @@ package final class VoiceInput {
             // main actor — never transfer the non-Sendable result object. The
             // handler is @Sendable so it is not inferred main-actor-isolated
             // (it runs off-main; the runtime would otherwise trap).
-            let text: String? = result.map { $0.bestTranscription.formattedString }
+            let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
-            let failed = (error != nil)
+            let failed = error != nil
             if let text {
                 // Never the words: what was said is as private as what is on
                 // screen, and the unified log is readable by other tools.
@@ -357,17 +358,13 @@ package final class VoiceInput {
             Task { @MainActor in
                 guard let self, self.sessionGeneration == generation else { return }
                 if let text, !text.isEmpty {
-                    if isFinal {
-                        self.onFinal?(text)
-                    } else {
-                        self.onPartial?(text)
-                    }
+                    (isFinal ? self.onFinal : self.onPartial)?(text)
                 }
                 // A task ends on final result, silence, or error. Keep the mic
                 // live by starting a fresh session — unless onFinal triggered a
                 // command that stopped us (isListening == false), or audio is gone.
                 guard isFinal || failed else { return }
-                if failed { try? await Task.sleep(nanoseconds: 400_000_000) }
+                if failed { try? await Task.sleep(for: .milliseconds(400)) }
                 // A spoken command, a route change or stop can retire this
                 // session while we deliver the text or wait to reconnect.
                 if self.sessionGeneration == generation { self.beginSession() }

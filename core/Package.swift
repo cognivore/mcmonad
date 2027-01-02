@@ -79,6 +79,7 @@ let desktop: [Target] = [
     checks("Query", ["MCWindowModel", "MCLocalSocket"]),
     checks("Search"),
     checks("Timer", ["MCWindowModel"]),
+    checks("Voice"),
 ]
 
 func checks(_ name: String, _ dependencies: [Target.Dependency] = []) -> Target {

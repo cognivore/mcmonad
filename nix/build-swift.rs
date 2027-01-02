@@ -143,6 +143,7 @@ fn run() -> Result<(), Failure> {
         "SearchChecks",
         "ProcessChecks",
         "TimerChecks",
+        "VoiceChecks",
     ] {
         if (desktop || suite == "ServerChecks") && !xml.contains(&format!("classname=\"{suite}.")) {
             return Err(Failure::MissingSuite(suite));

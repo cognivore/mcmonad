@@ -90,11 +90,11 @@
     "index": {
       "flake": false,
       "locked": {
-        "lastModified": 1798842826,
-        "narHash": "sha256-f3Au+66udrRI196lqC9CFt7j3Ou4yzjm0Cm335QFjpo=",
+        "lastModified": 1798862002,
+        "narHash": "sha256-jc7D1wRFRf+eE7vQswAQsCssCE7H1E1luleK8MgVj74=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-index",
-        "rev": "c43c97087013bb7374b7a6466b792551e05299bb",
+        "rev": "1d24a7fda7243c4df88e155258294ed3c51dd5b1",
         "type": "github"
       },
       "original": {

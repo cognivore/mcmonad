@@ -69,6 +69,33 @@ enum FramePlanChecks {
         #expect(screen(951, 900) == 1)
     }
 
+    @Test static func sharedGeometryHandlesBoundaryAndInvalidRectangles() {
+        let neg = CGRect(x: -1920, y: -1080, width: 1920, height: 1080)
+        #expect(neg.overlapArea(with: CGRect(x: -100, y: -50, width: 200, height: 100)) == 5000)
+        #expect(neg.overlapArea(with: CGRect(x: 0, y: 0, width: 100, height: 100)) == 0)
+        #expect(neg.overlapArea(with: CGRect(x: -100, y: -50, width: 0, height: 100)) == 0)
+        #expect(neg.overlapArea(with: .null) == 0)
+        #expect(CGRect.infinite.overlapArea(with: CGRect(x: -10, y: -20, width: 30, height: 40)) == 1200)
+        #expect(CGRect.infinite.overlapArea(with: CGRect(x: 0, y: 0, width: 0, height: 40)) == 0)
+        #expect(CGRect(x: 100, y: 100, width: -50, height: -50)
+            .overlapArea(with: CGRect(x: 50, y: 50, width: 50, height: 50)) == 2500)
+
+        #expect(CGRect(x: -200, y: -100, width: 100, height: 40).center == CGPoint(x: -150, y: -80))
+        #expect(CGRect(x: -3, y: -4, width: 0, height: 0).centerDistance(to: CGPoint.zero) == 5)
+        let near = CGRect(x: 1e200, y: 0, width: 10, height: 10)
+        let far = CGRect(x: 2e200, y: 0, width: 10, height: 10)
+        #expect(near.centerDistance(to: CGRect.zero).isFinite)
+        #expect(near.centerDistance(to: CGRect.zero) < far.centerDistance(to: CGRect.zero))
+
+        let want = CGRect(x: -12.0, y: 705.5, width: 1146.0, height: 300.0)
+        let got = CGRect(x: -13.5, y: 706.0, width: 1146.0, height: 299.0)
+        let delta = FrameAssignment.Delta(from: want, to: got)
+        #expect(!delta.matches && delta.compactDescription == "(-1.5,0.5,0,-1)")
+        #expect(want.compactDescription == "(-12,705.5,1146,300)")
+        #expect(!FrameAssignment.Delta(from: want, to: CGRect(x: CGFloat.nan, y: 705.5, width: 1146, height: 300)).matches)
+        #expect(!FrameAssignment.Delta(from: want, to: CGRect(x: CGFloat.infinity, y: 705.5, width: 1146, height: 300)).matches)
+    }
+
     @Test static func overlappingDisplaysStillOfferAParkingCorner() {
         // The lower displays share both bottom corners. Neither corner
         // of the top display is safe, even before any vertical clamp.
@@ -139,7 +166,7 @@ enum FramePlanChecks {
         let want = CGRect(x: -225.5, y: 20.75, width: 600.5, height: 480)
         let a = try assignment(want)
         let smaller = CGRect(x: -225.5, y: 21.25, width: 579.5, height: 478.5)
-        #expect(FrameLog.formatDelta(a.delta(smaller)) == "(0,0.5,-21,-1.5)")
+        #expect(a.delta(smaller).compactDescription == "(0,0.5,-21,-1.5)")
         #expect(a.reverify(snapshot(want, pid: 12)) == nil)
         #expect(a.reverify(snapshot(want, id: 8)) == nil)
         for component in [\CGRect.origin.x, \.origin.y, \.size.width, \.size.height] {

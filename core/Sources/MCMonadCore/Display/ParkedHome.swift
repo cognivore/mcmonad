@@ -7,13 +7,11 @@ import CoreGraphics
 /// the corner is looked for first and the largest overlap is only the
 /// answer for a frame that is not parked.
 func homeScreen(for frame: CGRect, among screens: [ScreenInfo]) -> ScreenInfo? {
-    func shown(_ s: ScreenInfo) -> CGRect { s.frame.intersection(frame) }
     if let corner = screens.first(where: {
-        let r = shown($0)
-        return !r.isNull && r.width > 0 && r.height > 0 && r.width <= parkSliver && r.height <= parkSliver
+        let shown = $0.frame.intersection(frame)
+        return !shown.isEmpty && shown.width <= parkSliver && shown.height <= parkSliver
     }) { return corner }
-    func area(_ s: ScreenInfo) -> CGFloat { let r = shown(s); return r.isNull ? 0 : r.width * r.height }
-    return screens.max { area($0) < area($1) }
+    return screens.max { $0.frame.overlapArea(with: frame) < $1.frame.overlapArea(with: frame) }
 }
 
 /// A frame of `size` centered on `screen`.

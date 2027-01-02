@@ -135,9 +135,27 @@ package struct WindowTarget: Decodable, Equatable, Sendable {
 }
 
 package struct FrameAssignment: Codable, Sendable {
+    package struct Delta: Sendable {
+        // Signed offsets. CGRect would normalise a negative width or height.
+        private let x, y, w, h: CGFloat
+
+        package init(from expected: CGRect, to actual: CGRect) {
+            x = actual.origin.x - expected.origin.x
+            y = actual.origin.y - expected.origin.y
+            w = actual.width - expected.width
+            h = actual.height - expected.height
+        }
+
+        /// Match the brain's per-component tolerance in repairStep.
+        package var matches: Bool { abs(x) < 1.5 && abs(y) < 1.5 && abs(w) < 1.5 && abs(h) < 1.5 }
+        package var compactDescription: String { CGRect.formatQuad(x, y, w, h) }
+    }
+
     package let windowId: UInt32
     package let pid: Int32
     @FlatRect package var frame: CGRect
+
+    package func delta(_ actual: CGRect) -> Delta { Delta(from: frame, to: actual) }
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: WireKey.self)
@@ -155,6 +173,43 @@ package struct FrameAssignment: Codable, Sendable {
             )
         }
         _frame = rect
+    }
+}
+
+extension CGRect {
+    package var center: CGPoint { CGPoint(x: midX, y: midY) }
+
+    package func centerDistance(to point: CGPoint) -> CGFloat {
+        hypot(midX - point.x, midY - point.y)
+    }
+
+    package func centerDistance(to other: CGRect) -> CGFloat {
+        centerDistance(to: other.center)
+    }
+
+    package func overlapArea(with other: CGRect) -> CGFloat {
+        let overlap = intersection(other)
+        return overlap.isEmpty ? 0 : overlap.width * overlap.height
+    }
+
+    fileprivate static func formatCoordinate(_ value: CGFloat) -> String {
+        // Trim trailing zeros so "1146.0" → "1146", keeping "705.5" intact.
+        let s = String(format: "%.1f", Double(value))
+        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+    }
+
+    fileprivate static func formatQuad(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> String {
+        "(\(formatCoordinate(x)),\(formatCoordinate(y)),\(formatCoordinate(w)),\(formatCoordinate(h)))"
+    }
+
+    package var compactDescription: String {
+        Self.formatQuad(origin.x, origin.y, width, height)
+    }
+}
+
+extension CGPoint {
+    package var compactDescription: String {
+        "(\(CGRect.formatCoordinate(x)),\(CGRect.formatCoordinate(y)))"
     }
 }
 

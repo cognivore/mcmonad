@@ -89,23 +89,8 @@ enum FrameLog {
     ) {
         logStderr(traceLine(
             "FRAME", sequence: sequence, source: source.rawValue,
-            windowId: windowId, pid: pid, detail: "rect=\(rect.map(formatRect) ?? "-")",
+            windowId: windowId, pid: pid, detail: "rect=\(rect?.compactDescription ?? "-")",
             tHash: tHash, result: result, extra: extra
         ) + "\n")
-    }
-
-    static func formatRect(_ r: CGRect) -> String {
-        "(\(coordinate(r.origin.x)),\(coordinate(r.origin.y)),\(coordinate(r.width)),\(coordinate(r.height)))"
-    }
-
-    static func formatDelta(_ d: FrameAssignment.Delta) -> String {
-        "(\(coordinate(d.x)),\(coordinate(d.y)),\(coordinate(d.w)),\(coordinate(d.h)))"
-    }
-
-    static func coordinate(_ d: CGFloat) -> String {
-        // Trim trailing zeros so "1146.0" → "1146", but keep "705.5" intact.
-        // Greppability matters more than precision in this log.
-        let s = String(format: "%.1f", Double(d))
-        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
     }
 }

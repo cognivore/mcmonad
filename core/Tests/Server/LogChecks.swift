@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import MCWindowModel
 @testable import MCWindowServer
 import os
 import Testing
@@ -31,9 +32,9 @@ enum LogChecks {
         )
         #expect(focusFull == "FOCUS seq=2 src=cmdFocusSLPS wid=42 pid=99 axTrusted=NO tHash=0123abcd result=ok osStatus=0")
 
-        let rect = FrameLog.formatRect(CGRect(x: -12.0, y: 705.5, width: 1146.0, height: 300.0))
+        let rect = CGRect(x: -12.0, y: 705.5, width: 1146.0, height: 300.0).compactDescription
         #expect(rect == "(-12,705.5,1146,300)")
-        #expect(FrameLog.formatRect(CGRect(x: 0.0, y: -0.5, width: 12.3, height: 1.0)) == "(0,-0.5,12.3,1)")
+        #expect(CGRect(x: 0.0, y: -0.5, width: 12.3, height: 1.0).compactDescription == "(0,-0.5,12.3,1)")
 
         let frameFull = traceLine(
             "FRAME", sequence: frameSeq, source: FrameLog.Source.verified.rawValue,

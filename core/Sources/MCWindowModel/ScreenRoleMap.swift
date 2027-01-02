@@ -65,10 +65,10 @@ package enum ScreenRoleMap {
             result[d.uuid] = role
             free.removeAll { $0 == role }
         }
-        let anchor = main.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } ?? .zero
+        let anchor = main?.frame.center ?? .zero
         let unmapped = displays
             .filter { result[$0.uuid] == nil }
-            .sorted { distance($0.frame, anchor) < distance($1.frame, anchor) }
+            .sorted { $0.frame.centerDistance(to: anchor) < $1.frame.centerDistance(to: anchor) }
         for d in unmapped {
             let wanted: ScreenRole
             if d.isMain || d.uuid == main?.uuid {
@@ -108,11 +108,5 @@ package enum ScreenRoleMap {
         var next = explicit.filter { $0.value != role }
         next[uuid] = role
         return next
-    }
-
-    private static func distance(_ frame: CGRect, _ point: CGPoint) -> CGFloat {
-        let dx = frame.midX - point.x
-        let dy = frame.midY - point.y
-        return dx * dx + dy * dy
     }
 }

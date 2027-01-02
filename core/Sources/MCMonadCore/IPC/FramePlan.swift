@@ -65,19 +65,6 @@ struct FramePlan {
 /// Even if an application had no AX element at placement time, the
 /// assignment still identifies the requested rectangle and its owner.
 extension FrameAssignment {
-    struct Delta {
-        // Signed offsets. CGRect would normalise a negative width or height.
-        let x, y, w, h: CGFloat
-
-        /// Match the brain's per-component tolerance in repairStep.
-        var matches: Bool { abs(x) < 1.5 && abs(y) < 1.5 && abs(w) < 1.5 && abs(h) < 1.5 }
-    }
-
-    func delta(_ actual: CGRect) -> Delta {
-        Delta(x: actual.origin.x - frame.origin.x, y: actual.origin.y - frame.origin.y,
-              w: actual.width - frame.width, h: actual.height - frame.height)
-    }
-
     /// Report both late success and refusal. The brain closes an open
     /// repair on success and owns the retry budget for a refusal.
     func reverify(_ observed: WindowSnapshot) -> IPCEvent? {
@@ -93,23 +80,9 @@ extension FrameAssignment {
 /// picks the one whose centre is nearest. All frames are in screen coords
 /// (origin top-left), matching `currentScreens()`.
 func destinationScreen(for frame: CGRect, among screens: [ScreenInfo]) -> ScreenInfo? {
-    guard !screens.isEmpty else { return nil }
-    if let best = screens.max(by: { overlapArea($0.frame, frame) < overlapArea($1.frame, frame) }),
-       overlapArea(best.frame, frame) > 0 {
+    if let best = screens.max(by: { $0.frame.overlapArea(with: frame) < $1.frame.overlapArea(with: frame) }),
+       best.frame.overlapArea(with: frame) > 0 {
         return best
     }
-    return screens.min(by: {
-        centreDistanceSquared($0.frame, frame) < centreDistanceSquared($1.frame, frame)
-    })
-}
-
-private func overlapArea(_ a: CGRect, _ b: CGRect) -> CGFloat {
-    let i = a.intersection(b)
-    return i.isNull ? 0 : i.width * i.height
-}
-
-private func centreDistanceSquared(_ a: CGRect, _ b: CGRect) -> CGFloat {
-    let dx = a.midX - b.midX
-    let dy = a.midY - b.midY
-    return dx * dx + dy * dy
+    return screens.min { $0.frame.centerDistance(to: frame) < $1.frame.centerDistance(to: frame) }
 }

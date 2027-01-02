@@ -73,7 +73,7 @@ extension WindowServer {
                           windowId: a.windowId, pid: a.pid, rect: current ?? a.frame,
                           tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
                           result: current == nil ? "no-bounds" : nil,
-                          extra: current == nil ? nil : "want=\(FrameLog.formatRect(a.frame))")
+                          extra: current == nil ? nil : "want=\(a.frame.compactDescription)")
             return (FramePlan(a, current: current, screens: screens), ax)
         }
 
@@ -123,7 +123,7 @@ extension WindowServer {
             FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
                           tHash: TitleHash.hash(windowId: a.windowId, pid: a.pid),
                           result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
-                          extra: delta.map { "want=\(FrameLog.formatRect(a.frame)) delta=\(FrameLog.formatDelta($0))" })
+                          extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
             if delta?.matches != true { scheduleReverify(a) }
         }
     }
@@ -140,7 +140,7 @@ extension WindowServer {
             @MainActor func report(_ result: String, _ rect: CGRect? = nil) {
                 FrameLog.emit(source: .reverified, windowId: a.windowId, pid: a.pid, rect: rect,
                               tHash: rect == nil ? nil : TitleHash.hash(windowId: a.windowId, pid: a.pid),
-                              result: result, extra: "want=\(FrameLog.formatRect(a.frame)) graceMs=500")
+                              result: result, extra: "want=\(a.frame.compactDescription) graceMs=500")
             }
             guard socketServer.isCurrent, parking.isWatching(watch) else { return report("superseded") }
             guard let actual = SkyLightQuery.queryWindow(a.windowId) else { return report("no-bounds") }
@@ -242,8 +242,8 @@ extension WindowServer {
                               windowId: wid, pid: snap.pid, rect: target,
                               tHash: TitleHash.hash(windowId: wid, pid: snap.pid),
                               result: wrote.rawValue,
-                              extra: (stray ? "stray " : "") + "corner from=(\(FrameLog.coordinate(snap.frame.origin.x)),"
-                                   + "\(FrameLog.coordinate(snap.frame.origin.y))) screen=\(FrameLog.formatRect(screen))")
+                              extra: (stray ? "stray " : "") + "corner from=\(snap.frame.origin.compactDescription)"
+                                   + " screen=\(screen.compactDescription)")
                 if wrote == .ok { moved.append(snap) }
             }
         }

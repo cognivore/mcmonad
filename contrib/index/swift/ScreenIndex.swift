@@ -357,8 +357,9 @@ package final class ScreenIndex {
             session.policy.noteGlanced(id, at: now)
             if work.reads > 0 { read += 1; pixels += work.readPixels }
             session.history.record(id, rows: work.newRows, replaced: work.replacedRows, at: now)
-            session.history.touch(id, rows: page.rows, at: now)
-            let text = page.text
+            let rows = page.rows
+            session.history.record(id, rows: rows, at: now)
+            let text = rows.joined(separator: "\n")
             if let cached = session.readings[id]?.entry, cached.text == text {
                 session.readings[id] = (page, cached)
             } else {

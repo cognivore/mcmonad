@@ -233,10 +233,7 @@ package struct WindowPage: Sendable {
         return (intact, end, clipped == part ? nil : clipped)
     }
 
-    /// The window's text: its lines as rows, top to bottom.
-    package var text: String { Self.rows(lines).joined(separator: "\n") }
-
-    /// The rows on screen, for touching up their history.
+    /// The window's lines in reading order, for indexing and history.
     package var rows: [String] { Self.rows(lines) }
 
     // MARK: - Pure geometry (ocr-predictor's, at retina scale)

@@ -137,17 +137,12 @@ struct TextHistory: Sendable {
     /// Rows just read off a window. A new row that the row it replaced
     /// begins is that row, longer (text typed at the end of a line): it is
     /// one sighting, first seen when the shorter one was.
-    mutating func record(_ id: UInt32, rows: [String], replaced: [String], at date: Date) {
+    mutating func record(_ id: UInt32, rows: [String], replaced: [String] = [], at date: Date) {
         guard windows[id] != nil else { return }
         let shorter = replaced.filter(Self.meaningful).map(Self.key)
         for row in rows {
             windows[id]?.see(.screen, row, replacing: shorter, at: date, order: &order)
         }
-    }
-
-    /// Rows still on a window: seen again now.
-    mutating func touch(_ id: UInt32, rows: [String], at date: Date) {
-        record(id, rows: rows, replaced: [], at: date)
     }
 
     mutating func noteInput(_ id: UInt32, at date: Date) {
@@ -229,7 +224,7 @@ package enum HistoryEvidence {
         budget: Int,
         clock: (Date) -> String
     ) -> (windows: [UInt32: ForWindow], closed: [Closed]) {
-        let needles = Set(terms).map { variants($0).map(\.needle) }
+        let needles = Set(terms).map(variants)
         let open = Set(ids)
         let closedIDs = history.windows
             .filter { $0.value.closedAt != nil && !open.contains($0.key) }
@@ -320,12 +315,14 @@ package enum HistoryEvidence {
 
     /// A term and the forms of it worth looking for (plural, -ing, -ed
     /// dropped), keyed like history lines so OCR's look-alikes match.
-    static func variants(_ term: String) -> [(term: String, needle: String)] {
+    static func variants(_ term: String) -> [String] {
         let key = TextHistory.key(term)
+        // OCR folds “i” to “l”. Test suffixes on the original spelling.
+        let word = term.lowercased()
         var forms = [key]
-        for suffix in ["ing", "ed", "es", "s"] where key.count - suffix.count >= 4 && key.hasSuffix(suffix) {
+        for suffix in ["ing", "ed", "es", "s"] where word.hasSuffix(suffix) && key.count - suffix.count >= 4 {
             forms.append(String(key.dropLast(suffix.count)))
         }
-        return forms.map { (term, $0) }
+        return forms
     }
 }

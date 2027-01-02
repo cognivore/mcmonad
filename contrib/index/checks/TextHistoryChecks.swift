@@ -385,7 +385,9 @@ enum TextHistoryChecks {
         #expect(evidence.windows[7]?.earlier.isEmpty != false)
 
         var page = WindowPage()
-        let work = look(&page, Canvas(width: 440, rows: 4, lines: [Drawn(row: 1, text: "Owner-specific content")]))
+        let work = look(&page, Canvas(width: 440, rows: 4, lines: [
+            Drawn(row: 1, text: "Owner-specific content"), Drawn(row: 2, text: "Second line")
+        ]))
         let reading: ScreenIndex.Batch = ([7: (page, work)], [7])
         await index.step(ids: [7], inPass: false) { reading }
         #expect(index.entry(for: 7)?.text.contains("Owner-specific") == true)
@@ -449,8 +451,10 @@ enum TextHistoryChecks {
         await index.step(ids: [7], inPass: true) { reading }
         #expect(completions == [true] && index.passRemaining == 0)
         let entry = index.entry(for: 7)
-        #expect(entry?.lower == page.text.lowercased())
-        #expect(entry?.textHash == page.text.hashValue)
+        let expected = "Owner-specific content\nSecond line"
+        #expect(entry?.text == expected)
+        #expect(entry?.lower == expected.lowercased())
+        #expect(entry?.textHash == expected.hashValue)
     }
 
     @Test static func checkHistoryKeysAndRecords() {
@@ -467,7 +471,7 @@ enum TextHistoryChecks {
                      && screen[0].lastSeen == t0.addingTimeInterval(120), "\(screen)")
         precondition(w.sightings.filter { $0.kind == .title }.map(\.text) == ["deploy notes"])
         // The same line read again is one sighting, seen later.
-        h.touch(7, rows: ["$ GIT COMMIT  -m 'x'"], at: t0.addingTimeInterval(600))
+        h.record(7, rows: ["$ GIT COMMIT  -m 'x'"], at: t0.addingTimeInterval(600))
         precondition(h.windows[7]!.sightings.filter { $0.kind == .screen }.count == 1)
         precondition(h.windows[7]!.sightings.first { $0.kind == .screen }!.lastSeen == t0.addingTimeInterval(600))
         // Titles accumulate; a window gone from the snapshot is closed, and
@@ -507,7 +511,7 @@ enum TextHistoryChecks {
         big.prune(now: t0.addingTimeInterval(20_000))
         let kept = big.windows[5]!.sightings
         precondition(kept.count == TextHistory.maxLinesPerWindow && kept.first!.text == "log line 10")
-        big.touch(5, rows: ["log line 10"], at: t0.addingTimeInterval(30_000))
+        big.record(5, rows: ["log line 10"], at: t0.addingTimeInterval(30_000))
         precondition(big.windows[5]!.sightings.filter { $0.text == "log line 10" }.count == 1, "index rebuilt after prune")
     }
 
@@ -559,7 +563,21 @@ enum TextHistoryChecks {
         precondition(HistoryEvidence.format(s, clock: clock) == "09:00–09:05 x")
         s.lastSeen = t0
         precondition(HistoryEvidence.format(s, clock: clock) == "09:00 x")
-        precondition(HistoryEvidence.variants("invoices").map(\.needle) == ["lnvolces", "lnvolc", "lnvolce"])
+        precondition(HistoryEvidence.variants("invoices") == ["lnvolces", "lnvolc", "lnvolce"])
+    }
+
+    @Test static func originalSpellingDeterminesSuffixBeforeOCRFolding() {
+        var history = TextHistory()
+        history.noteWindows([(1, 42, "A", "", nil), (2, 42, "B", "", nil)], at: t0)
+        history.record(1, rows: ["unrelated"], replaced: [], at: t0)
+        history.record(2, rows: ["deploy 101"], replaced: [], at: t0)
+        let selected = HistoryEvidence.select(
+            history, windows: [1, 2], onScreen: { _ in [] },
+            terms: ["deploying"], budget: 44, clock: { _ in "09:00" }
+        )
+        #expect(selected.windows[2]?.earlier == ["09:00 deploy 101"])
+        #expect(HistoryEvidence.variants("RING") == ["rlng"])
+        #expect(HistoryEvidence.variants("deploylng") == ["deploylng"])
     }
 
     @Test static func checkSlotIsolationAndPrefixEdgeCases() throws {
@@ -569,7 +587,7 @@ enum TextHistoryChecks {
         h.record(7, rows: ["DEPLOY  NOTES"], replaced: [], at: t0.addingTimeInterval(60))
         #expect(h.windows[7]?.sightings.count == 2)
         #expect(h.lineCount == 2)
-        h.touch(7, rows: ["deploy notes"], at: t0.addingTimeInterval(120))
+        h.record(7, rows: ["deploy notes"], at: t0.addingTimeInterval(120))
         let sightings = try #require(h.windows[7]?.sightings)
         try #require(sightings.count == 2)
         #expect(sightings[0].kind == .title && sightings[0].lastSeen == t0)
@@ -612,14 +630,14 @@ enum TextHistoryChecks {
             tied.record(6, rows: ["tie line \(i)"], replaced: [], at: t0)
         }
         let promoted = "tie line \(TextHistory.maxLinesPerWindow + 4)"
-        tied.touch(6, rows: [promoted], at: t0.addingTimeInterval(5))
+        tied.record(6, rows: [promoted], at: t0.addingTimeInterval(5))
         tied.prune(now: t0.addingTimeInterval(10))
         let kept = try #require(tied.windows[6]?.sightings)
         try #require(kept.count == TextHistory.maxLinesPerWindow)
         #expect(kept.first?.text == "tie line 0")
         #expect(kept[TextHistory.maxLinesPerWindow - 2].text == "tie line \(TextHistory.maxLinesPerWindow - 2)")
         #expect(kept.last?.text == promoted)
-        tied.touch(6, rows: [promoted], at: t0.addingTimeInterval(20))
+        tied.record(6, rows: [promoted], at: t0.addingTimeInterval(20))
         #expect(tied.windows[6]?.sightings.count == TextHistory.maxLinesPerWindow)
 
         // Global maxLines cap evicts oldest lastSeen first, breaking equal-lastSeen ties by order asc.
@@ -640,7 +658,7 @@ enum TextHistoryChecks {
         #expect(global.windows[1]?.sightings.first?.text == "w1 new 0")
         #expect(global.windows[2]?.sightings.count == 2_491)
         #expect(global.windows[2]?.sightings.prefix(5).map(\.text) == (10..<15).map { "w2 old \($0)" })
-        global.touch(2, rows: ["w2 old 10"], at: t0.addingTimeInterval(180))
+        global.record(2, rows: ["w2 old 10"], at: t0.addingTimeInterval(180))
         #expect(global.lineCount == TextHistory.maxLines)
     }
 

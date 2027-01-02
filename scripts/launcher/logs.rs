@@ -1,5 +1,5 @@
 //! Rotate open append-only files once per local calendar day.
-use super::{date, number, private_file, BRAIN_LOG, CORE_LOG, LAUNCHER_LOG};
+use super::{date, number, positive, private_file, regular, BRAIN_LOG, CORE_LOG, LAUNCHER_LOG};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -10,6 +10,7 @@ pub(super) fn rotate_one(dir: &Path, name: &str, keep: u32) -> io::Result<()> {
         return Ok(());
     }
     let source = private_file().read(true).write(true).open(file)?;
+    let source = regular(source, "The active McMonad log")?;
     // Enumerate only generations that exist. A large retention setting
     // cannot make startup probe billions of missing files.
     let mut generations = Vec::new();
@@ -19,10 +20,8 @@ pub(super) fn rotate_one(dir: &Path, name: &str, keep: u32) -> io::Result<()> {
         let Some(suffix) = base.to_str().and_then(|s| s.strip_prefix(&prefix)) else {
             continue;
         };
-        if let Ok(n @ 1..) = suffix.parse::<u32>() {
-            if suffix == n.to_string() {
-                generations.push(n);
-            }
+        if let Some(n) = positive(suffix) {
+            generations.push(n);
         }
     }
     generations.sort_unstable();
@@ -49,7 +48,8 @@ pub(super) fn rotate(dir: &Path, today: &str, keep: u32) -> io::Result<()> {
     }
     // Claim the day before shifting any history. A partial rotation must
     // not age the other logs again on every retry or launchd restart.
-    writeln!(private_file().write(true).create(true).truncate(true).open(marker)?, "{today}")?;
+    let stamp = private_file().write(true).create(true).truncate(true).open(marker)?;
+    writeln!(regular(stamp, "The rotation date")?, "{today}")?;
     for name in [CORE_LOG, BRAIN_LOG, LAUNCHER_LOG] {
         rotate_one(dir, name, keep)?;
     }

@@ -1,9 +1,10 @@
 //! Install or remove the per-user launchd job. Finder opens never
 //! duplicate a copy already managed by Home Manager.
+use super::build_id::{marker, BuildId};
 use super::{append, darwin, date, private_file, reap, App, ShutdownFailures, AGENT, LAUNCHER_LOG};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -40,22 +41,13 @@ fn plist(launcher: &Path, log: &Path) -> io::Result<String> {
 }
 
 fn matches(file: &Path, text: &str) -> io::Result<bool> {
-    let file = match private_file().read(true).open(file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        other => other?,
-    };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "The McMonad launch agent must be a regular plist file",
-        ));
-    }
-    let mut bytes = Vec::new();
     // The first live-upgrade watcher recorded a build ID and two device:inode
     // pairs in its comment. KeepAlive can start a new pair without rewriting it.
     // Ignore only that old receipt. Jobs predating the watcher still migrate.
     let limit = text.len() + 200;
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let Some(bytes) = marker(file, "The McMonad launch agent", limit)? else {
+        return Ok(false);
+    };
     if bytes.len() > limit {
         return Ok(false);
     }
@@ -80,7 +72,7 @@ fn matches(file: &Path, text: &str) -> io::Result<bool> {
     let image = |s: &str| {
         s.split_once(':').is_some_and(|(dev, ino)| dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok())
     };
-    Ok((build == "unversioned" || super::build_id::BuildId::parse(build.as_bytes()).is_ok())
+    Ok((build == "unversioned" || BuildId::parse(build.as_bytes()).is_ok())
         && image(left)
         && image(right))
 }

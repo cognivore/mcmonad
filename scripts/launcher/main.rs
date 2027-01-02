@@ -16,8 +16,6 @@ const CORE_LOG: &str = "mcmonad-core.log";
 const CORE_EXE: &str = "Contents/MacOS/mcmonad-core";
 const BRAIN_LOG: &str = "mcmonad.log";
 const LAUNCHER_LOG: &str = "mcmonad-launcher.log";
-const O_NONBLOCK: i32 = 0x04;
-const O_NOFOLLOW: i32 = 0x0100;
 
 fn date(format: &str) -> io::Result<String> {
     let out = Command::new("/bin/date").arg(format).output()?;
@@ -40,6 +38,7 @@ pub mod build_id;
 mod darwin;
 mod installation;
 mod logs;
+use build_id::{no_follow, regular, O_NONBLOCK};
 use logs::rotate;
 
 fn path_var(name: &str) -> Option<PathBuf> {
@@ -50,23 +49,25 @@ fn executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+// Stamps and log generations use canonical positive decimals.
+fn positive(digits: &str) -> Option<u32> {
+    match digits.as_bytes().first() {
+        Some(b'1'..=b'9') => digits.parse().ok(),
+        _ => None,
+    }
+}
+
 // Read only a small, regular decimal stamp. Two malformed stamps must never
 // select a custom executable just because their bytes agree.
 fn number(path: &Path) -> io::Result<u32> {
     // A FIFO in place of the user's stamp must not block supervision.
+    // A Nix protocol stamp can be a symlink. Its target must be a regular file.
     let file = File::options().read(true).custom_flags(O_NONBLOCK).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "A stamp must be a regular file"));
-    }
     let mut text = String::new();
-    file.take(65).read_to_string(&mut text)?;
-    let digits = text.strip_suffix('\n').unwrap_or(&text);
-    if text.len() <= 64 && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(n @ 1..) = digits.parse() {
-            return Ok(n);
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "Expected a positive decimal stamp of at most 64 bytes"))
+    regular(file, "A stamp")?.take(65).read_to_string(&mut text)?;
+    positive(text.strip_suffix('\n').unwrap_or(&text)).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Expected a positive decimal stamp of at most 64 bytes")
+    })
 }
 
 struct App {
@@ -98,9 +99,7 @@ impl App {
             return Ok(None);
         }
         let file = private_file().create(true).read(true).write(true).open(dir.join(".recompile.lock"))?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("The configuration lock must be a regular file"));
-        }
+        let file = regular(file, "The configuration lock")?;
         file.try_lock_shared()?;
         Ok(Some(file))
     }
@@ -141,17 +140,13 @@ impl App {
 }
 
 fn private_file() -> OpenOptions {
-    let mut opts = File::options();
-    opts.mode(0o600).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let mut opts = no_follow();
+    opts.mode(0o600);
     opts
 }
 
 fn append(path: &Path) -> io::Result<File> {
-    let file = private_file().create(true).append(true).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Logs and locks require regular files"));
-    }
-    Ok(file)
+    regular(private_file().create(true).append(true).open(path)?, "A McMonad log or lock")
 }
 
 // Both slots are ordinary children. For the core the child is /usr/bin/open

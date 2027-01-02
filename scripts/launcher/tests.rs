@@ -99,6 +99,9 @@ fn missing_oversized_and_invalid_protocol_stamps_reject_custom_binaries() {
         "-1",
         "0",
         "4294967296",
+        "19\0",
+        "１",
+        "19\r\n",
         &"9".repeat(65),
     ] {
         write(&path, text);
@@ -106,6 +109,8 @@ fn missing_oversized_and_invalid_protocol_stamps_reject_custom_binaries() {
     }
     write(&path, "19\n");
     assert_eq!(number(&path).unwrap(), 19);
+    write(&path, "4294967295");
+    assert_eq!(number(&path).unwrap(), u32::MAX);
 }
 
 // A concurrent fork can briefly share a descriptor until its exec closes
@@ -147,6 +152,32 @@ fn launches_wait_for_a_complete_application_and_configuration() {
     drop(stamp);
     let next = append(&dir.join(".recompile.lock")).unwrap();
     after_drop(|| next.try_lock().map_err(Into::into));
+}
+
+#[test]
+fn stamps_can_be_linked_but_log_rotation_needs_a_regular_file() {
+    let fixture = Fixture::new("log-type");
+    let dir = &fixture.0;
+    let stamp = dir.join("stamp");
+    let alias = dir.join("protocol");
+    write(&stamp, "22\n");
+    std::os::unix::fs::symlink(&stamp, &alias).unwrap();
+    assert_eq!(number(&alias).unwrap(), 22);
+
+    // Nonblocking open for read/write succeeds on a FIFO. Reject it before
+    // shifting generations or truncating the last good log.
+    let log = dir.join(BRAIN_LOG);
+    let previous = dir.join(format!("{BRAIN_LOG}.1"));
+    write(&previous, "the only copy");
+    assert!(Command::new("/usr/bin/mkfifo").arg(&log).status().unwrap().success());
+    assert_eq!(number(&log).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let _reader = private_file().read(true).open(&log).unwrap();
+    assert_eq!(append(&log).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let receipt = build_id::marker(&log, "The receipt", 64);
+    assert_eq!(receipt.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let rotation = rotate_one(dir, BRAIN_LOG, 1);
+    assert_eq!(read(&previous), "the only copy");
+    assert_eq!(rotation.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

@@ -1,14 +1,41 @@
 //! Both signed bundles carry the same build identifier. It matches the
 //! products to one another. The signature check establishes integrity.
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MARKER: &str = "Resources/mcmonad-build";
-const O_NONBLOCK: i32 = 0x04;
+pub(super) const O_NONBLOCK: i32 = 0x04;
 const O_NOFOLLOW: i32 = 0x0100;
+
+/// Open the final path component itself, without waiting on a pipe.
+pub(super) fn no_follow() -> OpenOptions {
+    let mut options = File::options();
+    options.custom_flags(O_NONBLOCK | O_NOFOLLOW);
+    options
+}
+
+/// Inspect the descriptor that will actually supply or receive the data.
+pub(super) fn regular(file: File, label: &str) -> io::Result<File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{label} must be a regular file")));
+    }
+    Ok(file)
+}
+
+/// Missing markers are permitted on legacy installations. Read one byte
+/// past the accepted size so a valid prefix cannot hide an oversized file.
+pub(super) fn marker(path: &Path, label: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = match no_follow().read(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => regular(result?, label)?,
+    };
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct BuildId([u8; 64]);
@@ -21,50 +48,23 @@ impl fmt::Display for BuildId {
 
 impl BuildId {
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
-        if let Ok(digits) = bytes.try_into() {
-            if bytes
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-            {
-                return Ok(Self(digits));
-            }
+        match <[u8; 64]>::try_from(bytes) {
+            Ok(id) if id.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) => Ok(Self(id)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected a 64-digit lowercase hexadecimal McMonad build ID. Reinstall both apps together.",
+            )),
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Expected a 64-digit lowercase hexadecimal McMonad build ID. Reinstall both apps together.",
-        ))
     }
 
     pub fn write(self, contents: &Path) -> io::Result<()> {
         fs::create_dir_all(contents.join("Resources"))?;
-        let mut file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
-            .open(contents.join(MARKER))?;
-        file.write_all(&self.0)
+        let file = no_follow().write(true).create(true).truncate(true).open(contents.join(MARKER))?;
+        regular(file, "The McMonad build ID")?.write_all(&self.0)
     }
 
     fn read(contents: &Path) -> io::Result<Option<Self>> {
-        let file = match File::options()
-            .read(true)
-            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
-            .open(contents.join(MARKER))
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The McMonad build ID must be a regular file.",
-            ));
-        }
-        let mut bytes = Vec::with_capacity(65);
-        file.take(65).read_to_end(&mut bytes)?;
-        Self::parse(&bytes).map(Some)
+        marker(&contents.join(MARKER), "The McMonad build ID", 64)?.as_deref().map(Self::parse).transpose()
     }
 
     /// Unmarked pairs predate the build ID. A partial upgrade is never a pair.

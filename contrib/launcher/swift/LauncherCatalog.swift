@@ -95,7 +95,7 @@ struct LauncherQuery {
             }
             if let score = text.isEmpty ? 0 : FuzzyMatch.score(query: lower, in: row.haystack) {
                 hits.append((i, score, recent.stamp(row.recentKey), nil))
-            } else if case .focusWindow(let id, _) = row.action, let entry = evidence(id),
+            } else if case .focusWindow(let id, _) = row.action, !terms.isEmpty, let entry = evidence(id),
                       let hit = TextSearch.hit(terms: terms, in: entry.text, lower: entry.lower) {
                 let detail = LauncherRow.Detail(hit.snippet, ranges: hit.ranges)
                 hits.append((i, 0, recent.stamp(row.recentKey), detail))

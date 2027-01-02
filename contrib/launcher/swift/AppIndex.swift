@@ -1,4 +1,6 @@
 import AppKit
+import CoreFoundation
+import Darwin
 import os
 
 /// A flat index of launchable macOS applications, used by the Spotlight
@@ -7,7 +9,7 @@ import os
 ///
 /// The index is a shallow scan of the conventional application directories
 /// (plus one level of nesting, to catch grouped folders like "Nix Apps" or
-/// "Utilities"). It is rebuilt lazily — at most once per `ttl` — so opening
+/// "Utilities"). It is rebuilt lazily at most once a minute so opening
 /// the launcher repeatedly does not re-walk the filesystem every time, but a
 /// freshly installed app shows up within a minute.
 ///
@@ -16,7 +18,7 @@ import os
 /// is managed like any other. Nothing about app launch touches the StackSet,
 /// so — unlike window focus — it does not round-trip through Haskell.
 @MainActor
-final class AppIndex {
+struct AppIndex {
     // nonisolated so the NSWorkspace.openApplication completion (a Sendable
     // closure that runs off the main actor) can log launch failures.
     nonisolated private static let logger = Logger(
@@ -32,92 +34,76 @@ final class AppIndex {
         let haystack: String    // lowercased name + bundle id, for fuzzy match
     }
 
-    private(set) var apps: [AppEntry] = []
-    private var lastBuilt: Date?
+    private let roots: [String]
+    private var cache: (until: ContinuousClock.Instant, apps: [AppEntry])?
 
-    /// Directories scanned for `.app` bundles, in priority order. Earlier
-    /// directories win on duplicate display names (so a user's
-    /// ~/Applications copy shadows a system one).
-    private static let searchDirs: [String] = [
+    // In priority order. A user's copy shadows a system one.
+    init(roots: [String] = [
         NSHomeDirectory() + "/Applications",
         "/Applications",
         "/Applications/Utilities",
         "/System/Applications",
         "/System/Applications/Utilities",
         "/System/Library/CoreServices/Applications",
-    ]
-
-    /// Rebuild the index if it has never been built or is older than `ttl`.
-    func refreshIfStale(ttl: TimeInterval = 60) {
-        if let lastBuilt, Date().timeIntervalSince(lastBuilt) < ttl { return }
-        rebuild()
+    ]) {
+        self.roots = roots
     }
 
-    func rebuild() {
+    mutating func applications(at now: ContinuousClock.Instant = .now) -> [AppEntry] {
+        if let cache, now < cache.until { return cache.apps }
         let fm = FileManager.default
         var result: [AppEntry] = []
-        var seenNames = Set<String>()   // dedupe by lowercased display name
-        var seenPaths = Set<String>()   // dedupe by resolved bundle path
 
-        func consider(_ path: String) {
-            guard path.hasSuffix(".app") else { return }
-            let resolved = (path as NSString).resolvingSymlinksInPath
-            guard !seenPaths.contains(resolved) else { return }
-            let url = URL(fileURLWithPath: path)
-            let name = fm.displayName(atPath: path)
-            let key = name.lowercased()
-            guard !seenNames.contains(key) else { return }
-            let bundleId = Bundle(url: url)?.bundleIdentifier
-            seenPaths.insert(resolved)
-            seenNames.insert(key)
-            let haystack = ([name, bundleId ?? ""])
-                .joined(separator: " ")
-                .lowercased()
-            result.append(AppEntry(
-                name: name, url: url, bundleId: bundleId, haystack: haystack
-            ))
+        // Follow aliases, including app bundles reached via a Nix Apps symlink.
+        struct File: Hashable {
+            let device: dev_t
+            let inode: ino_t
         }
+        var names = Set<String>()
+        var seen = Set<File>()
 
-        for dir in Self.searchDirs {
-            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        func visit(_ directory: String, descend: Bool) {
+            guard let items = try? fm.contentsOfDirectory(atPath: directory) else { return }
             for item in items {
-                let full = dir + "/" + item
-                if item.hasSuffix(".app") {
-                    consider(full)
-                } else {
-                    // One level deeper: catches grouped folders (e.g.
-                    // "/Applications/Nix Apps/Foo.app") without a full
-                    // recursive walk of the whole tree.
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: full, isDirectory: &isDir),
-                          isDir.boolValue,
-                          let sub = try? fm.contentsOfDirectory(atPath: full)
-                    else { continue }
-                    for s in sub where s.hasSuffix(".app") {
-                        consider(full + "/" + s)
-                    }
+                let path = directory + "/" + item
+                guard item.hasSuffix(".app") else {
+                    if descend { visit(path, descend: false) }
+                    continue
                 }
+                var file = stat()
+                guard stat(path, &file) == 0, file.st_mode & S_IFMT == S_IFDIR else { continue }
+                let bundle = File(device: file.st_dev, inode: file.st_ino)
+                guard !seen.contains(bundle) else { continue }
+                let name = fm.displayName(atPath: path)
+                guard names.insert(name.lowercased()).inserted else { continue }
+                seen.insert(bundle)
+                // Bundle(url:) can keep the old identifier after a same-path upgrade.
+                let url = URL(fileURLWithPath: path, isDirectory: true)
+                let info = CFBundleCopyInfoDictionaryInDirectory(url as CFURL) as NSDictionary?
+                let id = info?["CFBundleIdentifier"] as? String
+                result.append(AppEntry(name: name, url: url, bundleId: id,
+                                       haystack: "\(name) \(id ?? "")".lowercased()))
             }
         }
-
-        apps = result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        lastBuilt = Date()
-        Self.logger.info("AppIndex rebuilt: \(self.apps.count, privacy: .public) apps")
+        for root in roots { visit(root, descend: true) }
+        result.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        cache = (now.advanced(by: .seconds(60)), result)
+        Self.logger.info("AppIndex rebuilt: \(result.count, privacy: .public) apps")
+        return result
     }
 
     /// Launch an application bundle, bringing it to the foreground. The
     /// resulting window flows back through SkyLight and is managed normally.
-    func launch(_ entry: AppEntry) {
+    static func launch(_ entry: AppEntry) {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
         // openApplication's completion fires on a background queue — capture
         // only Sendable values and mark @Sendable so the compiler doesn't
         // infer main-actor isolation (which would trap at runtime).
-        let name = entry.name
         NSWorkspace.shared.openApplication(at: entry.url, configuration: cfg) { @Sendable _, err in
             if let err {
                 Self.logger.error(
-                    "launch failed for \(name, privacy: .public): \(err.localizedDescription, privacy: .public)"
+                    "launch failed for \(entry.name, privacy: .private): \(err.localizedDescription, privacy: .private)"
                 )
             }
         }

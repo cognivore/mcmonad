@@ -39,6 +39,53 @@ enum LauncherCatalogChecks {
         #expect(first.title.contains("(?×800, now "))
     }
 
+    @Test static func discoveryFollowsAliasesAndRereadsReplacedBundles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("AppIndex-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let system = root.appendingPathComponent("System")
+        let store = root.appendingPathComponent("Store")
+        let utilities = system.appendingPathComponent("Utilities")
+        let tool = home.appendingPathComponent("Tool.app")
+
+        func install(_ app: URL, _ id: String) throws {
+            let contents = app.appendingPathComponent("Contents")
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: ["CFBundleIdentifier": "test.fallback", "CFBundleIdentifier-macos": id,
+                                   "CFBundlePackageType": "APPL"],
+                format: .xml, options: 0
+            )
+            try data.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
+        }
+        try install(tool, "test.first")
+        try install(tool.appendingPathComponent("Helper.app"), "test.embedded")
+        try install(home.appendingPathComponent("Group/Other/TooDeep.app"), "test.deep")
+        try install(system.appendingPathComponent("Tool.app"), "test.shadowed")
+        try install(utilities.appendingPathComponent("Tools/Worker.app"), "test.worker")
+        try install(store.appendingPathComponent("Nix.app"), "test.link")
+        try fm.createSymbolicLink(at: home.appendingPathComponent("Nix Apps"), withDestinationURL: store)
+        try fm.createSymbolicLink(at: system.appendingPathComponent("Other.app"), withDestinationURL: tool)
+        try fm.createSymbolicLink(at: system.appendingPathComponent("Gone.app"),
+                                  withDestinationURL: root.appendingPathComponent("Missing.app"))
+
+        var index = AppIndex(roots: [home.path, system.path, utilities.path])
+        let start = ContinuousClock.now
+        let first = index.applications(at: start)
+        #expect(first.count == 3)
+        #expect(first.compactMap(\.bundleId).sorted() == ["test.first", "test.link", "test.worker"])
+        #expect(first.first { $0.bundleId == "test.first" }?.url.path == tool.path)
+
+        try install(tool, "test.replaced")
+        let warm = index.applications(at: start.advanced(by: .seconds(59)))
+        #expect(warm.compactMap(\.bundleId) == first.compactMap(\.bundleId))
+        let rebuilt = index.applications(at: start.advanced(by: .seconds(60)))
+        #expect(rebuilt.compactMap(\.bundleId).sorted() == ["test.link", "test.replaced", "test.worker"])
+        #expect(rebuilt.contains { $0.haystack.contains("test.replaced") })
+    }
+
     @Test static func commandCatalog() throws {
         func app(_ name: String, _ bundleId: String) -> AppIndex.AppEntry {
             .init(name: name, url: URL(fileURLWithPath: "/\(name).app"), bundleId: bundleId, haystack: name.lowercased())
@@ -104,6 +151,8 @@ enum LauncherCatalogChecks {
         }
         let empty = LauncherQuery("", summariesEnabled: false)
         #expect(empty.ranked(rows, recent: recent, evidence: text).map(\.recentKey) == ["w:1", "w:3", "w:2"])
+        let noise = LauncherQuery("the my of", summariesEnabled: false)
+        #expect(noise.ranked(rows, recent: recent, evidence: text).isEmpty)
         #expect(reads.isEmpty)
         let matches = query.ranked(rows, recent: recent, evidence: text)
         #expect(matches.map(\.recentKey) == ["w:3", "w:2", "w:1"])

@@ -91,7 +91,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var mode: Mode = .command
     private var state: LauncherPage = .browsing
 
-    private let appIndex = AppIndex()
+    private var appIndex = AppIndex()
     private let notice = LinkNotice()
     private let screenshotPicker = ScreenshotRegionPicker()
     private let askRunner: AskRunner
@@ -152,9 +152,8 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         let opening = !isOpen
         if opening {
             later.refresh()
-            appIndex.refreshIfStale()
             let catalog = LauncherCatalog(
-                apps: appIndex.apps, displays: desktop.displays(),
+                apps: appIndex.applications(), displays: desktop.displays(),
                 snapshot: desktop.snapshot, summariesEnabled: desktop.summaries.isEnabled
             )
             // "At a given moment": re-read the displayed windows as the launcher opens.
@@ -371,7 +370,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         case .later(let action, _):            activateLater(action)
         case .startAwake(let length):          dismiss { desktop.awake?.start(length: length) }
         case .stopAwake:                       dismiss { desktop.awake?.stop() }
-        case .launchApp(let app):              dismiss { appIndex.launch(app) }
+        case .launchApp(let app):              dismiss { AppIndex.launch(app) }
         case .newWindow(let app):              openNewWindow(of: app)
         case .timer(let command):              activateTimer(command)
         case .focusWindow(let wid, let pid):   dismiss { desktop.focus(wid, pid) }
@@ -394,13 +393,13 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private func openNewWindow(of app: AppIndex.AppEntry) {
         let target = session?.target
         dismiss()
-        guard let pid = NewWindowOpener.process(of: app) else { return appIndex.launch(app) }
-        Task { @MainActor [notice, appIndex] in
+        guard let pid = NewWindowOpener.process(of: app) else { return AppIndex.launch(app) }
+        Task { @MainActor [notice] in
             let outcome = await Task.detached { NewWindowOpener.open(pid: pid) }.value
             logStderr("NEWWINDOW: \(app.bundleId ?? app.name) pid=\(pid) \(outcome)\n")
             switch outcome {
             case .asked: return
-            case .noWindow: return appIndex.launch(app)
+            case .noWindow: return AppIndex.launch(app)
             case .noCommand: notice.show("\(app.name) has no New Window command")
             case .failed, .malformedMenu: notice.show("\(app.name) did not open a new window")
             }

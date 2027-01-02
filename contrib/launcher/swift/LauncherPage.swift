@@ -82,13 +82,14 @@ enum LauncherPage: Equatable {
         return self == .browsing && field.hasPrefix("!") && !text.hasPrefix("!") ? "!" + text : text
     }
 
-    /// The search to restore on Escape. No parent means close the panel.
-    func parent(_ current: Search) -> Search? {
+    /// Escape closes a page without a parent. Returning from a question
+    /// leaves the live editor and its typed or spoken origin in place.
+    func parent(in mode: LauncherMode) -> (replacement: Search?, refocus: Bool)? {
         switch self {
-        case .browsing: return nil
-        case .timerPrompt: return Search(current.mode)
-        case .progress, .answered, .summaries: return current
-        case .laterBead(_, let saved): return saved
+        case .browsing: nil
+        case .timerPrompt: (replacement: Search(mode), refocus: false)
+        case .progress, .answered, .summaries: (replacement: nil, refocus: true)
+        case .laterBead(_, let saved): (replacement: saved, refocus: true)
         }
     }
 

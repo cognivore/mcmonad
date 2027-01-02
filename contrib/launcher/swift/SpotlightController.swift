@@ -202,18 +202,15 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         action(origin)
     }
 
-    /// Step back out of a sub-page, or close restoring prior focus from browsing.
     private func cancel() {
-        guard let search, let parent = state.parent(search) else { return dismiss(restoringFocus: true) }
-        let refocus = state != .timerPrompt
-        enter(.browsing, search: parent)
-        if refocus { view.window.makeFirstResponder(searchField) }
+        guard let parent = state.parent(in: mode) else { return dismiss(restoringFocus: true) }
+        enter(.browsing, search: parent.replacement, refocus: parent.refocus)
     }
 
     // MARK: - Page transitions & chrome
 
     /// A page owns its progress timer and transcript until the next transition.
-    private func enter(_ page: LauncherPage, search: Search? = nil) {
+    private func enter(_ page: LauncherPage, search: Search? = nil, refocus: Bool = false) {
         stopQuestion()
         session?.page = page
         if let search {
@@ -230,6 +227,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             view.showResults()
             applyFilter()
         }
+        if refocus { view.window.makeFirstResponder(searchField) }
     }
 
     private func applyModeChrome() {
@@ -391,8 +389,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         case .openView:               dismiss { _ in later.openView() }
         case .open(let id):
             let back = state == .browsing && mode == .later ? search : nil
-            enter(.laterBead(id, returning: back ?? Search(.later)), search: Search(.later))
-            view.window.makeFirstResponder(searchField)
+            enter(.laterBead(id, returning: back ?? Search(.later)), search: Search(.later), refocus: true)
         case .start(let id):          dismiss { _ in later.start(id) }
         case .copyPrompt(let id):
             dismiss(restoringFocus: true) { _ in later.copyPrompt(id) }

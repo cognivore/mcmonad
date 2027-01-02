@@ -614,7 +614,7 @@ enum LauncherInteractionChecks {
                 let prefixed = try #require(LauncherPage.browsing.toggle("new-window", current: question))
                 let saved = LauncherPage.Search(.later, "!" + text, input: input)
                 let details = LauncherPage.laterBead(id, returning: saved)
-                let restored = try #require(details.parent(.init(.later)))
+                let restored = try #require(details.parent(in: .later)?.replacement)
                 let fallback = restored.resolved(in: LauncherMode.available(laterEnabled: false))
                 for search in [prefixed, restored, fallback] {
                     let query = try #require(LauncherQuery.filter(search, after: .later, summariesEnabled: true,
@@ -643,14 +643,19 @@ enum LauncherInteractionChecks {
         let asking = LauncherPage.progress(.asking(question), started: t0)
         #expect(asking == .progress(.asking(question, engine: .codex), started: t0))
 
-        #expect(LauncherPage.browsing.parent(.init(.command)) == nil)
-        #expect(LauncherPage.timerPrompt.parent(.init(.window, "20")) == .init(.window))
-        for qPage in [indexing, asking, .answered, .summaries] {
-            #expect(qPage.parent(.init(.window, "work")) == .init(.window, "work"))
-            #expect(!qPage.acceptsTyping)
+        for mode in LauncherMode.allCases {
+            #expect(LauncherPage.browsing.parent(in: mode) == nil)
+            let timer = try #require(LauncherPage.timerPrompt.parent(in: mode))
+            #expect(timer.replacement == .init(mode) && !timer.refocus)
+            for qPage in [indexing, asking, .answered, .summaries] {
+                let back = try #require(qPage.parent(in: mode))
+                #expect(back.replacement == nil && back.refocus)
+                #expect(!qPage.acceptsTyping)
+            }
         }
-        #expect(LauncherPage.laterBead(id, returning: .init(.later, "Stargaze")).parent(.init(.later))
-            == .init(.later, "Stargaze"))
+        let saved = LauncherPage.Search(.later, "Stargaze", input: .speech)
+        let details = try #require(LauncherPage.laterBead(id, returning: saved).parent(in: .later))
+        #expect(details.replacement == saved && details.refocus)
         #expect(!LauncherPage.laterBead(id, returning: .init(.later)).acceptsTyping)
         #expect(LauncherPage.browsing.acceptsTyping && LauncherPage.timerPrompt.acceptsTyping)
 

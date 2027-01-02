@@ -98,3 +98,15 @@ extension NSMenu {
         addItem(withTitle: title, action: nil, keyEquivalent: "").addSubmenu()
     }
 }
+
+/// Display labels use integral points. A wire coordinate outside the
+/// platform integer range can still be displayed as unknown.
+extension CGRect {
+    private func pointLabel(_ value: CGFloat) -> String {
+        Int(exactly: value.rounded(.towardZero))?.description ?? "?"
+    }
+    package var displaySizeLabel: String { "\(pointLabel(width))×\(pointLabel(height))" }
+    package var displayFrameLabel: String {
+        "[\(displaySizeLabel) @ (\(pointLabel(origin.x)),\(pointLabel(origin.y)))]"
+    }
+}

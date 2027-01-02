@@ -194,13 +194,14 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         if let snapshot {
             menu.addNote("DISPLAYED")
             for screen in snapshot.screens {
-                addWorkspace(.displayed(screen), to: menu)
+                let detail = "Screen \(screen.screenId)  \(screen.frame.displayFrameLabel)"
+                addWorkspace(screen.workspaceTag, detail: detail, windows: screen.windows, to: menu)
             }
             if !snapshot.hiddenWorkspaces.isEmpty {
                 menu.addItem(.separator())
                 menu.addNote("HIDDEN")
                 for workspace in snapshot.hiddenWorkspaces {
-                    addWorkspace(.hidden(workspace), to: menu)
+                    addWorkspace(workspace.tag, detail: "(hidden)", windows: workspace.windows, to: menu)
                 }
             }
             menu.addItem(.separator())
@@ -305,31 +306,8 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private enum Workspace {
-        case displayed(OverlayScreenEntry)
-        case hidden(OverlayHiddenWorkspace)
-    }
-
-    private func addWorkspace(_ workspace: Workspace, to menu: NSMenu) {
-        let tag: String
-        let windows: [OverlayWindowEntry]
-        let title: String
-        switch workspace {
-        case .displayed(let screen):
-            tag = screen.workspaceTag
-            windows = screen.windows
-            let frame = screen.frame
-            title = String(
-                format: "Workspace \"%@\"  Screen %d  [%d×%d @ (%d,%d)]  · %d win",
-                tag, screen.screenId, Int(frame.width), Int(frame.height),
-                Int(frame.origin.x), Int(frame.origin.y), windows.count
-            )
-        case .hidden(let hidden):
-            tag = hidden.tag
-            windows = hidden.windows
-            title = "Workspace \"\(tag)\"  (hidden)  · \(windows.count) win"
-        }
-
+    private func addWorkspace(_ tag: String, detail: String, windows: [OverlayWindowEntry], to menu: NSMenu) {
+        let title = "Workspace \"\(tag)\"  \(detail)  · \(windows.count) win"
         let submenu = menu.addAction(title, for: self) { $0.desktop.view(tag) }.addSubmenu()
         if windows.isEmpty { submenu.addNote("(no windows)") }
         // Each window appears both in the submenu and directly below its workspace.

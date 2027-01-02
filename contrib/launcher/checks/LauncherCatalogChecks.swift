@@ -31,6 +31,14 @@ enum LauncherCatalogChecks {
         #expect(Countdown("999999999999999999999999999") == nil)
     }
 
+    @Test static func displayRoleLabelsHandleOutOfRangeDimensions() throws {
+        let frame = CGRect(x: 0, y: 0, width: 1e30, height: 800.75)
+        let display = AttachedDisplay(uuid: "test", name: "Wide", frame: frame, isMain: false)
+        let rows = LauncherCatalog(apps: [], displays: [(display, .primary)], snapshot: nil, summariesEnabled: false).commands
+        let first = try #require(rows.first { $0.title.hasPrefix("Screen Wide ") })
+        #expect(first.title.contains("(?×800, now "))
+    }
+
     @Test static func commandCatalog() throws {
         func app(_ name: String, _ bundleId: String) -> AppIndex.AppEntry {
             .init(name: name, url: URL(fileURLWithPath: "/\(name).app"), bundleId: bundleId, haystack: name.lowercased())

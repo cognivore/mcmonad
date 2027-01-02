@@ -36,6 +36,21 @@ enum StatusBarChecks {
         func search() { actions.append(.searchWindows) }
     }
 
+    @Test static func screenLabelsTruncatePointsWithoutNarrowingTheScreenId() throws {
+        let wire = #"""
+        {"debugOverlays":false,"ignoredWindows":[],"hiddenWorkspaces":[],
+         "screens":[{"screenId":4294967297,"workspaceTag":"A","isActive":true,
+                     "frame":{"x":-900.9,"y":1e30,"w":900.9,"h":700},"windows":[]}]}
+        """#
+        let source = Menu()
+        source.current = try JSONDecoder().decode(OverlaySnapshot.self, from: Data(wire.utf8))
+        let menu = NSMenu()
+        let bar = StatusBarController(desktop: source, searchWindows: source.search)
+        bar.rebuild(menu: menu) { [] }
+        let row = try #require(menu.items.first { $0.title.hasPrefix("Workspace ") })
+        #expect(row.title == "Workspace \"A\"  Screen 4294967297  [900×700 @ (-900,?)]  · 0 win")
+    }
+
     @Test static func menuReplacesTheWaitingStateAndRoutesBothWindowRows() throws {
         // A detached menu. Never install a status item or query the host's grants.
         let menu = NSMenu()

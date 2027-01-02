@@ -1,5 +1,6 @@
 import Foundation
 import MCAsk
+import MCNotice
 import MCSearch
 import MCWindowModel
 
@@ -13,8 +14,8 @@ struct LauncherCatalog {
          snapshot: OverlaySnapshot?, summariesEnabled: Bool) {
         var run: [LauncherRow] = [.timer(.prompt), .screenshot(.interactive), .whatsUp(enabled: summariesEnabled)]
         for (display, current) in displays {
+            let size = display.frame.displaySizeLabel
             for role in ScreenRole.allCases where role != current {
-                let size = "\(Int(display.frame.width))×\(Int(display.frame.height))"
                 run.append(LauncherRow(
                     title: "Screen \(display.name) (\(size), now \(current.label)) → make \(role.label)",
                     action: .setScreenRole(uuid: display.uuid, role: role),

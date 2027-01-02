@@ -1,6 +1,30 @@
 import CoreGraphics
+import MCWindowModel
 import Foundation
 import os
+
+extension WindowTarget {
+    private func matches(_ window: WindowSnapshot) -> Bool {
+        window.windowId == windowId && window.pid == pid
+    }
+
+    func resolve(using query: (UInt32) -> WindowSnapshot?) -> WindowSnapshot? {
+        guard let value = query(windowId), matches(value) else { return nil }
+        return value
+    }
+
+    /// Check just before activation, including after a Space animation.
+    /// Use AX only if SkyLight could not answer. Visibility flags can
+    /// change during fullscreen transitions without a change of owner.
+    func isCurrent(observe: (UInt32) -> SkyLightQuery.Observation = SkyLightQuery.observe,
+                   viaAX: (UInt32, Int32) -> Bool = { AXWindowService.findAXWindow(windowId: $0, pid: $1) != nil }) -> Bool {
+        switch observe(windowId) {
+        case .present(let window): return matches(window)
+        case .gone: return false
+        case .unavailable: return viaAX(windowId, pid)
+        }
+    }
+}
 
 extension WindowSnapshot {
     /// The document filter is shared by enumeration and individual lookups.

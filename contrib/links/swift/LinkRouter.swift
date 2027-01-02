@@ -45,7 +45,7 @@ package final class LinkRouter {
     private var borrowing = false
     private var settlingUntil = Date.distantPast
     /// The browser window last seen with the keyboard; nil until one is.
-    private var lastUsed: (windowId: UInt32, pid: pid_t)?
+    private var lastUsed: WindowTarget?
     /// The same for each browser by itself: where a link given to it goes.
     private var lastUsedOf: [pid_t: UInt32] = [:]
     /// The browser a quiet link was last given to, whose echoes to drop.
@@ -151,7 +151,7 @@ package final class LinkRouter {
     }
 
     /// The brain's answer. Links are handed over one at a time, in order.
-    package func open(id: Int, target: (windowId: UInt32, pid: pid_t)?, quiet: Bool, from: String?, workspace: String?) {
+    package func open(id: Int, target: WindowTarget?, quiet: Bool, from: String?, workspace: String?) {
         guard let link = waiting.removeValue(forKey: id) else { return }
         // Without a window: the browser used last, else the preferred one.
         guard let browser = (target ?? lastUsed).flatMap({ browser(of: $0.pid) }) ?? browsers.first else {
@@ -188,10 +188,10 @@ package final class LinkRouter {
 
     // MARK: - Making a window the last active one
 
-    private func show(_ target: (windowId: UInt32, pid: pid_t)?) async -> Bool {
+    private func show(_ target: WindowTarget?) async -> Bool {
         guard let target else { return false }
         if await inFront(target, polls: Self.focusPolls / 4) { return true }
-        WindowFocus.focusWindow(pid: target.pid, windowId: target.windowId)
+        WindowFocus.focus(target)
         guard await inFront(target, polls: Self.focusPolls) else { return false }
         try? await Task.sleep(nanoseconds: Self.borrowSettle)
         return true
@@ -201,7 +201,7 @@ package final class LinkRouter {
     /// link goes while the window has the focus: the browser looks for its
     /// active window when it handles the link, not when it was sent.
     private func borrow(
-        _ target: (windowId: UInt32, pid: pid_t)?, while deliver: () async -> Bool
+        _ target: WindowTarget?, while deliver: () async -> Bool
     ) async -> (picked: Bool, delivered: Bool) {
         defer { settlingUntil = Date().addingTimeInterval(Self.echoSeconds) }
         settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
@@ -218,14 +218,14 @@ package final class LinkRouter {
         let window = WindowFocus.frontmostFocusedWindow()
         borrowing = true
         defer { borrowing = false }
-        WindowFocus.focusWindow(pid: target.pid, windowId: target.windowId)
+        WindowFocus.focus(target)
         let picked = await inFront(target, polls: Self.focusPolls)
         if picked { try? await Task.sleep(nanoseconds: Self.borrowSettle) }
         let delivered = await deliver()
         if picked { try? await Task.sleep(nanoseconds: Self.borrowSettle) }
         settlingUntil = Date().addingTimeInterval(Self.echoSeconds)
         if let window {
-            WindowFocus.focusWindow(pid: window.pid, windowId: window.windowId)
+            WindowFocus.focus(window)
         } else {
             front?.activate()
         }
@@ -238,7 +238,7 @@ package final class LinkRouter {
 
     /// Wait until the window is both the focused and the main window of the
     /// application in front. Browsers go by the main one, which can lag.
-    private func inFront(_ target: (windowId: UInt32, pid: pid_t), polls: Int) async -> Bool {
+    private func inFront(_ target: WindowTarget, polls: Int) async -> Bool {
         for _ in 0..<polls {
             if let now = WindowFocus.frontmostFocusedWindow(), now == target,
                WindowFocus.makeMain(target) {
@@ -267,7 +267,7 @@ package final class LinkRouter {
         return browsers.first { $0.id == id }
     }
 
-    private func remember(_ window: (windowId: UInt32, pid: pid_t)) {
+    private func remember(_ window: WindowTarget) {
         lastUsed = window
         lastUsedOf[window.pid] = window.windowId
     }

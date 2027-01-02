@@ -30,7 +30,7 @@ package enum IPCEvent: Encodable, Sendable {
     case userMouseDown
     /// A program opened a link. The brain answers with `openLink` and the
     /// same id; the link itself stays here.
-    case linkOpened(id: Int, senderPids: [Int32], lastUsed: (windowId: UInt32, pid: Int32)?, retarget: Bool)
+    case linkOpened(id: Int, senderPids: [Int32], lastUsed: WindowTarget?, retarget: Bool)
     case workspaceRequest(id: UUID, issued: TimeInterval, senderPids: [Int32], args: [String])
     case menuToggleDebug
     case menuFocusWindow(windowId: UInt32, pid: Int32)

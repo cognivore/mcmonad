@@ -30,6 +30,33 @@ enum FramePlanChecks {
         #expect(target.resolve { _ in snapshot(.zero, id: 8) } == nil)
     }
 
+    @Test static func activationChecksOwnershipAtEachAttempt() throws {
+        let target = try #require(WindowTarget(observed: (7, 11)))
+        var seen = SkyLightQuery.Observation.present(snapshot(.zero))
+        var fallback: [(UInt32, Int32)] = []
+        func check(ax: Bool = true) -> Bool {
+            target.isCurrent(observe: { id in
+                #expect(id == 7)
+                return seen
+            }, viaAX: { id, pid in
+                fallback.append((id, pid))
+                return ax
+            })
+        }
+        #expect(check())
+        seen = .present(snapshot(.zero, pid: 12))
+        #expect(!check())
+        seen = .gone
+        #expect(!check())
+        seen = .present(snapshot(.zero, id: 8))
+        #expect(!check())
+        #expect(fallback.isEmpty)
+        seen = .unavailable(.iterator)
+        #expect(check())
+        #expect(!check(ax: false))
+        #expect(fallback.count == 2 && fallback.allSatisfy { $0 == (7, 11) })
+    }
+
     @Test static func oneDisplaySnapshotForTheWholeBatch() {
         let pair = Array(row.prefix(2))
         func screen(_ x: CGFloat, _ y: CGFloat) -> Int? {

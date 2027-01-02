@@ -20,7 +20,7 @@ package enum DesktopCommand: Sendable {
     case setLinkBrowsers(bundleIds: [String])
     /// The brain's answer to `linkOpened`: the window to open it in, whether
     /// to leave the user's view alone, and the workspaces to name if so.
-    case openLink(id: Int, window: (windowId: UInt32, pid: Int32)?, quiet: Bool, from: String?, workspace: String?)
+    case openLink(id: Int, window: WindowTarget?, quiet: Bool, from: String?, workspace: String?)
     case workspaceReply(id: UUID, reply: String, from: String?, workspace: String?)
     /// The brain's answer to an `ignoredAttributionQuery`: the ignored windows
     /// whose home screen is the one nearest `screenFrame`.
@@ -45,16 +45,16 @@ package struct FocusQueryID: Decodable, Sendable {
 
 package enum IPCCommand: Decodable, Sendable {
     case setFrames(frames: [FrameAssignment])
-    case focusWindow(windowId: UInt32, pid: Int32)
+    case focusWindow(WindowTarget)
     /// The user asked to see this window or, with none, an empty workspace:
     /// go to the macOS Space that shows it.
-    case reveal(window: (windowId: UInt32, pid: Int32)?)
+    case reveal(window: WindowTarget?)
     case hideWindows([WindowTarget])
     case showWindows([WindowTarget])
     case queryWindows
     case queryScreens
     case registerHotkeys(hotkeys: [HotkeySpec])
-    case closeWindow(windowId: UInt32, pid: Int32)
+    case closeWindow(WindowTarget)
     case warpMouse(x: Double, y: Double)
     case queryFocusedWindow(id: FocusQueryID)
     case desktop(DesktopCommand)
@@ -91,8 +91,7 @@ package enum IPCCommand: Decodable, Sendable {
         case .setFrames:
             self = .setFrames(frames: try container.distinctWindows(.frames, by: \.windowId))
         case .focusWindow:
-            let target = try container.windowTarget()
-            self = .focusWindow(windowId: target.windowId, pid: target.pid)
+            self = .focusWindow(try container.windowTarget())
         case .reveal:
             self = .reveal(window: try container.windowTargetIfPresent())
         case .hideWindows:
@@ -107,8 +106,7 @@ package enum IPCCommand: Decodable, Sendable {
             let hotkeys = try container.decode([HotkeySpec].self, forKey: .hotkeys)
             self = .registerHotkeys(hotkeys: hotkeys)
         case .closeWindow:
-            let target = try container.windowTarget()
-            self = .closeWindow(windowId: target.windowId, pid: target.pid)
+            self = .closeWindow(try container.windowTarget())
         case .setWorkspaceIndicator:
             let tag = try container.decode(String.self, forKey: .tag)
             self = .desktop(.setWorkspaceIndicator(tag: tag))

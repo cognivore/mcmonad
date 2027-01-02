@@ -22,9 +22,9 @@ enum FocusLog {
         case skylightFrontmost         // SkyLight 1508 frontmostApplicationChanged
 
         // Haskell-originated focus commands (we receive these from IPC)
-        case cmdFocusWindow            // CommandExecutor.executeFocusWindow entry
+        case cmdFocusWindow            // command or focused-window query
 
-        // Internal steps of WindowFocus.focusWindow (we initiate these)
+        // Internal steps of WindowFocus.focus (we initiate these)
         case cmdFocusActivate          // NSRunningApplication.activate()
         case cmdFocusSLPS              // _SLPSSetFrontProcessWithOptions
         case cmdFocusKey               // makeKeyWindow synthetic event

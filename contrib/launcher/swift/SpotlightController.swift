@@ -101,7 +101,7 @@ package final class SpotlightController: NSObject, PanelInput,
     private var catalog = LauncherCatalog(apps: [], displays: [], snapshot: nil, summariesEnabled: false)
 
     /// The window focused before the panel opened, restored on Esc.
-    private var restoreTarget: (windowId: UInt32, pid: pid_t)?
+    private var restoreTarget: WindowTarget?
     /// That window, described for a note saved for later.
     private var laterSource: LaterSource?
 
@@ -208,7 +208,7 @@ package final class SpotlightController: NSObject, PanelInput,
         let target = restoringFocus ? restoreTarget : nil
         restoreTarget = nil
         hide()
-        if let target { WindowFocus.focus(windowId: target.windowId, pid: target.pid) }
+        if let target { WindowFocus.focus(target) }
         action()
     }
 
@@ -406,7 +406,7 @@ package final class SpotlightController: NSObject, PanelInput,
             case .noCommand: notice.show("\(app.name) has no New Window command")
             case .failed, .malformedMenu: notice.show("\(app.name) did not open a new window")
             }
-            if let target { WindowFocus.focus(windowId: target.windowId, pid: target.pid) }
+            if let target { WindowFocus.focus(target) }
         }
     }
 

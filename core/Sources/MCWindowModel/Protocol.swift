@@ -30,7 +30,7 @@ extension KeyedDecodingContainer where Key == WireKey {
         return result
     }
 
-    func windowTarget() throws -> (windowId: UInt32, pid: Int32) {
+    func windowTarget() throws -> WindowTarget {
         guard let target = try windowTargetIfPresent() else {
             throw DecodingError.dataCorruptedError(
                 forKey: .windowId, in: self,
@@ -41,22 +41,17 @@ extension KeyedDecodingContainer where Key == WireKey {
     }
 
     // Only an absent pair requests the empty workspace. Never widen a partial target to that action.
-    func windowTargetIfPresent() throws -> (windowId: UInt32, pid: Int32)? {
+    func windowTargetIfPresent() throws -> WindowTarget? {
         let windowId = try decodeIfPresent(UInt32.self, forKey: .windowId)
         let pid = try decodeIfPresent(Int32.self, forKey: .pid)
         if windowId == nil && pid == nil { return nil }
-        guard let windowId, windowId > 0 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .windowId, in: self,
-                debugDescription: "A window target needs a positive window ID. It was missing or zero."
-            )
-        }
-        guard let pid, pid > 0 else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .pid, in: self,
-                debugDescription: "A window target needs a positive process ID. It was missing or nonpositive."
-            )
-        }
-        return (windowId, pid)
+        if let windowId, let pid, let target = WindowTarget(observed: (windowId, pid)) { return target }
+        let missingWindow = windowId == nil || windowId == 0
+        throw DecodingError.dataCorruptedError(
+            forKey: missingWindow ? .windowId : .pid, in: self,
+            debugDescription: missingWindow
+                ? "A window target needs a positive window ID. It was missing or zero."
+                : "A window target needs a positive process ID. It was missing or nonpositive."
+        )
     }
 }

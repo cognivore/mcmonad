@@ -37,16 +37,17 @@ final class CommandExecutor {
         switch command {
         case .setFrames(let frames):
             executeSetFrames(frames)
-        case .focusWindow(let windowId, let pid):
-            executeFocusWindow(windowId: windowId, pid: pid)
+        case .focusWindow(let target):
+            logFocus(target)
+            WindowFocus.focus(target)
         case .queryWindows:
             executeQueryWindows()
         case .queryScreens:
             executeQueryScreens()
         case .registerHotkeys(let hotkeys):
             executeRegisterHotkeys(hotkeys)
-        case .closeWindow(let windowId, let pid):
-            executeCloseWindow(windowId: windowId, pid: pid)
+        case .closeWindow(let target):
+            _ = AXWindowService.closeWindow(windowId: target.windowId, pid: target.pid)
         case .reveal(let window):
             spaceReveal.reveal(window)
         case .hideWindows(let targets):
@@ -178,10 +179,9 @@ final class CommandExecutor {
         }
     }
 
-    private func executeFocusWindow(windowId: UInt32, pid: Int32) {
-        FocusLog.emit(source: .cmdFocusWindow, windowId: windowId, pid: pid,
-                      tHash: TitleHash.hash(windowId: windowId, pid: pid))
-        WindowFocus.focusWindow(pid: pid, windowId: windowId)
+    private func logFocus(_ target: WindowTarget, extra: String? = nil) {
+        FocusLog.emit(source: .cmdFocusWindow, windowId: target.windowId, pid: target.pid,
+                      tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid), extra: extra)
     }
 
     /// Re-enumerations granted to a `query-windows` whose answer would
@@ -268,21 +268,14 @@ final class CommandExecutor {
     /// pairs each answer with the caller that asked, so a query must never
     /// go unanswered.
     private func executeQueryFocusedWindow(_ id: FocusQueryID) {
-        let target = WindowTarget(observed: WindowFocus.frontmostFocusedWindow())
+        let target = WindowFocus.frontmostFocusedWindow()
         if let target {
-            FocusLog.emit(source: .cmdFocusWindow,
-                          windowId: target.windowId, pid: target.pid,
-                          tHash: TitleHash.hash(windowId: target.windowId, pid: target.pid),
-                          extra: "via=queryFocusedWindow")
+            logFocus(target, extra: "via=queryFocusedWindow")
         } else {
             FocusLog.emit(source: .cmdFocusWindow,
                           result: "no-frontmost-focused-window")
         }
         socketServer.send(.focusedWindowQueryReply(id: id, target: target))
-    }
-
-    private func executeCloseWindow(windowId: UInt32, pid: Int32) {
-        _ = AXWindowService.closeWindow(windowId: windowId, pid: pid)
     }
 
     private var parking = Parking()

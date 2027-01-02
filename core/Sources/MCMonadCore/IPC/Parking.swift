@@ -1,13 +1,6 @@
 import CoreGraphics
 import MCWindowModel
 
-extension WindowTarget {
-    func resolve(using query: (UInt32) -> WindowSnapshot?) -> WindowSnapshot? {
-        guard let value = query(windowId), value.windowId == windowId, value.pid == pid else { return nil }
-        return value
-    }
-}
-
 struct Parking {
     /// A check belongs to one command. Returning to the same window and
     /// target after a workspace switch must not revive an older timer.

@@ -76,13 +76,14 @@ enum WindowCommandChecks {
     }
 
     @Test static func acceptsOnlyCompleteWindowTargets() throws {
-        guard case .focusWindow(17, 8) = try decode(#"{"cmd":"focus-window","windowId":17,"pid":8}"#),
-              case .closeWindow(17, 8) = try decode(#"{"cmd":"close-window","windowId":17,"pid":8}"#),
+        guard case .focusWindow(let focus) = try decode(#"{"cmd":"focus-window","windowId":17,"pid":8}"#),
+              case .closeWindow(let close) = try decode(#"{"cmd":"close-window","windowId":17,"pid":8}"#),
               case .reveal(let target?) = try decode(#"{"cmd":"reveal","windowId":17,"pid":8}"#) else {
             Issue.record("Focus, close and reveal must preserve the window and its owner.")
             return
         }
         #expect(target.windowId == 17 && target.pid == 8)
+        #expect(focus == target && close == target)
 
         for fields in [
             #""windowId":0,"pid":8"#, #""windowId":17,"pid":0"#, #""windowId":17,"pid":-1"#,
@@ -382,7 +383,7 @@ enum WindowCommandChecks {
         )
         #expect(Set(linkWithoutTarget.keys) == ["event", "id", "senderPids", "retarget"])
         let linkWithTarget = try jsonObject(
-            IPCEvent.linkOpened(id: 3, senderPids: [9], lastUsed: (5, 9), retarget: false)
+            IPCEvent.linkOpened(id: 3, senderPids: [9], lastUsed: WindowTarget(observed: (5, 9)), retarget: false)
         )
         #expect(linkWithTarget["windowId"] as? Int == 5 && linkWithTarget["pid"] as? Int == 9)
 

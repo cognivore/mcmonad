@@ -1,6 +1,7 @@
 import MCWindowServer
 import MCNotice
 import AppKit
+import MCWindowModel
 
 /// Select a rectangle without taking an image, so the countdown can start
 /// after selection. Actual capture and timing are left to screencapture.
@@ -10,10 +11,10 @@ final class ScreenshotRegionPicker: NSObject, PanelInput {
     private var start: NSPoint?
     private let shade = CAShapeLayer()
     private var completion: ((CGRect) -> Void)?
-    private var restoreTarget: (windowId: UInt32, pid: pid_t)?
+    private var restoreTarget: WindowTarget?
     private var desktopTop: CGFloat = 0
 
-    func select(restoring target: (windowId: UInt32, pid: pid_t)?,
+    func select(restoring target: WindowTarget?,
                 completion: @escaping (CGRect) -> Void) {
         dismiss()
         let screens = NSScreen.screens
@@ -105,7 +106,7 @@ final class ScreenshotRegionPicker: NSObject, PanelInput {
         start = nil
         completion = nil
         if let target = restoreTarget {
-            WindowFocus.focus(windowId: target.windowId, pid: target.pid)
+            WindowFocus.focus(target)
         }
         restoreTarget = nil
     }

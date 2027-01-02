@@ -1,4 +1,5 @@
 import AppKit
+import MCWindowModel
 import ApplicationServices
 import Foundation
 import os
@@ -27,20 +28,16 @@ private let kCPSUserGenerated: UInt32 = 0x200
 // MARK: - WindowFocus
 
 package enum WindowFocus {
-    @MainActor package static func focus(windowId: UInt32, pid: pid_t) {
-        focusWindow(pid: pid, windowId: windowId)
-    }
-
     /// The window macOS currently considers focused: the frontmost
     /// application's AX focused window, mapped back to a CGWindowID via
     /// _AXUIElementGetWindow. Returns nil when it can't be resolved (no
     /// frontmost app, no focused window, or the element has no window id).
     /// Shared by the "jump to active window" query and the window-search
     /// panel's Esc-restores-focus path.
-    package static func frontmostFocusedWindow() -> (windowId: UInt32, pid: pid_t)? {
+    package static func frontmostFocusedWindow() -> WindowTarget? {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let window = focusedWindow(of: AXUIElementCreateApplication(pid)) else { return nil }
-        return (window.id, pid)
+        return WindowTarget(observed: (window.id, pid))
     }
 
     package static var showsFullscreen: Bool {
@@ -49,7 +46,7 @@ package enum WindowFocus {
 
     /// True only once the caller's target is the main window. Request a
     /// change only while the application still reports this target focused.
-    package static func makeMain(_ target: (windowId: UInt32, pid: pid_t)) -> Bool {
+    package static func makeMain(_ target: WindowTarget) -> Bool {
         let app = AXUIElementCreateApplication(target.pid)
         if window(of: app, attribute: kAXMainWindowAttribute)?.id == target.windowId { return true }
         if let focused = focusedWindow(of: app), focused.id == target.windowId {
@@ -67,16 +64,19 @@ package enum WindowFocus {
         return (element, id)
     }
 
-    @MainActor package static func focusWindow(pid: pid_t, windowId: UInt32) {
+    @MainActor package static func focus(_ target: WindowTarget) {
+        let windowId = target.windowId, pid = target.pid
         let tHash = TitleHash.hash(windowId: windowId, pid: pid)
+        func record(_ source: FocusLog.Source, _ result: String, extra: String? = nil) {
+            FocusLog.emit(source: source, windowId: windowId, pid: pid, tHash: tHash, result: result, extra: extra)
+        }
 
         // Bringing its application to the front would not show a window on
         // another Space. It would only give the keyboard to something out
         // of sight, and stop 'SpaceReveal' from going there.
         let shown = SkyLight.shared.shownSpaces()
         guard spaceStep(shown: shown, target: SkyLight.shared.spaceInfos(of: windowId)) == .none else {
-            FocusLog.emit(source: .cmdFocusSLPS, windowId: windowId, pid: pid,
-                          tHash: tHash, result: "other-space", extra: "shown=\(shown.map(\.id))")
+            record(.cmdFocusSLPS, "other-space", extra: "shown=\(shown.map(\.id))")
             return
         }
 
@@ -84,40 +84,31 @@ package enum WindowFocus {
         var psn = ProcessSerialNumber()
         let psnStatus = getProcessForPID(pid, &psn)
         guard psnStatus == noErr else {
-            FocusLog.emit(source: .cmdFocusSLPS, windowId: windowId, pid: pid,
-                          tHash: tHash,
-                          result: "getProcessForPID-failed", extra: "osStatus=\(psnStatus)")
+            record(.cmdFocusSLPS, "getProcessForPID-failed", extra: "osStatus=\(psnStatus)")
             return
         }
+        guard target.isCurrent() else { return record(.cmdFocusSLPS, "unconfirmed-owner") }
         let slpsStatus = _SLPSSetFrontProcessWithOptions(&psn, windowId, kCPSUserGenerated)
-        FocusLog.emit(source: .cmdFocusSLPS, windowId: windowId, pid: pid,
-                      tHash: tHash,
-                      result: slpsStatus == noErr ? "ok" : "err",
-                      extra: "osStatus=\(slpsStatus)")
+        record(.cmdFocusSLPS, slpsStatus == noErr ? "ok" : "err", extra: "osStatus=\(slpsStatus)")
 
         // Step 2: Post synthetic key-window events
         makeKeyWindow(psn: &psn, windowId: windowId)
-        FocusLog.emit(source: .cmdFocusKey, windowId: windowId, pid: pid,
-                      tHash: tHash, result: "ok")
+        record(.cmdFocusKey, "ok")
 
         // Step 3: Raise the window via Accessibility
         let raiseResult = raiseWindow(pid: pid, windowId: windowId)
-        FocusLog.emit(source: .cmdFocusRaise, windowId: windowId, pid: pid,
-                      tHash: tHash, result: raiseResult)
+        record(.cmdFocusRaise, raiseResult)
 
         // Step 4: activate last — this fires the OS activation notification that
         // external AX observers react to, so doing it last gives the app time to
         // update its own focus state first
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-            FocusLog.emit(source: .cmdFocusActivate, windowId: windowId, pid: pid,
-                          tHash: tHash, result: "already-frontmost")
+            record(.cmdFocusActivate, "already-frontmost")
         } else if let app = NSRunningApplication(processIdentifier: pid) {
             app.activate()
-            FocusLog.emit(source: .cmdFocusActivate, windowId: windowId, pid: pid,
-                          tHash: tHash, result: "ok")
+            record(.cmdFocusActivate, "ok")
         } else {
-            FocusLog.emit(source: .cmdFocusActivate, windowId: windowId, pid: pid,
-                          tHash: tHash, result: "no-running-app")
+            record(.cmdFocusActivate, "no-running-app")
         }
     }
 

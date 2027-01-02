@@ -1,5 +1,6 @@
 import MCLog
 import AppKit
+import MCWindowModel
 
 /// Goes to the macOS Space that shows what the user asked for.
 ///
@@ -24,42 +25,58 @@ final class SpaceReveal {
     /// The window whose activation takes macOS back to the desktop Space. One
     /// of our own works whichever application is in front, and also when the
     /// workspace asked for has no window to activate.
-    private lazy var anchor: NSWindow = {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 2, height: 2),
-                              styleMask: .borderless, backing: .buffered, defer: true)
-        window.alphaValue = 0.01
-        window.ignoresMouseEvents = true
-        window.isReleasedWhenClosed = false
-        window.collectionBehavior = [.fullScreenNone, .ignoresCycle]
-        return window
-    }()
+    private var anchor: NSWindow?
 
-    /// Show the window, or the desktop when there is none. A later request
-    /// replaces one still under way.
-    func reveal(_ window: (windowId: UInt32, pid: pid_t)?) {
+    private func showDesktop() {
+        if anchor == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 2, height: 2),
+                                  styleMask: .borderless, backing: .buffered, defer: true)
+            window.alphaValue = 0.01
+            window.ignoresMouseEvents = true
+            window.isReleasedWhenClosed = false
+            window.collectionBehavior = [.fullScreenNone, .ignoresCycle]
+            anchor = window
+        }
+        anchor?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// A later request replaces one still waiting for its first turn or
+    /// for the animation. Only the current request can hide the anchor.
+    func reveal(_ window: WindowTarget?) {
         going?.cancel()
         going = Task { @MainActor in
-            defer { if !Task.isCancelled { anchor.orderOut(nil) } }
+            defer { if !Task.isCancelled { anchor?.orderOut(nil) } }
             var moved = false
-            for attempt in 1...Self.attempts {
+            let id = window.map { String($0.windowId) } ?? "-"
+            for attempt in 0...Self.attempts {
+                guard !Task.isCancelled else { return }
                 let shown = SkyLight.shared.shownSpaces()
-                let step = Self.step(to: window, shown: shown)
+                let step = spaceStep(shown: shown, target: window.map { SkyLight.shared.spaceInfos(of: $0.windowId) })
                 if step == .none {
-                    if moved, let window {
-                        WindowFocus.focusWindow(pid: window.pid, windowId: window.windowId)
-                    }
+                    if let window, moved || attempt == Self.attempts { WindowFocus.focus(window) }
                     return
                 }
-                logStderr("SPACE: step=\(step) wid=\(window.map { String($0.windowId) } ?? "-") "
-                    + "shown=\(shown.map(\.id)) attempt=\(attempt)\n")
-                switch step {
-                case .none: return
-                case .toDesktop:
-                    anchor.makeKeyAndOrderFront(nil)
-                    NSApp.activate(ignoringOtherApps: true)
-                case .toWindow:
-                    guard let window else { return }
-                    await activate(window.pid)
+                let spaces = shown.map(\.id)
+                guard attempt < Self.attempts else {
+                    logStderr("SPACE: gave up wid=\(id) shown=\(spaces)\n")
+                    return
+                }
+                if let window, !window.isCurrent() {
+                    logStderr("SPACE: cannot confirm owner of wid=\(id), skipping activation\n")
+                    return
+                }
+                logStderr("SPACE: step=\(step) wid=\(id) shown=\(spaces) attempt=\(attempt + 1)\n")
+                if step == .toDesktop {
+                    showDesktop()
+                } else if let window {
+                    // Activating an app already in front does nothing.
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid {
+                        showDesktop()
+                        try? await Task.sleep(nanoseconds: 5 * Self.pollNanoseconds)
+                        guard !Task.isCancelled, window.isCurrent() else { return }
+                    }
+                    NSRunningApplication(processIdentifier: window.pid)?.activate()
                 }
                 for _ in 0..<Self.pollsPerAttempt {
                     try? await Task.sleep(nanoseconds: Self.pollNanoseconds)
@@ -67,28 +84,6 @@ final class SpaceReveal {
                     if SkyLight.shared.shownSpaces() != shown { moved = true; break }
                 }
             }
-            if Self.step(to: window, shown: SkyLight.shared.shownSpaces()) == .none {
-                if let window { WindowFocus.focusWindow(pid: window.pid, windowId: window.windowId) }
-                return
-            }
-            logStderr("SPACE: gave up wid=\(window.map { String($0.windowId) } ?? "-") "
-                + "shown=\(SkyLight.shared.shownSpaces().map(\.id))\n")
         }
-    }
-
-    /// Activating the application already in front changes nothing, so this
-    /// one goes in front of it first.
-    private func activate(_ pid: pid_t) async {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-            anchor.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            try? await Task.sleep(nanoseconds: 5 * Self.pollNanoseconds)
-            if Task.isCancelled { return }
-        }
-        NSRunningApplication(processIdentifier: pid)?.activate()
-    }
-
-    private static func step(to window: (windowId: UInt32, pid: pid_t)?, shown: [SpaceInfo]) -> SpaceStep {
-        spaceStep(shown: shown, target: window.map { SkyLight.shared.spaceInfos(of: $0.windowId) })
     }
 }

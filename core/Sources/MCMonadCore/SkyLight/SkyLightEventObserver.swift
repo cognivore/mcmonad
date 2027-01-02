@@ -70,7 +70,7 @@ final class SkyLightEventObserver {
 
     func start(on connection: Int32, receive: @escaping (CGSWindowEvent) -> Void) {
         guard listener == nil else { return }
-        for event in CGSEventType.allCases where event != .all && connections[event] == nil {
+        for event in CGSEventType.allCases where connections[event] == nil {
             update(.install, event: event, connection: connection)
         }
         guard !connections.isEmpty else {
@@ -144,9 +144,6 @@ enum DecodedSkyLightEvent: Equatable {
         case .windowTitleChanged:
             guard let windowId = read(UInt32.self) else { return .malformed }
             return .event(.titleChanged(windowId: windowId))
-
-        case .all:
-            return .ignored
         }
     }
 }

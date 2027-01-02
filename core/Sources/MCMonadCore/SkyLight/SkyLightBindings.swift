@@ -3,6 +3,7 @@ import Foundation
 
 // MARK: - SkyLight event type enum
 
+/// Only events McMonad can consume may be registered. The wildcard is a subscription mask.
 enum CGSEventType: UInt32, CaseIterable, Sendable {
     case windowClosed = 804
     case windowMoved = 806
@@ -11,7 +12,6 @@ enum CGSEventType: UInt32, CaseIterable, Sendable {
     case spaceWindowCreated = 1325
     case spaceWindowDestroyed = 1326
     case frontmostApplicationChanged = 1508
-    case all = 0xFFFF_FFFF
 }
 
 enum NotificationChange: String { case install, remove }

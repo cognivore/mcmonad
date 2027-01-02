@@ -65,6 +65,7 @@ enum SkyLightEventChecks {
     }
 
     @Test static func unknownEventsAndTheSubscriptionMaskIgnoreMissingData() {
+        #expect(CGSEventType(rawValue: .max) == nil)
         for type: UInt32 in [0, 12345, .max] {
             #expect(DecodedSkyLightEvent.decode(type, data: nil, length: 0) == .ignored)
         }
@@ -107,7 +108,7 @@ enum SkyLightEventChecks {
         var failRemove = true
         var installs = 0
         let observer = SkyLightEventObserver { (action, event, cid) throws(RegistrationFailure) in
-            #expect(event != .all)
+            #expect(event.rawValue != UInt32.max)
             switch action {
             case .install:
                 installs += 1

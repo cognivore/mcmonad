@@ -101,6 +101,8 @@ enum WhatsUpChecks {
 
     @MainActor final class RecordingRunner: AskRunning {
         var onFinished: ((Ask.Outcome) -> Void)?
+        var onStart: ((Ask.Request) -> Void)?
+        var onCancel: (() -> Void)?
         var prompts: [String] = []
         var completions: [(Ask.Outcome) -> Void] = []
         var running = false
@@ -109,15 +111,21 @@ enum WhatsUpChecks {
             prompts.append(request.prompt)
             completions.append(onFinished!)
             running = true
+            onStart?(request)
         }
-        func cancel() { running = false }
+        func cancel() {
+            running = false
+            onCancel?()
+        }
     }
 
     /// A controllable clock; even a cancelled sleep can resume, as can an
     /// already enqueued callback in production. The cache must reject it.
     @MainActor final class SuspendedClock {
         var sleepers: [CheckedContinuation<Void, Never>] = []
+        var delays: [TimeInterval] = []
         func wait(_ seconds: TimeInterval) async throws {
+            delays.append(seconds)
             await withCheckedContinuation { sleepers.append($0) }
         }
         func resume() {
@@ -300,5 +308,270 @@ enum WhatsUpChecks {
         await settle()
         clock.resume()
         await settle()
+    }
+
+    @Test @MainActor static func checkStaleCompletionAndCooldown() async throws {
+        func snap(pid: Int32, tag: String = "w") -> OverlaySnapshot {
+            let window = OverlayWindowEntry(windowId: 7, pid: pid, appName: "Notes", title: "Draft", bundleId: nil,
+                                            workspaceTag: nil, frame: .zero, isFocused: true, isFloating: false)
+            return OverlaySnapshot(debugOverlays: false, screens: [],
+                                   hiddenWorkspaces: [.init(tag: tag, windows: [window])], ignoredWindows: [])
+        }
+        func answer(_ text: String, tag: String = "w") -> Ask.Outcome {
+            .answered(.workspaces(summaries: [.init(tag: tag, summary: text, reason: "r")], droppedUnknownTags: 0))
+        }
+        let suite = "mcmonad-stale-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        func advance(_ seconds: Int) { time.withLock { $0 = $0.advanced(by: .seconds(seconds)) } }
+        let wake = SuspendedClock()
+        let clock = SuspendedClock()
+        let runner = RecordingRunner()
+        var quiet = true
+        let cache = WhatsUpCache(text: { _ in nil }, textHash: { _ in 1 }, quiet: { quiet },
+                                 preferences: preferences, runner: runner,
+                                 now: { time.withLock { $0 } }, sleepUntil: { _ in try await wake.wait(0) },
+                                 wait: clock.wait)
+        cache.noteSnapshot(snap(pid: 10))
+        cache.setEnabled(true)
+        let burst = try #require(cache.requestIndex())
+        cache.refresh(after: burst)
+        #expect(runner.prompts.count == 1 && cache.isRefreshing)
+
+        // Recycled windowId owned by a new PID during an in-flight call must remain due and reschedule.
+        cache.noteSnapshot(snap(pid: 20))
+        try #require(runner.completions.count > 0)
+        runner.completions[0](answer("Old PID"))
+        await settle()
+        #expect(!cache.isRefreshing && cache.due() == ["w"])
+        #expect(clock.delays.last == WhatsUpCache.quietPeriod && !clock.sleepers.isEmpty)
+
+        // Duplicate completion from an earlier call cannot complete a newer call in the same burst.
+        quiet = false
+        clock.resume()
+        await settle()
+        cache.refresh(after: burst)
+        #expect(runner.prompts.count == 2 && cache.isRefreshing)
+        try #require(runner.completions.count > 0)
+        runner.completions[0](answer("Stale duplicate"))
+        #expect(cache.isRefreshing && cache.report?.rows.first?.summary?.summary == "Old PID")
+        try #require(runner.completions.count > 1)
+        runner.completions[1](answer("PID 20"))
+        #expect(!cache.isRefreshing && cache.due().isEmpty)
+        #expect(cache.report?.rows.first?.summary?.summary == "PID 20")
+
+        // Post-summary PID recycle marks the workspace structurally stale immediately.
+        cache.noteSnapshot(snap(pid: 30))
+        #expect(cache.due() == ["w"])
+
+        // Cooldown uses the monotonic clock, survives off/on, and is bypassed by forced refresh.
+        quiet = true
+        clock.delays = []
+        advance(5)
+        cache.refreshNow()
+        await settle()
+        #expect(runner.prompts.count == 2 && clock.delays == [15])
+        cache.setEnabled(false)
+        cache.setEnabled(true)
+        clock.resume()
+        await settle()
+        clock.delays = []
+        advance(5)
+        cache.refreshNow()
+        await settle()
+        #expect(runner.prompts.count == 2 && clock.delays == [10])
+        advance(10)
+        cache.refreshNow()
+        #expect(runner.prompts.count == 3 && cache.isRefreshing)
+
+        // Late completion arriving at the exact deadline (before expiry task wakes) revokes and rejects.
+        advance(3585)
+        try #require(runner.completions.count > 2)
+        runner.completions[2](answer("After expiry"))
+        #expect(!cache.isEnabled && !cache.isRefreshing && !runner.running && cache.entries.isEmpty)
+
+        // Forced refresh bypasses minGap immediately after a completed call.
+        quiet = false
+        cache.setEnabled(true)
+        let fresh = try #require(cache.requestIndex())
+        cache.refresh(after: fresh)
+        try #require(runner.completions.count > 3)
+        runner.completions[3](answer("Ready"))
+        cache.noteSnapshot(snap(pid: 40))
+        cache.refresh(after: fresh)
+        #expect(runner.prompts.count == 5 && cache.isRefreshing)
+        cache.setEnabled(false)
+        await settle()
+        wake.resume()
+        clock.resume()
+        await settle()
+    }
+
+    @Test @MainActor static func checkCallbackReentrancy() async throws {
+        func snap(pid: Int32) -> OverlaySnapshot {
+            let window = OverlayWindowEntry(windowId: 7, pid: pid, appName: "Notes", title: "Draft", bundleId: nil,
+                                            workspaceTag: nil, frame: .zero, isFocused: true, isFloating: false)
+            return OverlaySnapshot(debugOverlays: false, screens: [],
+                                   hiddenWorkspaces: [.init(tag: "w", windows: [window])], ignoredWindows: [])
+        }
+        let answer = Ask.Outcome.answered(.workspaces(summaries: [.init(tag: "w", summary: "S", reason: "R")],
+                                                      droppedUnknownTags: 0))
+        let suite = "mcmonad-reentrant-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let wake = SuspendedClock()
+        let clock = SuspendedClock()
+        let runner = RecordingRunner()
+        var quiet = false
+        var reads = 0
+        var onText: (() -> Void)?
+        var onHash: (() -> Void)?
+        var onQuiet: (() -> Void)?
+        weak var weakCache: WhatsUpCache?
+        let cache = WhatsUpCache(
+            text: { _ in reads += 1; onText?(); return "synthetic" },
+            textHash: { _ in onHash?(); return 1 },
+            quiet: { onQuiet?(); return quiet },
+            preferences: preferences, runner: runner,
+            sleepUntil: { _ in try await wake.wait(0) }, wait: clock.wait
+        )
+        weakCache = cache
+
+        // text(...) disabling monitoring aborts dispatch before runner.start.
+        cache.noteSnapshot(snap(pid: 1))
+        cache.setEnabled(true)
+        let first = try #require(cache.requestIndex())
+        onText = { weakCache?.setEnabled(false) }
+        cache.refresh(after: first)
+        onText = nil
+        #expect(runner.prompts.isEmpty && !cache.isEnabled && !cache.isRefreshing && cache.entries.isEmpty)
+
+        // text(...) cycling off/on aborts the old burst without starting a call for it.
+        cache.setEnabled(true)
+        let second = try #require(cache.requestIndex())
+        onText = { weakCache?.setEnabled(false); weakCache?.setEnabled(true) }
+        cache.refresh(after: second)
+        onText = nil
+        #expect(runner.prompts.isEmpty && cache.isEnabled && !cache.isRefreshing)
+
+        // text(...) re-entering refresh and changing window identity neither double-starts nor masks staleness.
+        let third = try #require(cache.requestIndex())
+        var repeated = false
+        onText = {
+            guard !repeated else { return }
+            repeated = true
+            weakCache?.refresh(after: third)
+            weakCache?.noteSnapshot(snap(pid: 2))
+        }
+        cache.refresh(after: third)
+        onText = nil
+        #expect(runner.prompts.count == 1 && cache.isRefreshing)
+        try #require(runner.completions.count > 0)
+        runner.completions[0](answer)
+        #expect(!cache.isRefreshing && cache.due() == ["w"])
+
+        // Synchronous completion inside runner.start emits one update, not two.
+        var updates = 0
+        cache.onUpdated = { updates += 1 }
+        runner.onStart = { _ in runner.completions.last?(answer) }
+        cache.refresh(after: third)
+        runner.onStart = nil
+        #expect(updates == 1 && !cache.isRefreshing && cache.due().isEmpty)
+
+        // Reentrant forced refresh inside onUpdated cancels any queued follow-up instead of racing it.
+        quiet = true
+        cache.onUpdated = {
+            guard weakCache?.isRefreshing == false, weakCache?.due() == ["w"] else { return }
+            weakCache?.refresh(after: third)
+        }
+        cache.noteSnapshot(snap(pid: 21))
+        cache.refresh(after: third)
+        cache.noteSnapshot(snap(pid: 22))
+        runner.completions.last?(answer)
+        cache.onUpdated = nil
+        quiet = false
+        await settle()
+        #expect(runner.prompts.count == 4 && cache.isRefreshing && clock.sleepers.isEmpty)
+        runner.completions.last?(answer)
+        #expect(!cache.isRefreshing && cache.due().isEmpty)
+
+        // runner.cancel() re-enabling monitoring during stop() must not have its state wiped afterwards.
+        cache.noteSnapshot(snap(pid: 3))
+        cache.refresh(after: third)
+        var reenabled = false
+        runner.onCancel = {
+            guard !reenabled else { return }
+            reenabled = true
+            weakCache?.setEnabled(true)
+        }
+        cache.setEnabled(false)
+        runner.onCancel = nil
+        #expect(cache.isEnabled && cache.order == ["w"] && cache.entries["w"] != nil)
+
+        // textHash disabling monitoring must not resurrect cleared entries.
+        var hashes = 0
+        onHash = { hashes += 1; weakCache?.setEnabled(false) }
+        let windows = [4, 5].map { id in
+            OverlayWindowEntry(windowId: UInt32(id), pid: 42, appName: "Notes", title: "", bundleId: nil,
+                               workspaceTag: nil, frame: .zero, isFocused: false, isFloating: false)
+        }
+        cache.noteSnapshot(.init(debugOverlays: false, screens: [],
+                                 hiddenWorkspaces: [.init(tag: "w", windows: windows)], ignoredWindows: []))
+        #expect(hashes == 1)
+        onHash = nil
+        #expect(!cache.isEnabled && cache.entries.isEmpty && cache.order.isEmpty)
+
+        // A refresh started inside the idle check owns the slot.
+        // Do not schedule work behind its back.
+        cache.setEnabled(true)
+        let active = try #require(cache.requestIndex())
+        quiet = true
+        onQuiet = { weakCache?.refresh(after: active) }
+        cache.noteTextChanged()
+        onQuiet = nil
+        await settle()
+        #expect(cache.isRefreshing && clock.sleepers.isEmpty)
+        quiet = false
+        cache.setEnabled(false)
+        clock.resume()
+        await settle()
+
+        // quiet() disabling monitoring must not schedule a pending task or read text.
+        cache.setEnabled(true)
+        quiet = true
+        let priorReads = reads
+        onQuiet = { weakCache?.setEnabled(false) }
+        cache.noteTextChanged()
+        onQuiet = nil
+        await settle()
+        #expect(!cache.isEnabled && clock.sleepers.isEmpty && reads == priorReads)
+        cache.setEnabled(false)
+        await settle()
+        wake.resume()
+        clock.resume()
+        await settle()
+
+        // Deallocating an active cache revokes its burst and cancels both expiry and pending refresh tasks.
+        let scopedRunner = RecordingRunner()
+        let scopedWake = SuspendedClock()
+        let scopedClock = SuspendedClock()
+        var droppedToken: MonitoringBurst?
+        do {
+            let temporary = WhatsUpCache(text: { _ in nil }, textHash: { _ in 1 }, quiet: { true },
+                                         preferences: preferences, runner: scopedRunner,
+                                         sleepUntil: { _ in try await scopedWake.wait(0) },
+                                         wait: scopedClock.wait)
+            temporary.noteSnapshot(snap(pid: 5))
+            temporary.setEnabled(true)
+            droppedToken = temporary.requestIndex()
+            await settle()
+            #expect(droppedToken?.permitsSend == true && !scopedWake.sleepers.isEmpty && !scopedClock.sleepers.isEmpty)
+        }
+        #expect(droppedToken?.permitsSend == false)
+        scopedWake.resume()
+        scopedClock.resume()
+        await settle()
+        #expect(scopedRunner.prompts.isEmpty)
     }
 }

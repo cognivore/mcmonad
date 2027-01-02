@@ -55,13 +55,18 @@ package final class MonitoringBurst: Sendable, Equatable {
 @MainActor
 package final class WhatsUpCache {
     struct Fingerprint: Equatable {
-        /// Window ids and their apps.
+        /// Window ids, their owning processes and their apps.
         let structure: Int
         /// Titles and recognised text.
         let text: Int
+
+        func change(from earlier: Self) -> Staleness {
+            if structure != earlier.structure { return .structureChanged }
+            return text == earlier.text ? .fresh : .textChanged
+        }
     }
 
-    enum Staleness: Equatable {
+    enum Staleness: Comparable {
         case fresh
         case textChanged
         case structureChanged
@@ -71,7 +76,7 @@ package final class WhatsUpCache {
         var summary: WhatsUp.Summary?
         var summarisedAt: Date?
         var fingerprint: Fingerprint
-        var staleness: Staleness
+        var staleness: Staleness = .structureChanged
     }
 
     package struct Row: Equatable {
@@ -110,14 +115,13 @@ package final class WhatsUpCache {
     private let quiet: () -> Bool
     private let runner: any AskRunning
     private let wait: (TimeInterval) async throws -> Void
-    private var inFlight: [String: Fingerprint] = [:]
-    private var activeCall: UUID?
+    private var call: (id: UUID, asked: [String: Fingerprint])?
     private var pendingRefresh: Task<Void, Never>?
-    private var lastCallEnded = Date.distantPast
+    private var lastCallEnded: MonitoringBurst.Instant?
 
     /// Fires whenever rows may have changed (a call started or landed).
     package var onUpdated: (() -> Void)?
-    var isRefreshing: Bool { !inFlight.isEmpty }
+    var isRefreshing: Bool { call != nil }
 
     package convenience init(
         text: @escaping (UInt32) -> String?,
@@ -148,6 +152,7 @@ package final class WhatsUpCache {
     }
 
     deinit {
+        pendingRefresh?.cancel()
         expiry?.cancel()
         burst?.revoke()
     }
@@ -155,7 +160,7 @@ package final class WhatsUpCache {
     /// Only the confirmation in the menu can start a burst.
     package func setEnabled(_ enabled: Bool) {
         guard enabled else { stop(); return }
-        guard !isEnabled else { return }
+        guard !isEnabled, burst == nil else { return }
         let current = MonitoringBurst(now: now)
         burst = current
         expiry = Task { @MainActor [weak self, sleepUntil] in
@@ -165,9 +170,8 @@ package final class WhatsUpCache {
             }
             if self?.burst === current { self?.stop() }
         }
-        refingerprint()
-        scheduleBackgroundRefresh()
-        onUpdated?()
+        noteTextChanged()
+        if burst === current { onUpdated?() }
     }
 
     /// Once per typed or spoken request, before any asynchronous screen pass.
@@ -186,27 +190,18 @@ package final class WhatsUpCache {
         expiry = nil
         pendingRefresh?.cancel()
         pendingRefresh = nil
-        activeCall = nil
-        runner.cancel()
-        inFlight = [:]
+        call = nil
         entries = [:]
         order = []
-        onUpdated?()
+        runner.cancel()
+        if self.burst == nil { onUpdated?() }
     }
 
     // MARK: - Told by the window manager
 
     package func noteSnapshot(_ snap: OverlaySnapshot) {
         snapshot = snap
-        guard isEnabled else { return }
-        refingerprint()
-        scheduleBackgroundRefresh()
-    }
-
-    package func noteTextChanged() {
-        guard isEnabled else { return }
-        refingerprint()
-        scheduleBackgroundRefresh()
+        noteTextChanged()
     }
 
     /// An idle pass observes the normal call gap and keyboard activity.
@@ -229,39 +224,35 @@ package final class WhatsUpCache {
 
     package var report: Report? {
         guard let minutes = remainingMinutes else { return nil }
-        let rows = order.map { Row(tag: $0, summary: entries[$0]?.summary, refreshing: inFlight[$0] != nil) }
+        let rows = order.map { Row(tag: $0, summary: entries[$0]?.summary, refreshing: call?.asked[$0] != nil) }
         return Report(minutes: minutes, summariesAsOf: entries.values.compactMap(\.summarisedAt).max(),
                       rows: rows, isRefreshing: isRefreshing)
     }
 
     // MARK: - Fingerprints
 
-    private func refingerprint() {
-        guard let snap = snapshot else { return }
+    package func noteTextChanged() {
+        guard isEnabled, let burst, let snap = snapshot else { return }
         let present = snap.occupied
-        order = present.map(\.tag)
         var next: [String: Entry] = [:]
         for (tag, _, windows) in present {
-            let fp = Self.fingerprint(windows, textHash: textHash)
-            if var e = entries[tag] {
-                if e.fingerprint.structure != fp.structure {
-                    e.staleness = .structureChanged
-                } else if e.fingerprint.text != fp.text, e.staleness == .fresh {
-                    e.staleness = .textChanged
-                }
-                e.fingerprint = fp
-                next[tag] = e
-            } else {
-                next[tag] = Entry(summary: nil, summarisedAt: nil, fingerprint: fp, staleness: .structureChanged)
-            }
+            let fp = Self.fingerprint(windows) { id in burst.permitsSend ? textHash(id) : nil }
+            var entry = entries[tag] ?? Entry(fingerprint: fp)
+            entry.staleness = max(entry.staleness, fp.change(from: entry.fingerprint))
+            entry.fingerprint = fp
+            next[tag] = entry
         }
+        guard self.burst === burst, isEnabled else { return }
+        order = present.map(\.tag)
         entries = next
+        schedule()
     }
 
     static func fingerprint(_ windows: [OverlayWindowEntry], textHash: (UInt32) -> Int?) -> Fingerprint {
         var s = Hasher(), t = Hasher()
-        for w in windows.sorted(by: { $0.windowId < $1.windowId }) {
+        for w in windows.sorted(by: { ($0.windowId, $0.pid) < ($1.windowId, $1.pid) }) {
             s.combine(w.windowId)
+            s.combine(w.pid)
             s.combine(w.appName)
             t.combine(w.windowId)
             t.combine(w.title)
@@ -275,7 +266,7 @@ package final class WhatsUpCache {
     func due(at now: Date = Date()) -> Set<String> {
         guard isEnabled else { return [] }
         return Set(entries.compactMap { tag, e in
-            guard inFlight[tag] == nil else { return nil }
+            guard call?.asked[tag] == nil else { return nil }
             switch e.staleness {
             case .fresh: return nil
             case .structureChanged: return tag
@@ -288,60 +279,60 @@ package final class WhatsUpCache {
 
     // MARK: - Calls
 
-    /// Trailing debounce: the last event in a burst wins. Only while the
-    /// user is away: at the keyboard they get the cache and its date.
-    private func scheduleBackgroundRefresh() {
-        guard isEnabled, quiet() else { return }
-        schedule(after: Self.quietPeriod)
+    // The idle check can itself start a call or revoke consent.
+    private func available(force: Bool = false) -> MonitoringBurst? {
+        guard let burst, !isRefreshing, force || quiet(),
+              self.burst === burst, !isRefreshing, isEnabled else { return nil }
+        return burst
     }
 
-    private func schedule(after delay: TimeInterval) {
+    /// The last idle event wins. At the keyboard we show the cache and its date.
+    private func schedule(after delay: TimeInterval = WhatsUpCache.quietPeriod) {
+        guard let burst = available() else { return }
         pendingRefresh?.cancel()
         let wait = self.wait
         pendingRefresh = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             do { try await wait(delay) } catch { return }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.burst === burst else { return }
             self.pendingRefresh = nil
             self.refreshDue()
         }
     }
 
     private func refreshDue(force: Bool = false) {
-        guard isEnabled, let burst, force || quiet(), !isRefreshing, let snap = snapshot else { return }
+        guard let burst = available(force: force), let snap = snapshot else { return }
         let tags = due()
         guard !tags.isEmpty else { return }
-        let wait = Self.minGap - Date().timeIntervalSince(lastCallEnded)
-        if wait > 0, !force {
-            schedule(after: wait)
-            return
+        if !force, let lastCallEnded {
+            let left = Self.minGap - lastCallEnded.duration(to: now()) / .seconds(1)
+            if left > 0 { return schedule(after: left) }
         }
         pendingRefresh?.cancel()
         pendingRefresh = nil
-        let manifold = Ask.manifold(question: WhatsUp.question, snapshot: snap, text: text, only: tags,
-                                    budget: Self.textBudget, perWindow: Self.textPerWindow)
-        guard self.burst === burst, isEnabled else { return }
-        for tag in tags { inFlight[tag] = entries[tag]?.fingerprint }
-        let call = UUID()
-        activeCall = call
-        runner.onFinished = { [weak self] outcome in
-            guard let self, self.isEnabled, self.activeCall == call else { return }
-            self.activeCall = nil
-            self.finished(outcome)
-        }
+
+        // Reserve the batch before reading text. An update from a reader
+        // belongs to the next batch, even if it arrives on this stack.
+        let id = UUID()
+        call = (id, entries.filter { tags.contains($0.key) }.mapValues(\.fingerprint))
+        let manifold = Ask.manifold(question: WhatsUp.question, snapshot: snap, text: { window in
+            call?.id == id && burst.permitsSend ? text(window) : nil
+        }, only: tags, budget: Self.textBudget, perWindow: Self.textPerWindow)
+        guard call?.id == id, isEnabled else { return }
+        runner.onFinished = { [weak self] in self?.finished($0, id: id) }
         runner.start(WhatsUp.request(for: manifold, during: burst))
-        onUpdated?()
+        if call?.id == id { onUpdated?() }
     }
 
-    private func finished(_ outcome: Ask.Outcome) {
-        lastCallEnded = Date()
-        let asked = inFlight
-        inFlight = [:]
+    private func finished(_ outcome: Ask.Outcome, id: UUID) {
+        guard let call, call.id == id, isEnabled else { return }
+        self.call = nil
+        lastCallEnded = now()
         if case .answered(.workspaces(let summaries, _)) = outcome {
-            apply(summaries, asked: asked)
+            apply(summaries, asked: call.asked)
         }
-        // On any failure the entries stay stale; the next report retries.
         onUpdated?()
-        if !due().isEmpty { scheduleBackgroundRefresh() }
+        if !due().isEmpty { schedule() }
     }
 
     /// Fold an answer in. Every asked workspace counts as answered — one the
@@ -358,13 +349,7 @@ package final class WhatsUpCache {
             guard var e = entries[tag] else { continue }
             if let s = byTag[tag] { e.summary = s }
             e.summarisedAt = now
-            if e.fingerprint == fp {
-                e.staleness = .fresh
-            } else if e.fingerprint.structure != fp.structure {
-                e.staleness = .structureChanged
-            } else {
-                e.staleness = .textChanged
-            }
+            e.staleness = e.fingerprint.change(from: fp)
             entries[tag] = e
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::Mutex;
 
@@ -399,6 +400,26 @@ fn production_bundles_and_real_compiler() {
         assert!(!marker.exists());
         assert_eq!(ids()[2], before[2]);
         verify(&apps, sign(b'b')).unwrap();
+    });
+}
+
+#[test]
+fn local_signing_checks_the_compiler_tree_before_running_codesign() {
+    isolated(|dir| {
+        let contents = dir.join(APP).join("Contents");
+        fs::create_dir_all(contents.join("Frameworks")).unwrap();
+        fs::create_dir(dir.join(CORE)).unwrap();
+        let tools = contents.join("GHC/bin");
+        fs::create_dir_all(&tools).unwrap();
+        let outside = dir.join("other");
+        fs::write(&outside, b"not part of either app").unwrap();
+        symlink(&outside, tools.join("alias")).unwrap();
+        assert!(matches!(
+            sign(dir, "-"),
+            Err(Failure::Io("inspect the staged native code", err))
+                if err.kind() == io::ErrorKind::Other && err.to_string().contains("outside")
+        ));
+        assert_eq!(fs::read(outside).unwrap(), b"not part of either app");
     });
 }
 

@@ -110,11 +110,10 @@ fn native_tools_are_found_once_and_aliases_cannot_redirect_signing() {
         fs::copy(env::current_exe().unwrap(), &tool).unwrap();
         symlink("ghc-9", bin.join("ghc")).unwrap();
         fs::write(bin.join("script"), "#!/usr/bin/env node").unwrap();
-        let mut code = Vec::new();
-        collect(&root, &root, &mut code).unwrap();
+        let code = signing::nested(&[&root]).unwrap();
         assert_eq!(code, vec![tool]);
         symlink("/usr/bin/true", bin.join("external")).unwrap();
-        assert!(collect(&root, &root, &mut code).is_err());
+        assert!(signing::nested(&[&root]).is_err());
     });
 }
 

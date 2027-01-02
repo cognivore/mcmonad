@@ -13,7 +13,6 @@ use build_id::BuildId;
 use signing::{codesign, Step, CODESIGN};
 use std::env;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -147,17 +146,11 @@ impl<'a> Signing<'a> {
 }
 
 fn verify_signatures(dir: &Path, signing: Signing) -> Result {
-    let required = signing.requirement().map(|value| format!("-R={value}"));
-    for name in APPS {
-        codesign(
-            "verify the application, selected signing identity and nested code signatures",
-            Command::new(CODESIGN)
-                .args(["--verify", "--deep", "--strict"])
-                .args(&required)
-                .arg(dir.join(name)),
-        )?;
-    }
-    Ok(())
+    signing::verify(
+        &APPS.map(|name| dir.join(name)),
+        signing.requirement().as_deref(),
+        "verify the application, selected signing identity and nested code signatures",
+    )
 }
 
 fn verify(dir: &Path, signing: Signing) -> Result {
@@ -172,7 +165,8 @@ fn sign(dir: &Path, identity: &str) -> Result {
     let app = dir.join(APP);
     let core = dir.join(CORE);
     let contents = app.join("Contents");
-    let seal = |path: &Path, entitlements: Option<&Path>| {
+    let nested = signing::nested(&[&app, &core]).step("inspect the staged native code")?;
+    let seal = |paths: &[PathBuf], entitlements: Option<&Path>| {
         let mut cmd = Command::new(CODESIGN);
         cmd.args(["--force", "--sign"]).arg(identity);
         if let Some(entitlements) = entitlements {
@@ -180,40 +174,19 @@ fn sign(dir: &Path, identity: &str) -> Result {
         }
         codesign(
             "sign the staged McMonad code with the selected keychain identity",
-            cmd.arg(path),
+            cmd.args(paths),
         )
         .map(drop)
     };
-    for entry in fs::read_dir(contents.join("Frameworks")).step("find the runtime libraries")? {
-        let path = entry.step("inspect a runtime library")?.path();
-        if path.extension().is_some_and(|ext| ext == "dylib") {
-            seal(&path, None)?;
-        }
-    }
-    for name in ["mcmonad", "mcmonadctl", "mcmonad-ghc"] {
-        let executable = contents.join("MacOS").join(name);
-        if executable
-            .try_exists()
-            .step("find an embedded executable")?
-        {
-            seal(&executable, None)?;
-        }
-    }
-    let helpers = core.join("Contents/Helpers");
-    if helpers.try_exists().step("look for desktop helpers")? {
-        for name in ["awake", "awake-guard", "later", "MCMonadLinks.app"] {
-            let helper = helpers.join(name);
-            if helper.try_exists().step("find a desktop helper")? {
-                seal(&helper, None)?;
-            }
-        }
+    for chunk in nested.chunks(64) {
+        seal(chunk, None)?;
     }
     let entitlements = contents.join("Resources/mcmonad-core.entitlements");
     let permissions = entitlements
         .try_exists()
         .step("find the daemon entitlements")?;
-    seal(&core, permissions.then_some(entitlements.as_path()))?;
-    seal(&app, None)
+    seal(&[core], permissions.then_some(entitlements.as_path()))?;
+    seal(&[app], None)
 }
 
 fn prepare(source: &Path, stage: &Path, signing: Signing) -> Result {

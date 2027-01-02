@@ -12,8 +12,8 @@ use build_id::BuildId;
 use signing::{codesign, Step, CODESIGN};
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
@@ -125,14 +125,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Job> {
 }
 
 fn verify(paths: &[PathBuf], requirement: &str, step: &'static str) -> Result {
-    codesign(
-        step,
-        Command::new(CODESIGN)
-            .args(["--verify", "--strict", "--deep", "--all-architectures"])
-            .arg(format!("-R={requirement}"))
-            .args(paths),
-    )
-    .map(drop)
+    signing::verify(paths, Some(requirement), step)
 }
 
 fn previous_requirement(path: &Path, core: &Path) -> Result<String> {
@@ -160,55 +153,6 @@ fn previous_requirement(path: &Path, core: &Path) -> Result<String> {
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .ok_or_else(invalid)
-}
-
-// GHC's bin and topdir trees contain native code outside the standard
-// bundle locations. Exclude static objects, archives, scripts and aliases.
-fn image(path: &Path) -> io::Result<bool> {
-    let mut header = [0u8; 16];
-    match File::open(path)?.read_exact(&mut header) {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-        result => result?,
-    }
-    let kind = [header[12], header[13], header[14], header[15]];
-    Ok(match header[..4] {
-        [0xce | 0xcf, 0xfa, 0xed, 0xfe] => matches!(u32::from_le_bytes(kind), 2 | 6 | 8),
-        [0xfe, 0xed, 0xfa, 0xce | 0xcf] => matches!(u32::from_be_bytes(kind), 2 | 6 | 8),
-        [0xca, 0xfe, 0xba, 0xbe | 0xbf] => true,
-        _ => false,
-    })
-}
-
-fn collect(root: &Path, dir: &Path, nested: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            if !path.canonicalize()?.starts_with(root) {
-                return Err(io::Error::other(
-                    "A code alias points outside the staged application.",
-                ));
-            }
-        } else if kind.is_dir() {
-            collect(root, &path, nested)?;
-            if path.extension().is_some_and(|s| s == "app") {
-                nested.push(path);
-            }
-        } else if kind.is_file()
-            && ![
-                "MCMonad.app/Contents/MacOS/mcmonad-launcher",
-                "MCMonadCore.app/Contents/MacOS/mcmonad-core",
-                "MCMonadLinks.app/Contents/MacOS/mcmonad-links",
-            ]
-            .iter()
-            .any(|p| path.ends_with(p))
-            && image(&path)?
-        {
-            nested.push(path);
-        }
-    }
-    Ok(())
 }
 
 impl Signer {
@@ -258,7 +202,6 @@ fn release(job: Job) -> Result<BuildId> {
             return Err(Failure::Invalid("The package root must contain only MCMonad.app and MCMonadCore.app. Stage both in an empty directory."));
         }
     }
-    let mut nested = Vec::new();
     for (bundle, id) in [(&app, APP), (&core, CORE)] {
         if bundle.is_symlink() {
             return Err(Failure::Invalid("The staged applications must be real directories. Copy both bundles into a private directory."));
@@ -268,8 +211,8 @@ fn release(job: Job) -> Result<BuildId> {
             id,
             "verify the original app signature and identifier",
         )?;
-        collect(bundle, bundle, &mut nested).step("inspect the staged native code")?;
     }
+    let nested = signing::nested(&[&app, &core]).step("inspect the staged native code")?;
     let pair = || {
         BuildId::pair(&app.join("Contents"), &core.join("Contents"))
             .step("match the signed build identifiers")?

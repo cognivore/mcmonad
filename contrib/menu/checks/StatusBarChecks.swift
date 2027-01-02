@@ -36,6 +36,36 @@ enum StatusBarChecks {
         func search() { actions.append(.searchWindows) }
     }
 
+    @Test static func screenIconChangesOnlyWhenItsLabelsChange() throws {
+        func display(_ x: Int, _ tag: String, _ active: Bool) throws -> OverlayScreenEntry {
+            let raw = #"""
+            {"screenId":0,"workspaceTag":"\#(tag)","isActive":\#(active),"frame":{"x":\#(x),"y":0,"w":12,"h":10},"windows":[]}
+            """#
+            return try JSONDecoder().decode(OverlayScreenEntry.self, from: Data(raw.utf8))
+        }
+        let source = Menu()
+        let bar = StatusBarController(desktop: source, searchWindows: source.search)
+        let a = try display(-1, "1", true)
+        let b = try display(1, "作業", false)
+        let initial = try #require(bar.changedIcon([a, b]))
+        #expect(initial.isTemplate && initial.size.height == 18)
+        #expect(bar.changedIcon([b, a]) == nil)
+        let moved = try display(2, "1", true)
+        #expect(bar.changedIcon([moved, b]) != nil)
+        let focused = try display(1, "作業", true)
+        #expect(bar.changedIcon([moved, focused]) != nil)
+        let renamed = try display(1, "2", true)
+        let base = try #require(bar.changedIcon([moved, renamed]))
+        bar.updateWorkspace("1 †")
+        let withMode = try #require(bar.changedIcon([moved, renamed]))
+        #expect(withMode.size.width > base.size.width)
+        #expect(bar.changedIcon([moved, renamed]) == nil)
+        bar.updateWorkspace("1")
+        #expect(bar.changedIcon([moved, renamed])?.size == base.size)
+        #expect(bar.changedIcon([]) != nil)
+        #expect(bar.changedIcon([moved, renamed]) != nil)
+    }
+
     @Test static func windowLabelsPreserveFlagsAndWholeCharacters() throws {
         let title = String(repeating: "👩🏽‍💻", count: 80)
         let wire = #"""

@@ -56,13 +56,9 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
     package func refreshIcon() {
         guard let button = statusBar.button else { return }
         let screens = desktop.snapshot?.screens ?? []
-        guard !screens.isEmpty else {
-            button.image = Self.fallbackIcon()
-            button.title = modeMarker ?? ""
-            return
-        }
-        button.image = Self.makeScreenTagsIcon(screens: screens, modeMarker: modeMarker)
-        button.title = ""
+        guard let image = changedIcon(screens) else { return }
+        button.image = image
+        button.title = screens.isEmpty ? (modeMarker ?? "") : ""
     }
 
     /// The old static icon, used only before Haskell's first snapshot
@@ -83,59 +79,50 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         return blank
     }
 
-    /// One pill/tag per screen, left-to-right by physical position
-    /// (`frame.origin.x`), sized to the menu bar's ~18-22pt height and
-    /// widened dynamically to fit however many screens are attached.
-    ///
-    /// Template images are alpha-only masks — AppKit tints them per the
-    /// current light/dark menu bar, ignoring any RGB we draw. So the
-    /// active screen's highlight can't be a color: instead its pill is
-    /// filled opaque and its tag text is cut out of that fill with
-    /// `.destinationOut` (erasing alpha where the glyphs are), which
-    /// reads as light-text-on-a-solid-pill once tinted either way.
-    /// Inactive screens are just plain opaque text, no pill.
-    private static func makeScreenTagsIcon(screens: [OverlayScreenEntry], modeMarker: String?) -> NSImage {
-        let height: CGFloat = 18
-        let vPad: CGFloat = 1.5
-        let hPad: CGFloat = 4
+    /// One label per display, ordered left to right, then the optional mode marker.
+    /// Changes to window frames and titles leave the template untouched.
+    private var displayed: [(text: String, active: Bool)] = []
+
+    func changedIcon(_ screens: [OverlayScreenEntry]) -> NSImage? {
+        guard !screens.isEmpty else {
+            displayed = []
+            return Self.fallbackIcon()
+        }
+        var labels = screens.sorted { $0.frame.origin.x < $1.frame.origin.x }
+            .map { (text: $0.workspaceTag, active: $0.isActive) }
+        if let modeMarker { labels.append((modeMarker, false)) }
+        guard !displayed.elementsEqual(labels, by: ==) else { return nil }
+        displayed = labels
+
         let gap: CGFloat = 4
-        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-        let textAttrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: NSColor.black
+        let inset: CGFloat = 4
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.black
         ]
-
-        let ordered = screens.sorted { $0.frame.origin.x < $1.frame.origin.x }
-        var tags: [(text: NSAttributedString, size: NSSize, isActive: Bool)] = ordered.map { s in
-            let str = NSAttributedString(string: s.workspaceTag, attributes: textAttrs)
-            return (str, str.size(), s.isActive)
+        var x: CGFloat = 0
+        let tags = labels.map { title, active in
+            let text = NSAttributedString(string: title, attributes: attributes)
+            let size = text.size()
+            let pill = NSRect(x: x, y: 1.5, width: size.width + 2 * inset, height: 15)
+            let origin = NSPoint(x: pill.midX - size.width / 2, y: pill.midY - size.height / 2)
+            x += pill.width + gap
+            return (text, origin, pill: pill, active)
         }
-        if let modeMarker {
-            let str = NSAttributedString(string: modeMarker, attributes: textAttrs)
-            tags.append((str, str.size(), false))
-        }
-        let pillWidths = tags.map { $0.size.width + hPad * 2 }
-        let totalWidth = pillWidths.reduce(0, +) + gap * CGFloat(max(0, tags.count - 1))
-        let size = NSSize(width: max(totalWidth, 1), height: height)
 
-        let image = NSImage(size: size, flipped: false) { _ in
+        // AppKit tints a template's alpha mask. Punch active text out of
+        // the pill so it stays legible in either appearance.
+        let width = tags.reduce(0) { $0 + $1.pill.width } + gap * CGFloat(tags.count - 1)
+        let image = NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            var x: CGFloat = 0
-            for (tag, width) in zip(tags, pillWidths) {
-                let pillRect = NSRect(x: x, y: vPad, width: width, height: height - vPad * 2)
-                let textOrigin = NSPoint(
-                    x: pillRect.midX - tag.size.width / 2,
-                    y: pillRect.midY - tag.size.height / 2
-                )
-                if tag.isActive {
-                    NSBezierPath(roundedRect: pillRect, xRadius: 3, yRadius: 3).fill()
-                    ctx.saveGState()
+            for (text, origin, pill, active) in tags {
+                ctx.saveGState()
+                if active {
+                    NSBezierPath(roundedRect: pill, xRadius: 3, yRadius: 3).fill()
                     ctx.setBlendMode(.destinationOut)
-                    tag.text.draw(at: textOrigin)
-                    ctx.restoreGState()
-                } else {
-                    tag.text.draw(at: textOrigin)
                 }
-                x += width + gap
+                text.draw(at: origin)
+                ctx.restoreGState()
             }
             return true
         }
@@ -143,9 +130,6 @@ package final class StatusBarController: NSObject, NSMenuDelegate {
         return image
     }
 
-    /// The marker the brain appends to its workspace indicator while a
-    /// non-default input mode (resize mode and the like) is active, drawn
-    /// after the per-screen tags. Nil in the default mode.
     private var modeMarker: String?
 
     /// Haskell's `SetWorkspaceIndicator`: the current workspace's tag,

@@ -3,10 +3,13 @@
 //! applications. Discard it on any error. This never installs or publishes.
 #[path = "../build_id.rs"]
 pub mod build_id;
+#[path = "../signing.rs"]
+mod signing;
 #[cfg(test)]
 mod tests;
 
 use build_id::BuildId;
+use signing::{codesign, Step, CODESIGN};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -20,7 +23,6 @@ const DEVELOPMENT: &str =
     r#"anchor apple generic and certificate leaf[subject.CN] = "Apple Development:"*"#;
 const APP: &str = r#"identifier "com.mcmonad.app""#;
 const CORE: &str = r#"identifier "com.mcmonad.core""#;
-const CODESIGN: &str = "/usr/bin/codesign";
 
 #[derive(Debug)]
 enum Failure {
@@ -122,55 +124,19 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Job> {
     })
 }
 
-// A failed keychain lookup can echo its arguments. Keep the status and the
-// reason, without publishing a certificate subject, fingerprint or path.
-fn reason(stderr: &[u8]) -> &'static str {
-    let text = String::from_utf8_lossy(stderr);
-    [
-        "no identity found",
-        "ambiguous",
-        "User interaction is not allowed",
-        "errSecInternalComponent",
-        "unable to build chain to self-signed root",
-        "The timestamp service is not available",
-        "code failed to satisfy specified code requirement(s)",
-        "a sealed resource is missing or invalid",
-        "code object is not signed at all",
-        "invalid signature",
-        "Permission denied",
-    ]
-    .into_iter()
-    .find(|msg| text.contains(msg))
-    .unwrap_or("No recognized diagnostic. Check the selected identity and the staged code.")
-}
-
-fn run(step: &'static str, cmd: &mut Command) -> Result<Vec<u8>> {
-    let output = cmd.output().map_err(|e| Failure::Io(step, e))?;
-    if !output.status.success() {
-        return Err(Failure::Rejected(
-            step,
-            output.status,
-            reason(&output.stderr),
-        ));
-    }
-    Ok(output.stdout)
-}
-
 fn verify(paths: &[PathBuf], requirement: &str, step: &'static str) -> Result {
-    run(
+    codesign(
         step,
         Command::new(CODESIGN)
             .args(["--verify", "--strict", "--deep", "--all-architectures"])
             .arg(format!("-R={requirement}"))
             .args(paths),
-    )?;
-    Ok(())
+    )
+    .map(drop)
 }
 
 fn previous_requirement(path: &Path, core: &Path) -> Result<String> {
-    let old = path
-        .canonicalize()
-        .map_err(|e| Failure::Io("locate the previous core", e))?;
+    let old = path.canonicalize().step("locate the previous core")?;
     if old == core {
         return Err(Failure::Invalid(
             "The previous core must be a separate copy of the earlier release.",
@@ -181,7 +147,7 @@ fn previous_requirement(path: &Path, core: &Path) -> Result<String> {
         CORE,
         "verify the previous core and its bundle identity",
     )?;
-    let text = run(
+    let text = codesign(
         "read the earlier designated requirement",
         Command::new(CODESIGN).arg("-dr-").arg(old),
     )?;
@@ -260,11 +226,11 @@ impl Signer {
     }
 
     fn sign(&self, paths: &[PathBuf], core: bool) -> Result {
-        run(
+        codesign(
             "sign the staged code with the selected identity",
             self.command(core).args(paths),
-        )?;
-        Ok(())
+        )
+        .map(drop)
     }
 }
 
@@ -272,7 +238,7 @@ fn release(job: Job) -> Result<BuildId> {
     let stage = job
         .stage
         .canonicalize()
-        .map_err(|e| Failure::Io("locate the staged applications", e))?;
+        .step("locate the staged applications")?;
     if stage == Path::new("/Applications")
         || stage.starts_with("/nix/store")
         || env::var_os("HOME").is_some_and(|home| stage == PathBuf::from(home).join("Applications"))
@@ -285,11 +251,9 @@ fn release(job: Job) -> Result<BuildId> {
     let core = stage.join("MCMonadCore.app");
     // pkgbuild includes everything under this root. Never sign a pair in
     // an Applications folder that would also package unrelated files.
-    let entries = fs::read_dir(&stage).map_err(|e| Failure::Io("inspect the package root", e))?;
+    let entries = fs::read_dir(&stage).step("inspect the package root")?;
     for entry in entries {
-        let path = entry
-            .map_err(|e| Failure::Io("read a package entry", e))?
-            .path();
+        let path = entry.step("read a package entry")?.path();
         if path != app && path != core {
             return Err(Failure::Invalid("The package root must contain only MCMonad.app and MCMonadCore.app. Stage both in an empty directory."));
         }
@@ -304,12 +268,11 @@ fn release(job: Job) -> Result<BuildId> {
             id,
             "verify the original app signature and identifier",
         )?;
-        collect(bundle, bundle, &mut nested)
-            .map_err(|e| Failure::Io("inspect the staged native code", e))?;
+        collect(bundle, bundle, &mut nested).step("inspect the staged native code")?;
     }
     let pair = || {
         BuildId::pair(&app.join("Contents"), &core.join("Contents"))
-            .map_err(|e| Failure::Io("match the signed build identifiers", e))?
+            .step("match the signed build identifiers")?
             .ok_or(Failure::Invalid(
                 "Both apps need a sealed build identifier. Rebuild them together.",
             ))
@@ -321,7 +284,7 @@ fn release(job: Job) -> Result<BuildId> {
         .map(|path| previous_requirement(path, &core))
         .transpose()?;
     let permissions = || {
-        run(
+        codesign(
             "read the core's signed entitlements",
             Command::new(CODESIGN)
                 .args(["-d", "--entitlements", "-", "--xml"])

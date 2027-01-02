@@ -1,8 +1,6 @@
 use super::*;
 use std::os::unix::fs::symlink;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use std::sync::Mutex;
 
 fn install(
     dir: &Path,
@@ -56,10 +54,18 @@ fn signing_selection_cannot_inject_a_requirement() {
 }
 
 fn isolated(body: impl FnOnce(&Path)) {
+    // A concurrent fork can inherit another case's activation lock until
+    // exec. Keep subprocesses inside their own case. Contention within
+    // each case must still fail immediately.
+    static CASE: Mutex<usize> = Mutex::new(0);
+    let mut next = CASE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *next += 1;
     let root = env::temp_dir().join(format!(
         "mcmonad installation {}-{}",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        *next
     ));
     fs::create_dir(&root).unwrap();
     body(&root);
@@ -297,10 +303,9 @@ fn production_bundles_and_real_compiler() {
     };
     let source = input("MCMONAD_TEST_DESKTOP");
     let minimal = input("MCMONAD_TEST_MINIMAL");
-    verify(&source, Signing::Original).unwrap();
-    verify(&minimal, Signing::Original).unwrap();
-
     isolated(|home| {
+        verify(&source, Signing::Original).unwrap();
+        verify(&minimal, Signing::Original).unwrap();
         let apps = home.join("Applications");
         let config = home.join(".config/mcmonad");
         fs::create_dir_all(&config).unwrap();
@@ -394,5 +399,35 @@ fn production_bundles_and_real_compiler() {
         assert!(!marker.exists());
         assert_eq!(ids()[2], before[2]);
         verify(&apps, sign(b'b')).unwrap();
+    });
+}
+
+#[test]
+fn signature_errors_hide_private_paths() {
+    const ROOT: &str = "MCMONAD_TEST_UNSIGNED_PAIR";
+    if let Some(root) = env::var_os(ROOT) {
+        let error = verify_signatures(Path::new(&root), Signing::Original).unwrap_err();
+        eprintln!("{error}");
+        return;
+    }
+    isolated(|dir| {
+        let pair = dir.join("private-stage-canary");
+        fs::create_dir(&pair).unwrap();
+        write_pair(&pair, "unsigned");
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::signature_errors_hide_private_paths",
+                "--nocapture",
+            ])
+            .env(ROOT, pair)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!message.contains("private-stage-canary"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-stage-canary"));
+        assert!(message.contains("verify the application"));
+        assert!(message.contains("codesign returned exit status"));
     });
 }

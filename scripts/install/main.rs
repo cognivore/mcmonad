@@ -4,10 +4,13 @@
 #[path = "../build_id.rs"]
 pub mod build_id;
 mod pair;
+#[path = "../signing.rs"]
+mod signing;
 #[cfg(test)]
 mod tests;
 
 use build_id::BuildId;
+use signing::{codesign, Step, CODESIGN};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -28,6 +31,7 @@ enum Failure {
     Invalid(&'static str),
     Io(&'static str, io::Error),
     Tool(&'static str, ExitStatus),
+    Rejected(&'static str, ExitStatus, &'static str),
     Cleanup(Box<Failure>, io::Error),
     Rollback(Box<Failure>, PathBuf, Vec<io::Error>),
 }
@@ -38,6 +42,9 @@ impl fmt::Display for Failure {
             Self::Invalid(reason) => f.write_str(reason),
             Self::Io(op, e) => write!(f, "Could not {op}. {e}"),
             Self::Tool(op, code) => write!(f, "Could not {op}. The command returned {code}."),
+            Self::Rejected(step, status, why) => {
+                write!(f, "Could not {step}. codesign returned {status}. {why}")
+            }
             Self::Cleanup(primary, e) => write!(
                 f,
                 "{primary} Removing the staged applications also failed. {e}"
@@ -54,16 +61,6 @@ impl fmt::Display for Failure {
                 )
             }
         }
-    }
-}
-
-trait Step<T> {
-    fn step(self, op: &'static str) -> Result<T>;
-}
-
-impl<T> Step<T> for io::Result<T> {
-    fn step(self, op: &'static str) -> Result<T> {
-        self.map_err(|e| Failure::Io(op, e))
     }
 }
 
@@ -150,15 +147,14 @@ impl<'a> Signing<'a> {
 }
 
 fn verify_signatures(dir: &Path, signing: Signing) -> Result {
+    let required = signing.requirement().map(|value| format!("-R={value}"));
     for name in APPS {
-        let mut check = Command::new("/usr/bin/codesign");
-        check.args(["--verify", "--deep", "--strict"]);
-        if let Some(requirement) = signing.requirement() {
-            check.arg(format!("-R={requirement}"));
-        }
-        run(
+        codesign(
             "verify the application, selected signing identity and nested code signatures",
-            check.arg(dir.join(name)),
+            Command::new(CODESIGN)
+                .args(["--verify", "--deep", "--strict"])
+                .args(&required)
+                .arg(dir.join(name)),
         )?;
     }
     Ok(())
@@ -177,15 +173,16 @@ fn sign(dir: &Path, identity: &str) -> Result {
     let core = dir.join(CORE);
     let contents = app.join("Contents");
     let seal = |path: &Path, entitlements: Option<&Path>| {
-        let mut cmd = Command::new("/usr/bin/codesign");
+        let mut cmd = Command::new(CODESIGN);
         cmd.args(["--force", "--sign"]).arg(identity);
         if let Some(entitlements) = entitlements {
             cmd.arg("--entitlements").arg(entitlements);
         }
-        run(
+        codesign(
             "sign the staged McMonad code with the selected keychain identity",
             cmd.arg(path),
         )
+        .map(drop)
     };
     for entry in fs::read_dir(contents.join("Frameworks")).step("find the runtime libraries")? {
         let path = entry.step("inspect a runtime library")?.path();

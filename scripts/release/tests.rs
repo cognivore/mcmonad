@@ -1,4 +1,5 @@
 use super::*;
+use signing::reason;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 
 fn arguments(args: &[&str]) -> Result<Job> {

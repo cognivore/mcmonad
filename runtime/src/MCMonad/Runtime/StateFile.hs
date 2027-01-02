@@ -36,7 +36,7 @@ import Text.Read (readMaybe)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Core
-import MCMonad.Kernel (stackWindows)
+import MCMonad.Kernel (ensureUnique, stackWindows)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, windowSetToSerial, mergePending
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
@@ -341,21 +341,14 @@ parseSnapshot bytes = catchJust (guard . (== RatioZeroDenominator))
         unless (S.size (S.map fst hints) == S.size hints) (Left ConflictingScreens)
         when (any ((== 0) . wrWindowId) refs) (Left NullWindow)
         when (any ((<= 0) . wrPid) refs) (Left InvalidOwner)
-        unique RepeatedWindow refs
-        unique RepeatedTimer ids
+        ensureUnique (const RepeatedWindow) refs
+        ensureUnique (const RepeatedTimer) ids
         unless (next > 0 && all (\n -> n > 0 && n < next) ids) (Left InvalidSequence)
         unless (all validTimer (ssTimers state)) (Left InvalidTime)
         -- Old saves can contain stale affinities and orphan floats. The
         -- rebuilder prunes those, but Read Rational can defer division by zero.
         let forceRect (_, (x,y,w,h)) rest = x `seq` y `seq` w `seq` h `seq` rest
         foldr forceRect () (ssFloating state) `seq` pure state
-
-    unique reason = go S.empty
-      where
-        go _ [] = Right ()
-        go seen (x:xs)
-            | S.member x seen = Left reason
-            | otherwise = go (S.insert x seen) xs
 
     validTimer t = fitsCountdown (tmFireAt t) && all fitsCountdown (tmDurationSec t)
 

@@ -218,6 +218,10 @@ layouts = do
 
 invalidEdits :: IO ()
 invalidEdits = do
+    expect "No enumerated windows" (Right ()) (K.ensureUnique id ([] :: [WindowRef]))
+    expect "One window" (Right ()) (K.ensureUnique id [a])
+    expect "Stop at the first duplicate, even if the answer is unbounded"
+        (Left b) (K.ensureUnique id (cycle [b,a]))
     let refuse why expected old ws =
             expect why (Left expected) (() <$ K.transition (const ws) old)
         overlap w = multi { W.hidden = [W.Workspace "C" 0 (Just (W.Stack w [] []))] }

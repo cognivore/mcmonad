@@ -12,12 +12,12 @@ import Data.Aeson ((.:), (.:?), (.!=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
 import Data.Int (Int32)
-import qualified Data.Set as Set
 import Data.Text (Text)
 import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 
 import MCMonad.Core (Rectangle, WindowMetadata(..), WindowRef(..), ScreenRole, parseRole, fitsCountdown)
+import MCMonad.Kernel (ensureUnique)
 import MCMonad.Kernel.Geometry (validScreen)
 import qualified MCMonad.Wire.Control as Control
 
@@ -217,13 +217,8 @@ parseIgnoredFact = Aeson.withObject "IgnoredFact" $ \v ->
 -- Each enumeration describes one instant. The same window ID under two
 -- different PIDs is just as ambiguous as the same entry repeated twice.
 distinct :: Ord k => (a -> k) -> [a] -> Aeson.Parser [a]
-distinct key xs = go Set.empty xs
-  where
-    go _ [] = pure xs
-    go seen (x:rest)
-        | Set.member k seen = fail "Each enumerated ID must have exactly one owner"
-        | otherwise         = go (Set.insert k seen) rest
-      where k = key x
+distinct key xs = either fail (const (pure xs)) $
+    ensureUnique (const "Each enumerated ID must have exactly one owner") (map key xs)
 
 instance Aeson.FromJSON Event where
     parseJSON = Aeson.withObject "Event" $ \v -> do

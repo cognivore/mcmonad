@@ -7,7 +7,7 @@ module MCMonad.Kernel
     , Problem(..), explainProblem
     , LayoutResult, Plan(..), Frames, assignments, project, projectWithMoves
     , LayoutFault(..), explainLayoutFault
-    , stackWindows, hiddenWindows, visibleFocus, raiseOrder, windowsToPark, stillNative
+    , ensureUnique, stackWindows, hiddenWindows, visibleFocus, raiseOrder, windowsToPark, stillNative
     , canReplace, replaceWindowIdentity, placeManaged
     ) where
 
@@ -93,9 +93,9 @@ reassertLayout before = do
 -- StackSet, shifting and focusing a sticky window preserve unique ownership.
 transition :: (Desktop l -> Desktop l) -> Snapshot l -> Either Problem (Transition l)
 transition edit old = do
-    unique (const DuplicateWorkspace) (map W.tag (W.workspaces edited))
-    unique DuplicateScreen (map W.screen (W.screens edited))
-    unique DuplicateWindow (map wrWindowId (stackWindows edited))
+    ensureUnique (const DuplicateWorkspace) (map W.tag (W.workspaces edited))
+    ensureUnique DuplicateScreen (map W.screen (W.screens edited))
+    ensureUnique DuplicateWindow (map wrWindowId (stackWindows edited))
     mapM_ checkScreen (W.screens edited)
     mapM_ checkFrame floating
     mapM_ checkFrame (M.toList kept)
@@ -125,13 +125,15 @@ transition edit old = do
         | validFrame r = Right ()
         | otherwise = Left (InvalidFloat w)
 
-unique :: Ord a => (a -> Problem) -> [a] -> Either Problem ()
-unique problem = go S.empty
+-- | Report the first repeated key without forcing the rest of the input.
+ensureUnique :: Ord a => (a -> e) -> [a] -> Either e ()
+ensureUnique problem = go S.empty
   where
     go _ [] = Right ()
     go seen (x:xs)
-        | S.member x seen = Left (problem x)
-        | otherwise = go (S.insert x seen) xs
+        | S.size extended == S.size seen = Left (problem x)
+        | otherwise = go extended xs
+      where extended = S.insert x seen
 
 -- | Stack positions in workspace order. Keep duplicates visible to the
 -- transition check. Callers that need a set can build one directly.

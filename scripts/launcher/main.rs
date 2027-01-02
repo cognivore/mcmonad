@@ -72,6 +72,11 @@ fn number(path: &Path) -> io::Result<u32> {
     })
 }
 
+enum Configuration {
+    Minimal,
+    Desktop(Option<File>),
+}
+
 struct App {
     home: PathBuf,
     contents: PathBuf,
@@ -95,30 +100,32 @@ impl App {
 
     // Hold a shared lock from reading the stamp through spawn. A custom
     // compiler makes the executable and stamp visible in two renames.
-    fn configuration(&self, minimal: bool) -> io::Result<Option<File>> {
-        let dir = self.home.join(".config/mcmonad");
-        if minimal || !dir.try_exists()? {
-            return Ok(None);
+    fn configuration(&self, minimal: bool) -> io::Result<Configuration> {
+        if minimal || self.contents.join("Resources/minimal").try_exists()? {
+            return Ok(Configuration::Minimal);
         }
-        let file = private_file().create(true).read(true).write(true).open(dir.join(".recompile.lock"))?;
-        let file = regular(file, "The configuration lock")?;
+        let path = self.home.join(".config/mcmonad/.recompile.lock");
+        let file = match private_file().create(true).read(true).write(true).open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Configuration::Desktop(None)),
+            result => regular(result?, "The configuration lock")?,
+        };
         file.try_lock_shared()?;
-        Ok(Some(file))
+        Ok(Configuration::Desktop(Some(file)))
     }
 
     // Reconsider Mod-q's output every time the brain restarts. Minimal
     // bundles must be isolated even when launched from a full user's shell.
-    fn brain(&self, minimal: bool) -> io::Result<Command> {
+    fn brain(&self, config: &Configuration) -> Command {
         let bundled = self.contents.join("MacOS/mcmonad");
-        let resources = self.contents.join("Resources");
-        if minimal || resources.join("minimal").try_exists()? {
+        let Configuration::Desktop(lock) = config else {
             let mut cmd = Command::new(bundled);
             cmd.env_remove("MCMONAD_HASKELL_BIN").env_remove("MCMONAD_GHC");
-            return Ok(cmd);
-        }
+            return cmd;
+        };
         let mut bin = path_var("MCMONAD_HASKELL_BIN").unwrap_or(bundled);
         let custom = self.home.join(format!(".config/mcmonad/mcmonad-{}-darwin", env::consts::ARCH));
-        if installation::image(&custom).is_ok() {
+        if lock.is_some() && installation::image(&custom).is_ok() {
+            let resources = self.contents.join("Resources");
             match (number(&custom.with_extension("proto")), number(&resources.join("protocol-version"))) {
                 (Ok(a), Ok(b)) if a == b => {
                     log!("Using the custom binary for protocol {a}");
@@ -137,7 +144,7 @@ impl App {
             log!("Using the bundled GHC");
             cmd.env("MCMONAD_GHC", compiler);
         }
-        Ok(cmd)
+        cmd
     }
 }
 
@@ -388,9 +395,9 @@ impl App {
                         Ok(waiter)
                     });
                     brain.ensure(Instant::now(), || {
-                        let _configured = self.configuration(minimal)?;
+                        let config = self.configuration(minimal)?;
                         let file = append(&logs.join(BRAIN_LOG))?;
-                        self.brain(minimal)?.stdout(file.try_clone()?).stderr(file).spawn()
+                        self.brain(&config).stdout(file.try_clone()?).stderr(file).spawn()
                     });
                 }
             }

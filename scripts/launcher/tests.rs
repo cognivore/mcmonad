@@ -130,6 +130,32 @@ fn after_drop<T>(mut probe: impl FnMut() -> io::Result<T>) -> T {
 }
 
 #[test]
+fn first_compile_does_not_change_an_unlocked_launch() {
+    let fixture = Fixture::new("first compile");
+    let app = fixture.app();
+    let config = app.configuration(false).unwrap();
+    let dir = app.home.join(".config/mcmonad");
+    assert!(!dir.exists());
+    fs::create_dir_all(&dir).unwrap();
+    let writer = append(&dir.join(".recompile.lock")).unwrap();
+    writer.try_lock().unwrap();
+    // Simulate the first compilation between the supervisor's config
+    // check and its choice of program. Nothing should use this pair yet.
+    let binary = dir.join(format!("mcmonad-{}-darwin", env::consts::ARCH));
+    fs::copy(env::current_exe().unwrap(), &binary).unwrap();
+    write(&binary.with_extension("proto"), "22");
+    write(&app.contents.join("Resources/protocol-version"), "22");
+    let default = path_var("MCMONAD_HASKELL_BIN").unwrap_or_else(|| app.contents.join("MacOS/mcmonad"));
+    assert_eq!(app.brain(&config).get_program(), &default);
+    drop(config);
+    assert!(app.configuration(false).is_err());
+    drop(writer);
+    let next = after_drop(|| app.configuration(false));
+    assert_eq!(app.brain(&next).get_program(), &binary);
+    drop(next);
+}
+
+#[test]
 fn launches_wait_for_a_complete_application_and_configuration() {
     let fixture = Fixture::new("publication");
     let app = fixture.app();
@@ -145,9 +171,10 @@ fn launches_wait_for_a_complete_application_and_configuration() {
     let writer = append(&dir.join(".recompile.lock")).unwrap();
     writer.try_lock().unwrap();
     assert!(app.configuration(false).is_err());
-    assert!(app.configuration(true).unwrap().is_none());
+    assert!(matches!(app.configuration(true).unwrap(), Configuration::Minimal));
     drop(writer);
-    let stamp = after_drop(|| app.configuration(false)).unwrap();
+    let stamp = after_drop(|| app.configuration(false));
+    assert!(matches!(stamp, Configuration::Desktop(Some(_))));
     assert!(append(&dir.join(".recompile.lock")).unwrap().try_lock().is_err());
     drop(stamp);
     let next = append(&dir.join(".recompile.lock")).unwrap();

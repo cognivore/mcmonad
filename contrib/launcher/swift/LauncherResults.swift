@@ -26,7 +26,21 @@ struct LauncherSelection {
 /// Owns the table's rows, selection and rendering. Only visible rows request icons.
 @MainActor
 final class LauncherResults {
-    lazy var table = NSTableView()
+    private(set) lazy var table: NSTableView = {
+        let table = NSTableView()
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.rowHeight = Self.rowHeight
+        table.intercellSpacing = NSSize(width: 0, height: 2)
+        table.style = .plain
+        table.allowsEmptySelection = false
+
+        let column = NSTableColumn(identifier: .init("item"))
+        column.width = LauncherPanel.panelWidth
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        return table
+    }()
     private(set) var selection = LauncherSelection(rows: [])
 
     var selected: LauncherRow? {
@@ -59,11 +73,10 @@ final class LauncherResults {
     static let rowHeight: CGFloat = 34
     private static let iconSize: CGFloat = 22
     /// Width the row text wraps in: panel minus insets, icon, gap, scroller.
-    private static let rowTextWidth: CGFloat = LauncherPanel.panelWidth - 2 * rowInset - iconSize - 10 - 14
+    private static let rowTextWidth: CGFloat = LauncherPanel.panelWidth - 2 * LauncherPanel.rowInset - iconSize - 10 - 14
     private static let rowPadding: CGFloat = 14
-    private static let rowInset = LauncherPanel.rowInset
     private static let cellId = NSUserInterfaceItemIdentifier("spotlightRow")
-    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+    private static let titleFont = NSFont.systemFont(ofSize: 14)
 
     func cell(in tableView: NSTableView, row: Int) -> NSView? {
         guard selection.rows.indices.contains(row) else { return nil }
@@ -97,7 +110,7 @@ final class LauncherResults {
         cell.imageView = iv
 
         let tf = NSTextField(labelWithString: "")
-        tf.font = .systemFont(ofSize: 14)
+        tf.font = titleFont
         tf.lineBreakMode = .byWordWrapping
         tf.maximumNumberOfLines = 0
         tf.preferredMaxLayoutWidth = rowTextWidth
@@ -106,12 +119,12 @@ final class LauncherResults {
         cell.textField = tf
 
         NSLayoutConstraint.activate([
-            iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: rowInset),
+            iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: LauncherPanel.rowInset),
             iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
             iv.widthAnchor.constraint(equalToConstant: iconSize),
             iv.heightAnchor.constraint(equalToConstant: iconSize),
             tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 10),
-            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -rowInset),
+            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -LauncherPanel.rowInset),
             tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
         return cell
@@ -121,59 +134,41 @@ final class LauncherResults {
         let p = NSMutableParagraphStyle()
         p.lineBreakMode = .byWordWrapping
         p.lineSpacing = 1
-        return p
+        return p.copy() as? NSParagraphStyle ?? .default
     }()
+
+    private static let titleAttributes: [NSAttributedString.Key: Any] = [
+        .font: titleFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: rowParagraph,
+    ]
+    private static let detailAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.secondaryLabelColor,
+        .paragraphStyle: rowParagraph,
+    ]
+    private static let matchAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11.5, weight: .bold), .foregroundColor: NSColor.systemOrange,
+    ]
 
     /// Title plus Kagi-style detail line with matched words bold and orange.
     private static func rowText(_ item: LauncherRow) -> NSAttributedString {
-        let s = NSMutableAttributedString(string: item.title, attributes: [
-            .font: NSFont.systemFont(ofSize: 14),
-            .foregroundColor: NSColor.labelColor,
-        ])
-        if let sub = item.detail {
-            let base = s.length + 1
-            s.append(NSAttributedString(string: "\n" + sub.text, attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]))
-            let subLength = (sub.text as NSString).length
-            for r in sub.ranges where r.location >= 0 && NSMaxRange(r) <= subLength {
-                s.addAttributes([
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
-                    .foregroundColor: NSColor.systemOrange,
-                ], range: NSRange(location: base + r.location, length: r.length))
-            }
+        let text = NSMutableAttributedString(string: item.title, attributes: titleAttributes)
+        guard let sub = item.detail else { return text }
+        let base = text.length + 1
+        text.append(NSAttributedString(string: "\n" + sub.text, attributes: detailAttributes))
+        for r in sub.ranges {
+            text.addAttributes(matchAttributes, range: NSRange(location: base + r.location, length: r.length))
         }
-        s.addAttribute(.paragraphStyle, value: rowParagraph, range: NSRange(location: 0, length: s.length))
-        return s
+        return text
     }
 
-    private enum Icon: Hashable {
-        case file(String), app(pid_t), symbol(String)
-    }
-
-    private var iconCache: [Icon: NSImage] = [:]
+    private var iconCache: [LauncherRow.Icon: NSImage] = [:]
 
     private func icon(for item: LauncherRow) -> NSImage? {
-        let key: Icon = switch item.action {
-        case .launchApp(let app), .newWindow(let app): .file(app.url.path)
-        case .focusWindow(_, let pid): .app(pid)
-        case .timer: .symbol("timer")
-        case .screenshot: .symbol("camera")
-        case .whereIs, .whatsUp: .symbol("sparkles")
-        case .viewWorkspace: .symbol("rectangle.3.group")
-        case .setScreenRole: .symbol("display.2")
-        case .later(_, let symbol): .symbol(symbol)
-        case .startAwake, .stopAwake: .symbol("cup.and.saucer")
-        case .hint: .symbol("info.circle")
-        }
+        let key = item.icon
         if let cached = iconCache[key] { return cached }
         let image: NSImage? = switch key {
         case .file(let path): NSWorkspace.shared.icon(forFile: path)
         case .app(let pid): NSRunningApplication(processIdentifier: pid)?.icon
-        case .symbol(let name):
-            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(Self.symbolConfig)
+        case .symbol(let name): LauncherPanel.symbolImage(name, pointSize: 16)
         }
         image?.size = NSSize(width: Self.iconSize, height: Self.iconSize)
         iconCache[key] = image

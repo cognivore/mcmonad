@@ -27,6 +27,121 @@ enum LauncherInteractionChecks {
         }
     }
 
+    @MainActor private final class TableDataSource: NSObject, NSTableViewDataSource {
+        let results: LauncherResults
+        init(_ results: LauncherResults) { self.results = results }
+        func numberOfRows(in tableView: NSTableView) -> Int { results.selection.rows.count }
+    }
+
+    @MainActor @Test static func panelChromeTranscriptAndMicPreservePresentation() throws {
+        _ = NSApplication.shared
+        let results = LauncherResults()
+        let view = LauncherPanel(results: results)
+
+        let table = results.table
+        #expect(table.headerView == nil && table.style == .plain)
+        #expect(!table.allowsEmptySelection && !table.allowsMultipleSelection)
+        #expect(table.selectionHighlightStyle == .regular && table.rowHeight == LauncherResults.rowHeight)
+        #expect(table.tableColumns.map(\.identifier) == [NSUserInterfaceItemIdentifier("item")])
+
+        #expect(view.micButton.image?.accessibilityDescription == "Voice")
+        #expect(view.micButton.contentTintColor == .secondaryLabelColor)
+        view.updateMicButton(listening: true)
+        #expect(view.micButton.image?.accessibilityDescription == "Voice")
+        #expect(view.micButton.contentTintColor == .systemRed)
+        view.updateMicButton(listening: false)
+        #expect(view.micButton.contentTintColor == .secondaryLabelColor)
+
+        view.showHeading(for: .browsing, mode: .window)
+        #expect(view.searchField.isEditable && view.searchField.isSelectable)
+        #expect(view.searchField.placeholderString == LauncherPage.browsing.heading(mode: .window).placeholder)
+
+        let resultsScroll = try #require(table.enclosingScrollView)
+        let scrollViews = try #require(view.window.contentView?.subviews.compactMap { $0 as? NSScrollView })
+        let transcriptScroll = try #require(scrollViews.first { $0 !== resultsScroll })
+        let transcriptView = try #require(transcriptScroll.documentView as? NSTextView)
+        #expect(!resultsScroll.isHidden && transcriptScroll.isHidden)
+
+        view.beginTranscript()
+        view.appendTranscript("sensitive excerpt\n")
+        #expect(resultsScroll.isHidden && !transcriptScroll.isHidden)
+        #expect(transcriptView.string == "sensitive excerpt\n")
+
+        view.showResults()
+        #expect(!resultsScroll.isHidden && transcriptScroll.isHidden)
+        #expect(transcriptView.string.isEmpty)
+        view.setBusy(false)
+    }
+
+    @Test static func detailsKeepOnlyRangesWithinTheUtf16Text() {
+        let cup = NSRange(location: 1, length: 2)
+        let end = NSRange(location: 3, length: 0)
+        let text = LauncherRow.Detail("a🫖", ranges: [
+            cup, end, NSRange(location: 1, length: 3), NSRange(location: NSNotFound, length: 2),
+            NSRange(location: 2, length: Int.max), NSRange(location: -1, length: 1),
+            NSRange(location: 0, length: -1)
+        ])
+        #expect(text.ranges == [cup, end])
+    }
+
+    @MainActor @Test static func resultsSelectionDynamicHeightAndHighlighting() throws {
+        _ = NSApplication.shared
+        let results = LauncherResults()
+        let dataSource = TableDataSource(results)
+        results.table.dataSource = dataSource
+
+        let longDetail = String(repeating: "long wrapped detail ", count: 20)
+        let rows: [LauncherRow] = [
+            .hint("info"),
+            .timer(.prompt),
+            .hint("gap"),
+            .screenshot(.interactive).withDetail(
+                .init(longDetail, ranges: [NSRange(location: 5, length: 7), NSRange(location: 999, length: 5)])
+            ),
+        ]
+        try withExtendedLifetime(dataSource) {
+            results.replace(rows)
+            #expect(results.selected?.title == rows[1].title && !results.selectionMoved)
+            results.move(.down)
+            #expect(results.selected?.title == rows[3].title && results.selectionMoved)
+            results.replace(rows, preservingSelection: true)
+            #expect(results.selected?.title == rows[3].title)
+
+            #expect(results.height(of: 1) == LauncherResults.rowHeight)
+            #expect(results.height(of: 3) > LauncherResults.rowHeight)
+            #expect(results.height(of: 99) == LauncherResults.rowHeight)
+
+            let cell = try #require(results.cell(in: results.table, row: 3) as? NSTableCellView)
+            #expect(cell.imageView?.image != nil)
+            let rendered = try #require(cell.textField?.attributedStringValue)
+            let detailStart = (rows[3].title as NSString).length + 1
+            #expect(rendered.attribute(.foregroundColor, at: detailStart, effectiveRange: nil) as? NSColor == .secondaryLabelColor)
+            #expect(rendered.attribute(.foregroundColor, at: detailStart + 5, effectiveRange: nil) as? NSColor == .systemOrange)
+            #expect(results.cell(in: results.table, row: 99) == nil)
+        }
+    }
+
+    @MainActor @Test static func everyActionSuppliesAnIcon() throws {
+        let app = AppIndex.AppEntry(name: "Acorn", url: URL(fileURLWithPath: "/Acorn.app"),
+                                    bundleId: "test.acorn", haystack: "acorn")
+        let query = try #require(WhereIsQuery("where is draft"))
+        let window = OverlayWindowEntry(windowId: 7, pid: 42, appName: "Notes", title: "Draft", bundleId: nil,
+                                        workspaceTag: "A", frame: .zero, isFocused: true, isFloating: false)
+        #expect(LauncherRow(title: "a", action: .launchApp(app)).icon == .file("/Acorn.app"))
+        #expect(LauncherRow(title: "a", action: .newWindow(app)).icon == .file("/Acorn.app"))
+        #expect(LauncherRow.window(window, tag: "A").icon == .app(42))
+        #expect(LauncherRow.timer(.prompt).icon == .symbol("timer"))
+        #expect(LauncherRow.screenshot(.interactive).icon == .symbol("camera"))
+        #expect(LauncherRow(title: "q", action: .whereIs(query, reindex: false)).icon == .symbol("sparkles"))
+        #expect(LauncherRow.whatsUp(enabled: false).icon == .symbol("sparkles"))
+        #expect(LauncherRow(title: "w", action: .viewWorkspace(tag: "A")).icon == .symbol("rectangle.3.group"))
+        #expect(LauncherRow(title: "s", action: .setScreenRole(uuid: "u", role: .secondary)).icon == .symbol("display.2"))
+        #expect(LauncherRow(title: "l", action: .later(.browse, symbol: "tray")).icon == .symbol("tray"))
+        #expect(LauncherRow(title: "k", action: .startAwake(length: "30")).icon == .symbol("cup.and.saucer"))
+        #expect(LauncherRow(title: "k", action: .stopAwake).icon == .symbol("cup.and.saucer"))
+        #expect(LauncherRow.hint("h").icon == .symbol("info.circle"))
+    }
+
     @MainActor @Test static func onlyTheReceivingPanelSeesAKey() throws {
         _ = NSApplication.shared
         let first = LauncherPanel(results: LauncherResults()).window

@@ -21,13 +21,20 @@ struct LauncherRow {
         case hint
     }
 
+    enum Icon: Hashable {
+        case file(String), app(Int32), symbol(String)
+    }
+
     struct Detail: Equatable {
         let text: String
         let ranges: [NSRange]
 
         init(_ text: String, ranges: [NSRange] = []) {
             self.text = text
-            self.ranges = ranges
+            // AppKit addresses text in UTF-16. Subtraction also handles
+            // NSNotFound and ranges whose upper bound would overflow.
+            let count = text.utf16.count
+            self.ranges = ranges.filter { $0.location >= 0 && $0.length >= 0 && $0.location <= count - $0.length }
         }
     }
 
@@ -46,8 +53,22 @@ struct LauncherRow {
     }
 
     var activatable: Bool {
-        if case .hint = action { return false }
-        return true
+        if case .hint = action { false } else { true }
+    }
+
+    var icon: Icon {
+        switch action {
+        case .launchApp(let app), .newWindow(let app): .file(app.url.path)
+        case .focusWindow(_, let pid): .app(pid)
+        case .timer: .symbol("timer")
+        case .screenshot: .symbol("camera")
+        case .whereIs, .whatsUp: .symbol("sparkles")
+        case .viewWorkspace: .symbol("rectangle.3.group")
+        case .setScreenRole: .symbol("display.2")
+        case .later(_, let symbol): .symbol(symbol)
+        case .startAwake, .stopAwake: .symbol("cup.and.saucer")
+        case .hint: .symbol("info.circle")
+        }
     }
 
     static func hint(_ text: String, detail: Detail? = nil) -> Self {

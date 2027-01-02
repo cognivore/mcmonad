@@ -7,11 +7,11 @@ final class LauncherPanel {
     let window: NSPanel
     let searchField = NSTextField()
     let micButton = NSButton()
-    let hintLabel = NSTextField(labelWithString: "")
+    let hintLabel: NSTextField
     private let glyphView = NSImageView()
-    private let modeLabel = NSTextField(labelWithString: "")
-    private let resultsScroll = NSScrollView()
-    private let transcriptScroll = NSScrollView()
+    private let modeLabel: NSTextField
+    private let resultsScroll: NSScrollView
+    private let transcriptScroll: NSScrollView
     private let transcriptView: NSTextView
     private let spinner: SpinnerView
 
@@ -21,6 +21,11 @@ final class LauncherPanel {
     private static let footHeight: CGFloat = 24
     static let rowInset: CGFloat = 16
     private static let topFraction: CGFloat = 0.20
+    private static let transcriptFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private static let transcriptAttributes: [NSAttributedString.Key: Any] = [
+        .font: transcriptFont,
+        .foregroundColor: NSColor.secondaryLabelColor,
+    ]
 
     init(results: LauncherResults) {
         let (panel, container) = HUDPanel.make(
@@ -28,7 +33,17 @@ final class LauncherPanel {
             cornerRadius: 12, interaction: .keyboard,
             borderColor: NSColor.white.withAlphaComponent(0.08)
         )
-        self.window = panel
+        let bandMidY = Self.panelHeight - Self.bandHeight / 2
+        func bandRect(x: CGFloat, width: CGFloat, height: CGFloat) -> NSRect {
+            NSRect(x: x, y: bandMidY - height / 2, width: width, height: height)
+        }
+
+        let iconSide: CGFloat = 26
+        let modeWidth: CGFloat = 90
+        let glyphX = Self.rowInset + 2
+        let micX = Self.panelWidth - Self.rowInset - iconSide
+        let modeX = micX - modeWidth - 8
+        let fieldX = glyphX + iconSide + 12
 
         let scrollFrame = NSRect(
             x: 0, y: Self.footHeight,
@@ -38,172 +53,100 @@ final class LauncherPanel {
         // "Where is": a muted spinner behind the live transcript of what we
         // send the model and what it streams back. Both hidden until asked.
         let spinnerSide: CGFloat = 220
+        let transcript = NSTextView(frame: NSRect(origin: .zero, size: scrollFrame.size))
+        results.table.frame = scrollFrame
+
+        window = panel
+        modeLabel = Self.makeCaption(frame: bandRect(x: modeX, width: modeWidth, height: 18),
+                                     weight: .semibold, alignment: .right)
+        hintLabel = Self.makeCaption(
+            frame: NSRect(x: Self.rowInset, y: 4, width: Self.panelWidth - 2 * Self.rowInset, height: Self.footHeight - 6),
+            alignment: .center
+        )
         spinner = SpinnerView(frame: NSRect(
-            x: scrollFrame.midX - spinnerSide / 2,
-            y: scrollFrame.midY - spinnerSide / 2,
+            x: scrollFrame.midX - spinnerSide / 2, y: scrollFrame.midY - spinnerSide / 2,
             width: spinnerSide, height: spinnerSide
         ))
-        transcriptView = NSTextView(frame: NSRect(origin: .zero, size: scrollFrame.size))
+        resultsScroll = Self.makeScrollView(frame: scrollFrame, document: results.table)
+        transcriptView = transcript
+        transcriptScroll = Self.makeScrollView(frame: scrollFrame, document: transcript, hidden: true)
 
-        arrangeHeader(in: container)
-        arrangeResults(results.table, in: container, frame: scrollFrame)
-        arrangeTranscript(in: container, frame: scrollFrame)
-    }
+        glyphView.frame = bandRect(x: glyphX, width: iconSide, height: iconSide)
+        glyphView.contentTintColor = .secondaryLabelColor
+        glyphView.imageScaling = .scaleProportionallyUpOrDown
 
-    private func arrangeHeader(in container: NSView) {
-        // Leading mode glyph.
-        let glyphSize: CGFloat = 26
-        let glyph = glyphView
-        glyph.frame = NSRect(
-            x: Self.rowInset + 2,
-            y: Self.panelHeight - Self.bandHeight / 2 - glyphSize / 2,
-            width: glyphSize, height: glyphSize
-        )
-        glyph.contentTintColor = .secondaryLabelColor
-        glyph.imageScaling = .scaleProportionallyUpOrDown
-        container.addSubview(glyph)
+        micButton.frame = bandRect(x: micX, width: iconSide, height: iconSide)
+        micButton.bezelStyle = .regularSquare
+        micButton.isBordered = false
+        micButton.imagePosition = .imageOnly
+        updateMicButton(listening: false)
 
-        // Mic button (trailing).
-        let micSize: CGFloat = 26
-        let mic = micButton
-        mic.frame = NSRect(
-            x: Self.panelWidth - Self.rowInset - micSize,
-            y: Self.panelHeight - Self.bandHeight / 2 - micSize / 2,
-            width: micSize, height: micSize
-        )
-        mic.bezelStyle = .regularSquare
-        mic.isBordered = false
-        mic.imagePosition = .imageOnly
-        mic.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "Voice")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 18, weight: .regular))
-        mic.contentTintColor = .secondaryLabelColor
-        container.addSubview(mic)
-
-        // Mode label (between field and mic).
-        let modeW: CGFloat = 90
-        let modeLbl = modeLabel
-        modeLbl.frame = NSRect(
-            x: mic.frame.minX - modeW - 8,
-            y: Self.panelHeight - Self.bandHeight / 2 - 9,
-            width: modeW, height: 18
-        )
-        modeLbl.font = .systemFont(ofSize: 11, weight: .semibold)
-        modeLbl.textColor = .tertiaryLabelColor
-        modeLbl.alignment = .right
-        container.addSubview(modeLbl)
-
-        // Search field.
-        //
         // A drawingRect override here once crashed at the Objective-C to
         // MainActor boundary during a CATransaction. Centre the field by
-        // measuring its natural height instead.
-        let fieldX = glyph.frame.maxX + 12
-        let fieldW = modeLbl.frame.minX - fieldX - 8
-        let field = searchField
-        field.frame = NSRect(
-            x: fieldX,
-            y: Self.panelHeight - Self.bandHeight,
-            width: fieldW,
-            height: Self.bandHeight
-        )
-        field.isEditable = true
-        field.isSelectable = true
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.font = .systemFont(ofSize: 28, weight: .light)
-        field.textColor = .labelColor
-        field.usesSingleLineMode = true
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
-        field.lineBreakMode = .byTruncatingTail
+        // measuring its natural height off a sample with an ascender and
+        // descender instead, so the height does not depend on typed text.
+        searchField.isBordered = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
+        searchField.font = .systemFont(ofSize: 28, weight: .light)
+        searchField.textColor = .labelColor
+        searchField.usesSingleLineMode = true
+        searchField.cell?.wraps = false
+        searchField.cell?.isScrollable = true
+        searchField.lineBreakMode = .byTruncatingTail
+        searchField.stringValue = "Ag"
+        searchField.sizeToFit()
+        let fieldHeight = ceil(searchField.frame.height)
+        searchField.stringValue = ""
+        searchField.frame = bandRect(x: fieldX, width: modeX - fieldX - 8, height: fieldHeight)
 
-        // Measure the natural line height off a sample with both an
-        // ascender and a descender, so the result doesn't depend on what
-        // the user has typed (an empty field measures short), then centre
-        // that height in the band.
-        field.stringValue = "Ag"
-        field.sizeToFit()
-        let fieldH = ceil(field.frame.height)
-        field.stringValue = ""
-        field.frame = NSRect(
-            x: fieldX,
-            y: Self.panelHeight - Self.bandHeight / 2 - fieldH / 2,
-            width: fieldW,
-            height: fieldH
-        )
-
-        container.addSubview(field)
-
-        // Divider under the band.
-        let divider = NSBox(frame: NSRect(
-            x: 0, y: Self.panelHeight - Self.bandHeight,
-            width: Self.panelWidth, height: 1
-        ))
+        let divider = NSBox(frame: NSRect(x: 0, y: Self.panelHeight - Self.bandHeight, width: Self.panelWidth, height: 1))
         divider.boxType = .separator
-        container.addSubview(divider)
+        spinner.isHidden = true
 
-        // Footer hint.
-        let foot = hintLabel
-        foot.frame = NSRect(x: Self.rowInset, y: 4,
-                            width: Self.panelWidth - 2 * Self.rowInset, height: Self.footHeight - 6)
-        foot.font = .systemFont(ofSize: 11)
-        foot.textColor = .tertiaryLabelColor
-        foot.alignment = .center
-        container.addSubview(foot)
+        transcriptView.isEditable = false
+        transcriptView.isSelectable = true
+        transcriptView.drawsBackground = false
+        transcriptView.font = Self.transcriptFont
+        transcriptView.textColor = .secondaryLabelColor
+        transcriptView.textContainerInset = NSSize(width: Self.rowInset - 4, height: 8)
+        transcriptView.isVerticallyResizable = true
+        transcriptView.isHorizontallyResizable = false
+        transcriptView.autoresizingMask = [.width]
+        transcriptView.textContainer?.widthTracksTextView = true
+        transcriptView.textContainer?.containerSize = NSSize(width: scrollFrame.width, height: .greatestFiniteMagnitude)
+
+        let subviews: [NSView] = [
+            glyphView, micButton, modeLabel, searchField, divider, hintLabel,
+            resultsScroll, spinner, transcriptScroll,
+        ]
+        for subview in subviews { container.addSubview(subview) }
     }
 
-    private func arrangeResults(_ table: NSTableView, in container: NSView, frame: NSRect) {
-        let scroll = resultsScroll
-        scroll.frame = frame
+    static func symbolImage(_ name: String, pointSize: CGFloat, accessibility: String? = nil) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: accessibility)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular))
+    }
+
+    private static func makeCaption(frame: NSRect, weight: NSFont.Weight = .regular,
+                                    alignment: NSTextAlignment) -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.frame = frame
+        label.font = .systemFont(ofSize: 11, weight: weight)
+        label.textColor = .tertiaryLabelColor
+        label.alignment = alignment
+        return label
+    }
+
+    private static func makeScrollView(frame: NSRect, document: NSView, hidden: Bool = false) -> NSScrollView {
+        let scroll = NSScrollView(frame: frame)
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.automaticallyAdjustsContentInsets = false
-
-        table.frame = frame
-        table.headerView = nil
-        table.backgroundColor = .clear
-        table.rowHeight = LauncherResults.rowHeight
-        table.intercellSpacing = NSSize(width: 0, height: 2)
-        table.selectionHighlightStyle = .regular
-        table.style = .plain
-        table.allowsEmptySelection = false
-        table.allowsMultipleSelection = false
-
-        let col = NSTableColumn(identifier: .init("item"))
-        col.width = frame.width
-        col.resizingMask = .autoresizingMask
-        table.addTableColumn(col)
-
-        scroll.documentView = table
-        container.addSubview(scroll)
-    }
-
-    private func arrangeTranscript(in container: NSView, frame: NSRect) {
-        spinner.isHidden = true
-        container.addSubview(spinner)
-        let tScroll = transcriptScroll
-        tScroll.frame = frame
-        tScroll.hasVerticalScroller = true
-        tScroll.drawsBackground = false
-        tScroll.borderType = .noBorder
-        tScroll.automaticallyAdjustsContentInsets = false
-        let tv = transcriptView
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.drawsBackground = false
-        tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        tv.textColor = .secondaryLabelColor
-        tv.textContainerInset = NSSize(width: Self.rowInset - 4, height: 8)
-        tv.isVerticallyResizable = true
-        tv.isHorizontallyResizable = false
-        tv.autoresizingMask = [.width]
-        tv.textContainer?.widthTracksTextView = true
-        tv.textContainer?.containerSize = NSSize(width: frame.width, height: .greatestFiniteMagnitude)
-        tScroll.documentView = tv
-        tScroll.isHidden = true
-        container.addSubview(tScroll)
+        scroll.documentView = document
+        scroll.isHidden = hidden
+        return scroll
     }
 
     func positionAtPointer() {
@@ -215,17 +158,13 @@ final class LauncherPanel {
 
     func showHeading(for page: LauncherPage, mode: LauncherMode) {
         let (glyphName, placeholder, modeText) = page.heading(mode: mode)
-        let symbolCfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
-        glyphView.image = NSImage(systemSymbolName: glyphName, accessibilityDescription: modeText)?
-            .withSymbolConfiguration(symbolCfg)
+        glyphView.image = Self.symbolImage(glyphName, pointSize: 20, accessibility: modeText)
         searchField.placeholderString = placeholder
         modeLabel.stringValue = modeText.uppercased()
     }
 
     func updateMicButton(listening: Bool) {
-        let name = listening ? "mic.fill" : "mic"
-        micButton.image = NSImage(systemSymbolName: name, accessibilityDescription: "Voice")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+        micButton.image = Self.symbolImage(listening ? "mic.fill" : "mic", pointSize: 18, accessibility: "Voice")
         micButton.contentTintColor = listening ? .systemRed : .secondaryLabelColor
     }
 
@@ -234,24 +173,23 @@ final class LauncherPanel {
     }
 
     func beginTranscript() {
-        transcriptView.string = ""
-        transcriptScroll.isHidden = false
-        resultsScroll.isHidden = true
+        setTranscriptVisible(true)
         spinner.start()
     }
 
     func showResults() {
-        transcriptScroll.isHidden = true
-        resultsScroll.isHidden = false
+        setTranscriptVisible(false)
+    }
+
+    private func setTranscriptVisible(_ visible: Bool) {
         transcriptView.string = ""
+        transcriptScroll.isHidden = !visible
+        resultsScroll.isHidden = visible
     }
 
     func appendTranscript(_ text: String) {
         guard let storage = transcriptView.textStorage else { return }
-        storage.append(NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]))
+        storage.append(NSAttributedString(string: text, attributes: Self.transcriptAttributes))
         transcriptView.scrollToEndOfDocument(nil)
     }
 }

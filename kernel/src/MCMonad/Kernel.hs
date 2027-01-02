@@ -3,7 +3,7 @@
 -- which workspaces are visible, or which application receives focus.
 module MCMonad.Kernel
     ( module MCMonad.Kernel.Types
-    , Snapshot(..), Transition, transition, initialLayout, destination, retainedNative
+    , Snapshot(..), Transition, transition, initialLayout, reassertLayout, destination, retainedNative
     , Problem(..), explainProblem
     , LayoutResult, Plan(..), Frames, assignments, project, projectWithMoves
     , LayoutFault(..), explainLayoutFault
@@ -78,8 +78,14 @@ explainProblem (InvalidFloat w) =
 -- | Enumeration restores logical stacks, but no previous parking commands
 -- can be assumed. Even an empty current workspace needs its first sweep.
 initialLayout :: Snapshot l -> Either Problem (Transition l)
-initialLayout before = do
-    change <- transition id before { mapped = S.empty }
+initialLayout before = reassertLayout before { mapped = S.empty }
+
+-- | Switching Spaces can bring parked windows back without changing
+-- the layout. Forget the prior hide, but keep visible native windows
+-- mapped so an AppKit-owned frame need not be written again.
+reassertLayout :: Snapshot l -> Either Problem (Transition l)
+reassertLayout before = do
+    change <- transition id before
     pure change { previouslyHidden = S.empty }
 
 -- | Check the raw edit before a sticky move can collapse duplicate slots.

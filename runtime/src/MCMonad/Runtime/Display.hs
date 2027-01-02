@@ -1,7 +1,7 @@
 -- | Interpret the kernel's display plans. Every relayout, including repairs
 -- and layout messages, goes through the same checked transition.
 module MCMonad.Runtime.Display
-    ( windows, initialLayout, reassertHiddenWindows, repairFrame, supersedeFocus
+    ( windows, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
     , sendMessage, sendMessageWithNoRefresh
     ) where
 
@@ -30,6 +30,9 @@ windows edit = syncWindows Nothing (K.transition edit)
 
 initialLayout :: M ()
 initialLayout = syncWindows Nothing K.initialLayout
+
+reassertLayout :: M ()
+reassertLayout = syncWindows Nothing K.reassertLayout
 
 -- A repair can repeat one in-flight native move. Other native windows keep
 -- the positions and sizes chosen by their applications.

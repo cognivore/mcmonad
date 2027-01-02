@@ -75,8 +75,50 @@ replay brain = do
     unless (any (WindowRef 41 401 `elem`) hides) $
         fail ("Switching workspace should park it again. The daemon was asked to hide " ++ show hides)
     -- The same screens reported again is what an active Space change is.
+    -- Even on an empty workspace it parks every hidden window once, before
+    -- the overlay snapshot, with no trailing duplicate hide.
+    let kind :: Effect -> Text
+        kind (Hide _) = "hide-windows"
+        kind (Cmd c) = c
     event brain "screens-changed" ["screens" .= [screenInfo]]
-    again <- parked
-    unless (any (\ids -> all (`elem` ids) [WindowRef 41 401, WindowRef 42 402]) again) $
-        fail ("A screens report should park every hidden window. The daemon was asked to hide " ++ show again)
+    spaceEffects <- through brain (== Cmd "set-overlay-state")
+    let spaceHides = [ids | Hide ids <- spaceEffects]
+    unless (map kind spaceEffects == ["hide-windows", "set-workspace-indicator", "set-overlay-state"]
+            && length spaceHides == 1
+            && all (\w -> all (w `elem`) spaceHides) [WindowRef 41 401, WindowRef 42 402, WindowRef 43 402]) $
+        fail ("An empty-workspace screens report should park every hidden window once before overlay. Saw "
+              ++ show spaceEffects)
+    expect "No duplicate hide after empty-workspace rescreen" []
+    -- With Full omitting 42 on the active workspace and 41 hidden on "3",
+    -- a Space change emits one combined hide in canonical layout order.
+    event brain "menu-view-workspace" ["tag" .= ("r1" :: Text)]
+    void (through brain (== Cmd "reveal"))
+    event brain "screens-changed" ["screens" .= [screenInfo]]
+    fullEffects <- through brain (== Cmd "set-overlay-state")
+    unless (fullEffects == [ Cmd "set-frames"
+                           , Hide [WindowRef 41 401, WindowRef 42 402]
+                           , Cmd "set-workspace-indicator"
+                           , Cmd "set-overlay-state" ]) $
+        fail ("Expected one combined hide in layout order on rescreen, got " ++ show fullEffects)
+    expect "No duplicate hide after Full-layout rescreen" []
+    -- Adding and unplugging the focused second display parks the orphaned
+    -- workspace once without warping or changing focus.
+    let secondary = object
+            [ "screenId" .= (1 :: Int), "role" .= ("secondary" :: Text)
+            , "frame" .= object ["x" .= (1200 :: Int), "y" .= (0 :: Int)
+                                , "w" .= (1200 :: Int), "h" .= (800 :: Int)] ]
+    event brain "screens-changed" ["screens" .= [screenInfo, secondary]]
+    void (through brain (== Cmd "set-overlay-state"))
+    event brain "menu-view-workspace" ["tag" .= ("o" :: Text)]
+    void (through brain (== Cmd "reveal"))
+    create 44 404
+    event brain "screens-changed" ["screens" .= [screenInfo]]
+    unplugEffects <- through brain (== Cmd "set-overlay-state")
+    unless (unplugEffects == [ Cmd "set-frames"
+                             , Hide [WindowRef 44 404, WindowRef 41 401, WindowRef 42 402]
+                             , Cmd "set-workspace-indicator"
+                             , Cmd "set-overlay-state" ]) $
+        fail ("Unplugging a screen should park orphaned and hidden windows once without focus/warp. Got "
+              ++ show unplugEffects)
+    expect "No duplicate hide after monitor unplug" []
     putStrLn "Park retry replay passed: a window that will not park is left until something changes."

@@ -4,7 +4,7 @@
 -- StackSet operations or projection helpers under test.
 module Main (main) where
 
-import Control.Monad (forM_, replicateM, unless)
+import Control.Monad (forM_, replicateM, unless, when)
 import Data.Functor.Identity (Identity(..))
 import Data.List (sort)
 import qualified Data.Map.Strict as M
@@ -45,8 +45,8 @@ relative = W.RationalRect 0.1 0.25 0.5 0.5
 
 data Kind = Tile | Float | Native deriving (Eq, Show)
 type Slot = (WindowRef, Kind)
-data Row = Empty | One Slot | Two Slot Slot Bool deriving Show
-data State = State String Row Row deriving Show
+data Row = Empty | One Slot | Two Slot Slot Bool deriving (Eq, Show)
+data State = State String Row Row deriving (Eq, Show)
 data Policy = All | Full deriving Show
 
 slots :: Row -> [Slot]
@@ -146,6 +146,16 @@ edge old@(State prev shown away) new@(State tag here hidden) = do
         expect (check "warp") pointer (K.warp plan)
         expect (check "visible") (S.fromList presented) (K.visible plan)
         expect (check "settling") (S.fromList (now ++ elsewhere)) (K.settling plan)
+        when (old == new) $ do
+            repeated <- accept context (K.reassertLayout input { K.mapped = S.fromList presented })
+            let (afterCalls, after) = K.project arrange repeated
+                omitted = [w | w <- tiles, w `notElem` drawn]
+            expect (check "Space change layout inputs") calls afterCalls
+            expect (check "Space change parking order") (elsewhere ++ omitted) (K.park after)
+            expect (check "no native writes on a Space change") placed (K.assignments (K.frames after))
+            expect (check "no raises on a Space change") [] (K.raise after)
+            expect (check "no focus request on a Space change") Nothing (K.focus after)
+            expect (check "no pointer warp on a Space change") Nothing (K.warp after)
 
 
 -- A second display and a hidden workspace provide tempting foreign
@@ -194,6 +204,10 @@ layouts = do
             let repeated = runIdentity (K.project reply again)
             expect (checkResult "no extra hidden sweep on replay") omitted (K.park repeated)
             expect (checkResult "no extra raises on replay") [] (K.raise repeated)
+            rescreen <- accept witness (K.reassertLayout snapshot { K.mapped = K.visible plan })
+            let refreshed = runIdentity (K.project reply rescreen)
+            expect (checkResult "hide both hidden and omitted on rescreen") (e : omitted) (K.park refreshed)
+            expect (checkResult "rescreen preserves tile assignment") (K.frames repeated) (K.frames refreshed)
     expect "Number of finite layout replies" 820 (length answers)
     forM_ answers $ \xs -> do
         let legal = xs `elem` [[],[x],[y],[x,y],[y,x]]
@@ -329,7 +343,7 @@ main = do
     expect "Number of desktop states" 206 (length states)
     forM_ states $ \old -> forM_ states (edge old)
     putStrLn "Two windows, two workspaces, one display, three placement kinds."
-    putStrLn "206 states, all 42,436 directed edits and 84,872 display plans checked."
+    putStrLn "206 states, all 42,436 directed edits, 84,872 display plans and 412 Space changes checked."
     layouts
     invalidEdits
     policies

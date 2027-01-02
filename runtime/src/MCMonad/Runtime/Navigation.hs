@@ -14,7 +14,7 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), ScreenInfo(..), sendToCore)
 import MCMonad.Kernel (visibleFocus)
 import MCMonad.Kernel.Affinity (focusByRole, placeForRoles, reassignScreens, viewByRole)
-import MCMonad.Runtime.Display (reassertHiddenWindows, windows)
+import MCMonad.Runtime.Display (reassertLayout, windows)
 import qualified MCMonad.Runtime.Queries as Queries
 
 -- | Close the actual macOS focus, including ignored windows. For a managed
@@ -94,10 +94,7 @@ rescreen newScreens = do
             , screenRoles = roles
             , learnedAffinity = M.filter (`M.member` roles) (learnedAffinity s)
             }
-        windows id
-        -- A Space change can move parked windows back on screen without
-        -- changing the visible set or producing a frame notification.
-        reassertHiddenWindows
+        reassertLayout
 
 -- | Show a workspace according to the configured view mode.
 viewWorkspace :: String -> M ()

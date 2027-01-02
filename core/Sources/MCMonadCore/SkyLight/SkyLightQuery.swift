@@ -3,7 +3,20 @@ import MCWindowModel
 import Foundation
 import os
 
+// NSNumber bridging also accepts CFBoolean as 0 or 1. Neither value
+// describes a window, process, layer or AX number in that representation.
+func cfNumber(_ value: Any?) -> NSNumber? {
+    guard let raw = value as AnyObject?, CFGetTypeID(raw) == CFNumberGetTypeID() else { return nil }
+    return raw as? NSNumber
+}
+
 extension WindowTarget {
+    init?(record: [String: Any]) {
+        guard let id = cfNumber(record[kCGWindowNumber as String]) as? UInt32,
+              let pid = cfNumber(record[kCGWindowOwnerPID as String]) as? Int32 else { return nil }
+        self.init(observed: (id, pid))
+    }
+
     private func matches(_ window: WindowSnapshot) -> Bool {
         window.windowId == windowId && window.pid == pid
     }

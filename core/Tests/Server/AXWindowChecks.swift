@@ -5,6 +5,44 @@ import MCWindowModel
 import Testing
 
 enum AXWindowChecks {
+    @Test static func titlesStayWithTheirObserver() throws {
+        let target = try #require(WindowTarget(observed: (7, 11)))
+        let number = kCGWindowNumber as String, owner = kCGWindowOwnerPID as String, name = kCGWindowName as String
+        var fallback = 0
+        var answer = AXBatch(names: [kAXTitleAttribute], values: ["Found" as NSString])
+        func event(_ record: [String: Any]?) -> IPCEvent? {
+            target.titleChange(describe: { id in
+                #expect(id == 7)
+                return record
+            }, read: { id, pid in
+                #expect(id == 7 && pid == 11)
+                fallback += 1
+                return answer
+            })
+        }
+        func expectTitle(_ record: [String: Any]?, _ expected: String?) {
+            guard case .windowTitleChanged(7, 11, let title) = event(record) else {
+                Issue.record("A title change for the same owner was lost")
+                return
+            }
+            #expect(title == expected)
+        }
+        expectTitle([number: 7, owner: 11, name: "Current"], "Current")
+        expectTitle([number: 7, owner: 11, name: ""], "")
+        #expect(event([number: 7, owner: 12, name: "Unrelated"]) == nil)
+        #expect(event([number: 8, owner: 11]) == nil)
+        #expect(event([number: 7]) == nil)
+        #expect(event([number: 7, owner: 11.5]) == nil)
+        #expect(fallback == 0)
+        expectTitle([number: 7, owner: 11], "Found")
+        expectTitle(nil, "Found")
+        answer = AXBatch(names: [kAXTitleAttribute], values: [NSNull()])
+        expectTitle(nil, nil)
+        answer = nil
+        #expect(event(nil) == nil)
+        #expect(fallback == 4)
+    }
+
     @MainActor @Test static func retiredObserverCannotReportIntoAReusedPid() async {
         var notices: [UInt32] = []
         func tracker() -> AXFocusTracker {

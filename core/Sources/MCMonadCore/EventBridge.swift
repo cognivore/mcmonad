@@ -3,6 +3,27 @@ import AppKit
 import MCLog
 import MCWindowModel
 
+extension WindowTarget {
+    // Core Graphics may withhold a title. Accessibility can fill that
+    // gap, but a different owner is evidence that the number was reused.
+    func titleChange(
+        describe: (UInt32) -> [String: Any]? = {
+            (CGWindowListCopyWindowInfo(.optionIncludingWindow, $0) as? [[String: Any]])?.first
+        },
+        read: (UInt32, pid_t) -> AXBatch? = { AXWindowService.read([kAXTitleAttribute], windowId: $0, pid: $1) }
+    ) -> IPCEvent? {
+        if let record = describe(windowId) {
+            guard WindowTarget(record: record) == self else { return nil }
+            if let title = record[kCGWindowName as String] as? String {
+                return .windowTitleChanged(windowId: windowId, pid: pid, title: title)
+            }
+        }
+        return read(windowId, pid).map {
+            .windowTitleChanged(windowId: windowId, pid: pid, title: $0[kAXTitleAttribute].string)
+        }
+    }
+}
+
 extension WindowServer {
     /// A restart must also recover readable windows already known to
     /// the brain, including those without a close button. Only live
@@ -55,9 +76,9 @@ extension WindowServer {
         admission.forget(id)
         if managed[id] != owner {
             TitleHash.invalidate(windowId: id)
-            if let old = managed[id] {
-                if let target = WindowTarget(observed: (id, old)) { parking.retired(target) }
-                drag.retired(id, pid: old)
+            if let old = managed.target(id) {
+                parking.retired(old)
+                drag.retired(id, pid: old.pid)
             }
             if owner != nil {
                 do { try SkyLight.shared.subscribe(to: id) }
@@ -231,12 +252,7 @@ extension WindowServer {
 
         case .titleChanged(let windowId):
             TitleHash.invalidate(windowId: windowId)
-            guard let pid = managed[windowId] else { break }
-            if let title = SkyLight.shared.getWindowTitle(windowId) {
-                socketServer.send(.windowTitleChanged(windowId: windowId, pid: pid, title: title))
-            } else if let batch = AXWindowService.read([kAXTitleAttribute], windowId: windowId, pid: pid) {
-                socketServer.send(.windowTitleChanged(windowId: windowId, pid: pid, title: batch[kAXTitleAttribute].string))
-            }
+            if let event = managed.target(windowId)?.titleChange() { socketServer.send(event) }
         }
     }
 
@@ -262,8 +278,8 @@ extension WindowServer {
             // (parking is done via AX, which SkyLight doesn't resync on) —
             // read the live AX frame instead, same ground truth parking
             // itself writes to.
-            guard let pid = managed[wid], let window = WindowTarget(observed: (wid, pid)),
-                  let frame = AXWindowService.readFrame(windowId: wid, pid: pid),
+            guard let window = managed.target(wid),
+                  let frame = AXWindowService.readFrame(windowId: wid, pid: window.pid),
                   isAlreadyParked(frame, screens: screens),
                   let home = homeScreen(for: frame, among: screens)
             else { continue }

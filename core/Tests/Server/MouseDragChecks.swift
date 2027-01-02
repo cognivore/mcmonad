@@ -37,6 +37,11 @@ final class MouseDragChecks {
         let (target, frame) = try #require(MouseDragHandler.hit(at: initial.origin, in: windows, excluding: 99))
         #expect(target.windowId == 7 && target.pid == 41)
         #expect(frame == initial)
+        for key in [kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer] {
+            var bad = row(7, 41)
+            bad[key as String] = NSNumber(value: key != kCGWindowLayer)
+            #expect(MouseDragHandler.hit(at: initial.origin, in: [bad], excluding: 99) == nil)
+        }
         let outside = CGPoint(x: initial.maxX, y: initial.midY)
         #expect(MouseDragHandler.hit(at: outside, in: windows, excluding: 99) == nil)
     }

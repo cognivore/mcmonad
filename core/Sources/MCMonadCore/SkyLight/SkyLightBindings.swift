@@ -241,18 +241,6 @@ final class SkyLight: Sendable {
         _reenableUpdate(getMainConnectionID())
     }
 
-    // MARK: - Window title (via CGWindowListCopyWindowInfo)
-
-    func getWindowTitle(_ windowId: UInt32) -> String? {
-        guard let windowList = CGWindowListCopyWindowInfo(
-            .optionIncludingWindow,
-            CGWindowID(windowId)
-        ) as? [[String: Any]],
-              let title = windowList.first?[kCGWindowName as String] as? String
-        else { return nil }
-        return title
-    }
-
     // MARK: - Notifications
 
     // Keep a single C function pointer per ABI for both installation and removal.

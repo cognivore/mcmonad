@@ -1,4 +1,5 @@
 import Foundation
+import MCWindowModel
 
 /// Owners of the windows already offered to the brain, including windows
 /// ignored by a user hook. AX observes each owning application exactly once.
@@ -18,6 +19,10 @@ struct ManagedWindows {
     subscript(_ id: UInt32) -> pid_t? { owners[id] }
 
     /// Changing owners also retires the previous owner's observation.
+    func target(_ id: UInt32) -> WindowTarget? {
+        owners[id].flatMap { WindowTarget(observed: (id, $0)) }
+    }
+
     mutating func setOwner(_ owner: pid_t?, for id: UInt32) -> [Tracking] {
         guard owner != owners[id] else { return [] }
         var actions: [Tracking] = []

@@ -46,10 +46,7 @@ package struct AXAttribute {
 
     package var string: String? { value as? String }
 
-    package var number: NSNumber? {
-        guard let value, CFGetTypeID(value) == CFNumberGetTypeID() else { return nil }
-        return value as? NSNumber
-    }
+    package var number: NSNumber? { cfNumber(value) }
 
     /// The Swift array bridge alone can accept NSNull as an AXUIElement.
     /// Check the entire list before using even its first item.

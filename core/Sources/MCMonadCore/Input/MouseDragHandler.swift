@@ -106,10 +106,8 @@ final class MouseDragHandler {
 
     static func hit(at point: CGPoint, in windows: [[String: Any]], excluding myPid: pid_t) -> (WindowTarget, CGRect)? {
         for info in windows {
-            guard info[kCGWindowLayer as String] as? Int == 0,
-                  let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != myPid,
-                  let id = info[kCGWindowNumber as String] as? UInt32,
-                  let target = WindowTarget(observed: (id, pid)),
+            guard cfNumber(info[kCGWindowLayer as String]) as? Int == 0,
+                  let target = WindowTarget(record: info), target.pid != myPid,
                   let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   frame.contains(point)

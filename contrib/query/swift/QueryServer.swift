@@ -88,7 +88,7 @@ package final class QueryServer: Sendable {
     private let enqueue: @Sendable (IPCEvent) -> Void
     private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
     private let openLink: @MainActor @Sendable (WebLink, [Int32]) -> Bool
-    private let waiters = PendingReplies<CGRect, [UInt32]>()
+    private let waiters = PendingReplies<(frame: CGRect, count: Int, eligible: Set<UInt32>), [UInt32]>()
     private let latest = OSAllocatedUnfairLock<OverlaySnapshot?>(initialState: nil)
 
     package init(
@@ -112,11 +112,13 @@ package final class QueryServer: Sendable {
     }
 
     package func deliver(screenFrame: CGRect, windowIds: [UInt32]) {
-        // Legacy replies echo the frame. Tolerate JSON round-trip noise
-        // below half a point on each component.
-        waiters.deliver(windowIds) { frame in
+        // The brain selects from the facts we sent. Match the oldest
+        // compatible call within half a point. Legacy replies have no ticket,
+        // so equally plausible answers for the same frame are indistinguishable.
+        waiters.deliver(windowIds) { frame, count, eligible in
             abs(frame.minX - screenFrame.minX) < 0.5 && abs(frame.minY - screenFrame.minY) < 0.5
                 && abs(frame.width - screenFrame.width) < 0.5 && abs(frame.height - screenFrame.height) < 0.5
+                && windowIds.count <= count && windowIds.allSatisfy(eligible.contains)
         }
     }
 
@@ -163,23 +165,22 @@ package final class QueryServer: Sendable {
         }
     }
 
-    /// Put a link to the router on the main thread. If that is too busy to
-    /// take it within two seconds the helper opens the link itself, and the
-    /// late turn finds the offer withdrawn, so no link opens twice.
-    private func offer(_ request: OpenLinkRequest) -> Bool {
+    /// Either the worker withdraws the route or the main queue takes it.
+    /// The queued turn retains no link once withdrawn. Once routing starts
+    /// the worker must wait for its answer before suggesting a fallback.
+    func offer(_ request: OpenLinkRequest, until deadline: DispatchTime = .now() + .seconds(2)) -> Bool {
         guard let link = WebLink(request.openLink) else { return false }
-        let state = OSAllocatedUnfairLock(initialState: (settled: false, accepted: false))
+        let route: @MainActor @Sendable () -> Bool = { self.openLink(link, request.senderPids) }
+        let state = OSAllocatedUnfairLock(initialState: (route: Optional(route), accepted: false))
         let answered = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
-            let mine = state.withLock { s in defer { s.settled = true }; return !s.settled }
-            guard mine else { return }
-            let accepted = MainActor.assumeIsolated { self.openLink(link, request.senderPids) }
+            guard let route = state.withLock({ .now() < deadline ? $0.route.take() : nil }) else { return }
+            let accepted = route()
             state.withLock { $0.accepted = accepted }
             answered.signal()
         }
-        if answered.wait(timeout: .now() + 2) == .timedOut {
-            let withdrawn = state.withLock { s in defer { s.settled = true }; return !s.settled }
-            if withdrawn { return false }
+        if answered.wait(timeout: deadline) == .timedOut {
+            if state.withLock({ $0.route.take() }) != nil { return false }
             answered.wait()
         }
         return state.withLock { $0.accepted }
@@ -201,7 +202,8 @@ package final class QueryServer: Sendable {
             return IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live))
         }
         guard !facts.isEmpty else { return [] }
-        let outcome = waiters.query(frame, timeout: .milliseconds(250)) {
+        let eligible = Set(facts.lazy.map(\.windowId))
+        let outcome = waiters.query((frame, facts.count, eligible), timeout: .milliseconds(250)) {
             enqueue(.ignoredAttributionQuery(screenFrame: frame, windows: facts))
         }
         guard case .received(let reply) = outcome else {

@@ -173,9 +173,36 @@ enum WorkspaceControlChecks {
         }
     }
 
+    @MainActor @Test static func withdrawnLinkReleasesTheRouterBeforeTheQueuedTurn() async throws {
+        // Keep the main queue occupied until the deadline, then inspect the
+        // retained state before allowing the late callback to run.
+        final class Payload: Sendable {}
+        weak var held: Payload?
+        do {
+            let item = Payload()
+            held = item
+            let query = QueryServer(
+                enqueue: { _ in Issue.record("Link offers must not be sent over the brain socket.") },
+                readFrame: { _, _ in Issue.record("A link offer must not read AX frames."); return nil },
+                openLink: { [item] _, _ in
+                    withExtendedLifetime(item) {
+                        Issue.record("A withdrawn offer must never reach the router.")
+                        return true
+                    }
+                }
+            )
+            let accepted = try query.offer(.init(link: #require(.init("https://example.org/")), senderPids: []),
+                                           until: .now())
+            #expect(!accepted)
+        }
+        #expect(held == nil)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
     @MainActor @Test static func attributionUsesTheEchoedFrame() async throws {
         let target = CGRect(x: 0, y: 0, width: 10, height: 10)
-        // Reply inline so tests occupying AppKit cannot consume the real 250 ms budget.
+        // Withhold the first answer until the next query for the same frame.
+        // Reply inline to the second so AppKit load cannot consume its budget.
         let recipient = OSAllocatedUnfairLock(initialState: Optional<QueryServer>.none)
         defer { recipient.withLock { $0 = nil } }
         let query = QueryServer(
@@ -185,24 +212,29 @@ enum WorkspaceControlChecks {
                     return
                 }
                 #expect(frame == target)
+                if facts.map(\.windowId) == [70] { return }
                 #expect(facts.map(\.windowId) == [71])
                 #expect(facts.map(\.pid) == [12])
                 let server = recipient.withLock { $0 }
-                server?.deliver(screenFrame: frame.offsetBy(dx: 0.5, dy: 0), windowIds: [9])
+                server?.deliver(screenFrame: frame, windowIds: [70]) // impossible for the second probe
+                server?.deliver(screenFrame: frame, windowIds: [71, 71]) // more than the offered facts
+                server?.deliver(screenFrame: frame.offsetBy(dx: 0.5, dy: 0), windowIds: [])
                 server?.deliver(screenFrame: frame.offsetBy(dx: 0, dy: 0.49), windowIds: [71])
-                server?.deliver(screenFrame: frame, windowIds: [72])
+                server?.deliver(screenFrame: frame, windowIds: [])
             },
-            readFrame: { wid, pid in wid == 71 && pid == 12 ? target : nil },
+            readFrame: { wid, pid in (wid == 70 || wid == 71) && pid == 12 ? target : nil },
             openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
         )
         recipient.withLock { $0 = query }
-        let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: Data(#"{"windowId":71,"pid":12}"#.utf8))
-        query.update(OverlaySnapshot(debugOverlays: false, screens: [
-            OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
-        ], hiddenWorkspaces: [], ignoredWindows: [live]))
-        let screen = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#
-        let response = try await exchange(screen + "\n", with: query)
-        #expect(response == "{\"windowIds\":[71]}\n")
+        let screen = OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
+        for (id, expected) in [(70, "[]"), (71, "[71]")] {
+            let item = Data(#"{"windowId":\#(id),"pid":12}"#.utf8)
+            let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: item)
+            query.update(OverlaySnapshot(debugOverlays: false, screens: [screen], hiddenWorkspaces: [], ignoredWindows: [live]))
+            let request = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#
+            let response = try await exchange(request + "\n", with: query)
+            #expect(response == "{\"windowIds\":\(expected)}\n")
+        }
     }
 
     @MainActor @Test static func oneCallPerClientPreservesBothLegacyProtocols() async throws {
@@ -226,7 +258,7 @@ enum WorkspaceControlChecks {
         let query = QueryServer(
             enqueue: { event in Task { @MainActor in send(event) } },
             readFrame: { _, _ in nil },
-            openLink: { _, pids in links.append(pids); return true }
+            openLink: { _, pids in links.append(pids); return !pids.isEmpty }
         )
         control = query.control
         let screen = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10},"args":["v1","view","o8"]}"#
@@ -234,10 +266,13 @@ enum WorkspaceControlChecks {
         let status = #"["v1","status"]"#
         let windowReply = try await exchange(screen + "\n", with: query)
         let linkReply = try await exchange(browser + "\n", with: query)
+        let noSender = #"{"openLink":"https://example.org/","senderPids":[]}"#
+        let refused = try await exchange(noSender + "\n", with: query)
         let incomplete = try await exchange(status, with: query)
         let statusReply = try await exchange(" \t" + status + "\n" + status + "\n", with: query)
         #expect(windowReply == "{\"windowIds\":[]}\n")
         #expect(linkReply == "{\"accepted\":true}\n")
+        #expect(refused == "{\"accepted\":false}\n")
         #expect(incomplete.isEmpty)
         #expect(statusReply == reply + "\n")
         #expect(commands == [["v1", "status"]])
@@ -252,7 +287,7 @@ enum WorkspaceControlChecks {
             #expect(failure(Data(rejected.utf8)) == "InvalidRequest")
         }
         #expect(commands == [["v1", "status"], guardedStatus, view, shift])
-        #expect(links == [[41]])
+        #expect(links == [[41], []])
     }
 
     @MainActor @Test static func ambiguousObjectRequestsTriggerNoEffects() async throws {

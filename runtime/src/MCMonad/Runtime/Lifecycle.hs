@@ -205,27 +205,25 @@ unmanage w = do
             , windowMetadata = M.delete w (windowMetadata s)
             }
         io $ logTS $ "IGNORED: removed " ++ show w ++ " (destroyed)"
-    when (W.member w ws) $ do
+    -- A placement proves membership. Capture its native geometry before deletion.
+    forM_ (placementOf w ws) $ \place -> do
         now <- io getCurrentTime
-        when (W.peek ws == Just w) $
-            modify $ \s -> s { suppressFrontAppUntil = Just (armKillChurnSuppression now) }
-        let lastOfPid = not (any (\o -> o /= w && wrPid o == wrPid w)
-                                 (stackWindows ws))
-        natives <- gets nativeFloats
-        forM_ (placementOf w ws) $ \place -> do
-            -- Reclaiming the exact ID also restores native geometry.
-            let !departed = Departed place (M.lookup w natives)
-                rememberWindow = remember reclaimOriginTTL reclaimOriginCap now w departed
-                rememberOwner = remember unmanagedOriginTTL unmanagedOriginCap now (wrPid w) (pwTag place)
-            modify $ \s -> s
-                { reclaimOrigin = rememberWindow (reclaimOrigin s)
-                , unmanagedOrigin = if lastOfPid then rememberOwner (unmanagedOrigin s) else unmanagedOrigin s
-                }
+        native <- gets (M.lookup w . nativeFloats)
+        let !departed = Departed place native
+            sibling other = other /= w && wrPid other == wrPid w
+            rememberOwner
+                | any sibling (stackWindows ws) = id
+                | otherwise = remember unmanagedOriginTTL unmanagedOriginCap now (wrPid w) (pwTag place)
         modify $ \s -> s
-            { sticky           = S.delete w (sticky s)
-            , scratchpads      = M.filter (/= w) (scratchpads s)
-            , windowMetadata   = M.delete w (windowMetadata s)
-            , parkRetries      = M.delete w (parkRetries s)
+            { reclaimOrigin = remember reclaimOriginTTL reclaimOriginCap now w departed (reclaimOrigin s)
+            , unmanagedOrigin = rememberOwner (unmanagedOrigin s)
+            , suppressFrontAppUntil = if W.peek ws == Just w
+                then Just (armKillChurnSuppression now)
+                else suppressFrontAppUntil s
+            , sticky = S.delete w (sticky s)
+            , scratchpads = M.filter (/= w) (scratchpads s)
+            , windowMetadata = M.delete w (windowMetadata s)
+            , parkRetries = M.delete w (parkRetries s)
             }
         -- W.delete' would leave the dead window's floating entry behind.
         windows (W.delete w)

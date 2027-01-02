@@ -241,8 +241,7 @@ enum AskRunnerChecks {
         }
         // Kept in memory only: still in the ledger, no longer in the log.
         let quiet = logged.count
-        var memoryOnly = ClaudeAccess.Settings(cli: good, codexCLI: codexGood)
-        memoryOnly.retention.receipts = .memory
+        let memoryOnly = ClaudeAccess.Settings(cli: good, codexCLI: codexGood, retention: .init(receipts: .memory))
         _ = await run(memoryOnly)
         try #require(logged.count == quiet && ledger.recent()[0].end == .answered && ledger.retention.receipts == .memory)
         // A key command that exits but leaves a child holding its output

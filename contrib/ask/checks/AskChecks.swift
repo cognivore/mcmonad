@@ -130,6 +130,37 @@ enum AskChecks {
         precondition(plain.closedWindows == nil && !Ask.prompt(for: plain).contains("closed_windows"))
     }
 
+    @Test static func checkSettingsBoundary() {
+        func parse(_ json: String) -> Result<ClaudeAccess.Settings, ClaudeAccess.Problem> {
+            ClaudeAccess.parse(Data(json.utf8))
+        }
+        let defaults = ClaudeAccess.Settings()
+        for value in ["24", "24.0", "2.4e1"] {
+            #expect(parse(#"{"retention":{"hours":\#(value)}}"#) == .success(defaults))
+        }
+        let invalid = [
+            #"{"retention":{"hours":1.0000000000000001}}"#,
+            #"{"retention":{"hours":167.9999999999999999}}"#,
+            #"{"retention":{"hours":null}}"#,
+            #"{"sdk":{"oauthTokenFile":"~/config\u0000hidden"}}"#,
+            #"{"sdk":{"oauthTokenCommand":["helper","a\u0000b"]}}"#,
+            #"{"codex":{"cli":"/user\u0000file"}}"#,
+            #"{"sdk":{"cli":"/usr/bin/name\u0000suffix"}}"#,
+            #"{"sdk":{"unexpected-private-setting":"anything"}}"#,
+            #"{"unexpected-private-setting":{}}"#
+        ]
+        for json in invalid {
+            guard case .failure(let why) = parse(json) else {
+                Issue.record("Accepted invalid settings: \(json)")
+                continue
+            }
+            #expect(!why.why.contains("unexpected-private-setting"))
+        }
+        if case .success = ClaudeAccess.credential(String(repeating: "a", count: 40) + "\0") {
+            Issue.record("A token containing a NUL cannot be passed to a child process")
+        }
+    }
+
     @Test static func checkClaudeAccess() {
         func parse(_ json: String) -> Result<ClaudeAccess.Settings, ClaudeAccess.Problem> { ClaudeAccess.parse(Data(json.utf8)) }
         precondition(parse("{}") == .success(ClaudeAccess.Settings()))

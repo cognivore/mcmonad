@@ -54,89 +54,84 @@ enum ClaudeAccess {
 
     struct Settings: Equatable, Sendable {
         /// Claude's CLI.
-        var cli: String?
-        var codexCLI: String?
-        var oauthToken: Secret?
-        var retention = Ask.Retention()
+        private(set) var cli: String?
+        private(set) var codexCLI: String?
+        private(set) var oauthToken: Secret?
+        private(set) var retention = Ask.Retention()
     }
 
     static func settingsPath(home: String) -> String { home + "/.config/mcmonad/claude.json" }
 
-    /// The settings in `data`, or why they are not usable.
+    // The entire file has two levels of keys. Decode them as dictionaries
+    // so an unrecognised key cannot silently switch off a privacy setting.
+    private enum Value: Decodable {
+        case text(String), command([String]), number(Decimal), invalid
+
+        init(from decoder: Decoder) throws {
+            let input = try decoder.singleValueContainer()
+            if let text = try? input.decode(String.self) { self = .text(text) }
+            else if let command = try? input.decode([String].self) { self = .command(command) }
+            else if let number = try? input.decode(Decimal.self) { self = .number(number) }
+            else { self = .invalid }
+        }
+    }
+
     static func parse(_ data: Data) -> Result<Settings, Problem> {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return .failure(Problem("not a JSON object"))
-        }
-        for key in root.keys where !["codex", "sdk", "retention"].contains(key) { return .failure(Problem("unknown key \"\(key)\"")) }
-        var settings = Settings()
-        if let codex = root["codex"] {
-            guard let codex = codex as? [String: Any] else { return .failure(Problem("\"codex\" is not an object")) }
-            for key in codex.keys where key != "cli" { return .failure(Problem("unknown key \"codex.\(key)\"")) }
-            if let cli = codex["cli"] {
-                guard let cli = cli as? String, cli.hasPrefix("/") else { return .failure(Problem("\"codex.cli\" is not an absolute path")) }
-                settings.codexCLI = cli
+        Result { () throws(Problem) in
+            typealias Section = [String: Value]
+            guard let root = try? JSONDecoder().decode([String: Section].self, from: data) else {
+                throw Problem("Expected a JSON object with an object for each settings section")
             }
-        }
-        if let sdk = root["sdk"] {
-            guard let sdk = sdk as? [String: Any] else { return .failure(Problem("\"sdk\" is not an object")) }
-            for key in sdk.keys where !["cli", "oauthTokenCommand", "oauthTokenFile"].contains(key) {
-                return .failure(Problem("unknown key \"sdk.\(key)\""))
+            let keys: [String: Set<String>] = [
+                "codex": ["cli"], "sdk": ["cli", "oauthTokenCommand", "oauthTokenFile"], "retention": ["receipts", "hours"]
+            ]
+            for (section, values) in root {
+                guard let fields = keys[section] else { throw Problem("Expected only codex, sdk and retention sections") }
+                for name in values.keys where !fields.contains(name) {
+                    // Unknown names, like values, may themselves contain personal data.
+                    if name == "apiKey" { throw Problem("unknown key \"\(section).apiKey\"") }
+                    throw Problem("unknown key in \(section). Expected \(fields.sorted().joined(separator: ", "))")
+                }
             }
-            if let cli = sdk["cli"] {
-                guard let cli = cli as? String, cli.hasPrefix("/") else { return .failure(Problem("\"sdk.cli\" is not an absolute path")) }
-                settings.cli = cli
-            }
-            switch secret(sdk, command: "oauthTokenCommand", file: "oauthTokenFile", in: "sdk") {
-            case .failure(let problem): return .failure(problem)
-            case .success(let s): settings.oauthToken = s
-            }
-        }
-        if let retention = root["retention"] {
-            switch parseRetention(retention) {
-            case .failure(let problem): return .failure(problem)
-            case .success(let r): settings.retention = r
-            }
-        }
-        return .success(settings)
-    }
 
-    private static func parseRetention(_ value: Any) -> Result<Ask.Retention, Problem> {
-        guard let o = value as? [String: Any] else { return .failure(Problem("\"retention\" is not an object")) }
-        for key in o.keys where !["receipts", "hours"].contains(key) {
-            return .failure(Problem("unknown key \"retention.\(key)\""))
-        }
-        var retention = Ask.Retention()
-        if let v = o["receipts"] {
-            guard let s = v as? String, let r = Ask.Retention.Receipts(rawValue: s) else {
-                return .failure(Problem("\"retention.receipts\" is neither \"memory\" nor \"log\""))
+            func path(_ value: Value?, _ name: String, allowHome: Bool = false) throws(Problem) -> String? {
+                guard let value else { return nil }
+                guard case .text(let path) = value, !path.utf8.contains(0),
+                      path.hasPrefix("/") || (allowHome && path.hasPrefix("~/")) else {
+                    throw Problem("\"\(name)\" must be an absolute path without a NUL byte")
+                }
+                return path
             }
-            retention.receipts = r
-        }
-        if let v = o["hours"] {
-            // A JSON true is an NSNumber too; it is not a number of hours.
-            guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
-                  let hours = Int(exactly: n.doubleValue), Ask.Retention.hourRange.contains(hours) else {
-                return .failure(Problem("\"retention.hours\" is not a whole number from 1 to 168"))
-            }
-            retention.hours = hours
-        }
-        return .success(retention)
-    }
 
-    private static func secret(_ o: [String: Any], command: String, file: String, in section: String) -> Result<Secret?, Problem> {
-        switch (o[command], o[file]) {
-        case (nil, nil): return .success(nil)
-        case (.some, .some): return .failure(Problem("\"\(section)\" names both \(command) and \(file)"))
-        case (let argv?, nil):
-            guard let argv = argv as? [String], !argv.isEmpty, !argv[0].isEmpty else {
-                return .failure(Problem("\"\(section).\(command)\" is not a non-empty list of strings"))
+            let token: Secret?
+            let sdk = root["sdk", default: [:]]
+            if let command = sdk["oauthTokenCommand"] {
+                guard sdk["oauthTokenFile"] == nil else { throw Problem("\"sdk\" names both oauthTokenCommand and oauthTokenFile") }
+                guard case .command(let argv) = command, let name = argv.first, !name.isEmpty,
+                      argv.allSatisfy({ !$0.utf8.contains(0) }) else {
+                    throw Problem("\"sdk.oauthTokenCommand\" needs a program and string arguments without NUL bytes")
+                }
+                token = .command(argv)
+            } else {
+                token = try path(sdk["oauthTokenFile"], "sdk.oauthTokenFile", allowHome: true).map(Secret.file)
             }
-            return .success(.command(argv))
-        case (nil, let path?):
-            guard let path = path as? String, path.hasPrefix("/") || path.hasPrefix("~/") else {
-                return .failure(Problem("\"\(section).\(file)\" is not an absolute path"))
+
+            var retention = Ask.Retention()
+            if let raw = root["retention"]?["receipts"] {
+                guard case .text(let text) = raw, let receipts = Ask.Retention.Receipts(rawValue: text) else {
+                    throw Problem("\"retention.receipts\" is neither \"memory\" nor \"log\"")
+                }
+                retention.receipts = receipts
             }
-            return .success(.file(path))
+            if let raw = root["retention"]?["hours"] {
+                guard case .number(let n) = raw, let hours = Int(exactly: NSDecimalNumber(decimal: n)),
+                      Ask.Retention.hourRange.contains(hours), n == Decimal(hours) else {
+                    throw Problem("\"retention.hours\" is not a whole number from 1 to 168")
+                }
+                retention.hours = hours
+            }
+            return try Settings(cli: path(sdk["cli"], "sdk.cli"), codexCLI: path(root["codex"]?["cli"], "codex.cli"),
+                                oauthToken: token, retention: retention)
         }
     }
 
@@ -145,6 +140,7 @@ enum ClaudeAccess {
     static func credential(_ raw: String) -> Result<String, Problem> {
         var s = raw
         while s.hasSuffix("\n") || s.hasSuffix("\r") { s.removeLast() }
+        guard !s.utf8.contains(0) else { return .failure(Problem("contains a NUL byte")) }
         guard !s.contains(where: \.isWhitespace) else { return .failure(Problem("contains whitespace")) }
         guard (32...512).contains(s.count) else { return .failure(Problem("is \(s.count) characters, not 32 to 512")) }
         return .success(s)

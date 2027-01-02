@@ -17,6 +17,9 @@ import Data.Word (Word32)
 import MCMonad
     ( Layout(..), LayoutClass(..), MConfig(..), Rectangle(..), WindowRef(..)
     , defaultConfig, io, queryFocusedWindow, windows )
+import MCMonad.Core (MState(..), gets)
+import MCMonad.IPC (Command(SetDebugOverlays), WindowInfo(..), sendToCore)
+import MCMonad.Operations (handleManagedReplacement)
 import qualified XMonad.StackSet as W
 
 import Replay
@@ -41,11 +44,21 @@ main = replayWith config "layout contract" replay
   where
     config = defaultConfig
         { layoutHook = Layout Custom
-        , mcKeys = const (Map.fromList [((0,0), windows duplicate), ((0,1), busyHook)])
+        , mcKeys = const (Map.fromList [((0,0), windows duplicate), ((0,1), busyHook), ((0,2), replace)])
         }
     -- The query lets the parent terminate us in the middle of a hook.
     -- A swallowed stop would outlast the replay's 15-second timeout.
     busyHook = queryFocusedWindow (const (pure ())) >> io (threadDelay 60_000_000)
+    -- Use the real replacement handler without a race against the
+    -- native event coalescing deadline. Return the result over the socket.
+    replace = do
+        let old = WindowRef 5 42
+            next = WindowInfo 8 42 Nothing Nothing Nothing Nothing False False True True (Rectangle 0 0 600 800)
+        watched <- gets (Map.member old . parkRetries)
+        handleManagedReplacement old next
+        clean <- gets $ \s -> Map.notMember old (parkRetries s)
+            && W.member (WindowRef 8 42) (windowset s) && not (W.member old (windowset s))
+        sendToCore (SetDebugOverlays (watched && clean))
     duplicate ws = ws { W.hidden = W.workspace (W.current ws) : W.hidden ws }
 
 command :: Object -> Maybe Text
@@ -109,6 +122,19 @@ replay brain = do
     readback 6 42 target (target {rect_w = 601})
     readback 6 42 target wrong
     resends 1
+    -- In contrast to an app-owned popup, a tile still owes its layout
+    -- the requested frame until that frame is reported.
+    let report frame = event brain "window-frame-changed" ["windowId" .= (6 :: Int), "frame" .= frame]
+    report wrong
+    resends 1
+    report target
+    report wrong
+    resends 0
+    event brain "window-frame-changed" ["windowId" .= (5 :: Int), "frame" .= screenFrame]
+    event brain "hotkey-pressed" ["hotkeyId" .= (2 :: Int)]
+    replaced <- through brain ((== Just "set-debug-overlays") . command)
+    unless ([on | o <- replaced, Just on <- [parseMaybe (.: "on") o]] == [True]) $
+        fail "Replacing an omitted window must preserve its slot and retire its parking attempts."
     -- An empty layout is legal even when the arriving tile has focus.
     -- No command can ask the daemon to bring a parked window back.
     event brain "window-created"

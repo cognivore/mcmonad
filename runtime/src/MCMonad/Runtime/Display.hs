@@ -2,7 +2,7 @@
 -- and layout messages, goes through the same checked transition.
 module MCMonad.Runtime.Display
     ( windows, followScreen, warpToFocus, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
-    , sendMessage, sendMessageWithNoRefresh
+    , acceptFrame, sendMessage, sendMessageWithNoRefresh
     ) where
 
 import Control.Exception (Exception(..), evaluate, throwIO)
@@ -168,6 +168,21 @@ reassertHiddenWindows = do
     let toHide = K.hiddenWindows stickySet ws ++ filter (`S.notMember` shown) (visibleScreenWindows ws)
     unless (null toHide) $ sendToCore (HideWindows toHide)
 
+-- A completed move, a manual drop and a live native position all end
+-- the previous request. Only an app-owned float records the new frame.
+acceptFrame :: WindowRef -> Rectangle -> M ()
+acceptFrame w rect = do
+    let wid = wrWindowId w
+    prior <- gets (M.lookup wid . frameRepairs)
+    modify $ \s -> s
+        { nativeFloats = M.adjust (const rect) w (nativeFloats s)
+        , movingNatives = S.delete w (movingNatives s)
+        , frameRepairs = M.delete wid (frameRepairs s) }
+    forM_ prior $ \r -> do
+        let settled = frPid r == wrPid w && repairStep (frWant r) rect (frAttempts r) == RepairForget
+            outcome = if settled then " settled after " else " superseded after "
+        io $ logTS $ "REPAIR: " ++ show wid ++ outcome ++ show (frAttempts r) ++ " attempt(s)"
+
 -- | Ignore stale readbacks and retry a refused move through a full
 -- layout pass. A lone frame command can fail while an app changes screens.
 repairFrame :: Word32 -> Int32 -> Rectangle -> Rectangle -> M ()
@@ -182,10 +197,7 @@ repairFrame wid pid want actual = do
         let attempts = maybe 0 frAttempts prior
             remember entry = modify $ \s -> s { frameRepairs = M.insert wid entry (frameRepairs s) }
         case repairStep want actual attempts of
-            RepairForget -> do
-                modify $ \s -> s { frameRepairs = M.delete wid (frameRepairs s) }
-                when (attempts > 0) $ io $ logTS $
-                    "REPAIR: " ++ show wid ++ " settled after " ++ show attempts ++ " attempt(s)"
+            RepairForget -> acceptFrame wr want
             RepairDone -> forM_ (prior >>= exhaustRepair) $ \refused -> do
                 remember refused
                 io $ logTS $ "REPAIR: window " ++ show wid ++ " of pid " ++ show pid

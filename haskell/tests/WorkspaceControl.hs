@@ -244,8 +244,9 @@ replayDisplays brain = do
         right = Rectangle 1360 0 500 450
         moved = Rectangle 129 23 490 440
         report r = event brain "window-frame-changed" ["windowId" .= popup, "frame" .= r]
-        refused = event brain "window-frame-defied"
-            ["windowId" .= popup, "pid" .= (401::Int), "want" .= left, "frame" .= right]
+        readback actual = event brain "window-frame-defied"
+            ["windowId" .= popup, "pid" .= (401::Int), "want" .= left, "frame" .= actual]
+        refused = readback right
         shift from to = ["shift", show popup, "401", from, to]
         check :: [String] -> [Rectangle] -> IO ()
         check args wanted = do
@@ -271,7 +272,13 @@ replayDisplays brain = do
     report (Rectangle 2799 770 500 450)
     report right
     check (shift "o8" "o8") []
-    replicateM_ 3 (refused >> check (shift "o8" "o8") [left])
+    refused >> check (shift "o8" "o8") [left]
+    -- During the next AX write, two old notifications must not spend
+    -- the remaining retries before the daemon can verify the result.
+    report (Rectangle 2799 770 500 450)
+    report right
+    check (shift "o8" "o8") []
+    replicateM_ 2 (refused >> check (shift "o8" "o8") [left])
     refused >> check (shift "o8" "o8") []
     report left
     check (shift "o8" "0") [right]
@@ -287,7 +294,11 @@ replayDisplays brain = do
         ["windowId" .= popup, "pid" .= (401::Int), "frame" .= right]
     check (shift "0" "0") []
     check (shift "0" "o8") [left]
-    report left
+    -- A delayed readback can be the only acknowledgment of an AX
+    -- write. Once it lands, an older defiance cannot restart that move.
+    readback left
+    refused
+    check (shift "o8" "o8") []
     report right
     check (shift "0" "0") []
     putStrLn "Popup replay passed across hidden and visible workspaces, parking and a manual drag."

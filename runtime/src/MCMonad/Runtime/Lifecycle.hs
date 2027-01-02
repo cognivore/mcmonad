@@ -237,6 +237,7 @@ handleManagedReplacement old winfo = do
                            then S.insert new (S.delete old (sticky s))
                            else sticky s
             , scratchpads = M.map (\w -> if w == old then new else w) (scratchpads s)
+            , parkRetries = M.delete old (parkRetries s)
             , windowMetadata = M.insert new (metadataFromInfo winfo)
                                    (M.delete old (windowMetadata s))
             }

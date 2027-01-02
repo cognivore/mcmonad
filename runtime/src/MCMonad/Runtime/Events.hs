@@ -4,6 +4,7 @@ module MCMonad.Runtime.Events (eventLoop, handleEvent, pairBurst) where
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, forever, guard, unless, when)
+import Control.Monad.State (get)
 import Data.Int (Int32)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
@@ -18,6 +19,7 @@ import MCMonad.IPC
 import MCMonad.Kernel (Desktop, stackWindows, canReplace)
 import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Runtime.Config (MConfig(..))
+import MCMonad.Runtime.Display (acceptFrame)
 import qualified MCMonad.Runtime.Focus as Focus
 import MCMonad.Runtime.Operations
 import MCMonad.Wire.Event (windowRef)
@@ -152,14 +154,25 @@ destroyed wid = do
 
 frameChanged :: Word32 -> Rectangle -> M ()
 frameChanged wid rect = do
-    repair <- gets (Map.lookup wid . frameRepairs)
-    forM_ repair $ \r -> repairFrame wid (frPid r) (frWant r) rect
-    ws <- gets windowset
-    let screens = map (screenRect . W.screenDetail) (W.screens ws)
-    unless (frameIsParked screens rect) $
-        forM_ (findByWindowId wid (stackWindows ws)) $ \w -> do
-            shown <- gets (Set.member w . mapped)
-            if shown then observeNative w rect ws else retryParking w
+    s <- get
+    let ws = windowset s
+        screens = map (screenRect . W.screenDetail) (W.screens ws)
+        observe w
+            | Set.notMember w (mapped s) = retryParking w
+            | Map.notMember w (nativeFloats s) = pure ()
+            -- A delayed frame from the old screen is not a title-bar drag.
+            | Set.member w (movingNatives s), Just _ <- crossed = pure ()
+            | otherwise = do
+                acceptFrame w rect
+                forM_ crossed $ \tag -> windows (W.shiftWin tag w)
+          where crossed = crossedScreenTag w rect ws
+    -- A layout owns a tile's size. An app owns its native window, so
+    -- only a verified refusal can spend a cross-display move retry.
+    case Map.lookup wid (frameRepairs s) of
+        Just r | Map.member (WindowRef wid (frPid r)) (windowRects s) ->
+            repairFrame wid (frPid r) (frWant r) rect
+        _ -> unless (frameIsParked screens rect) $
+            forM_ (findByWindowId wid (stackWindows ws)) observe
 
 -- A native fullscreen transition can un-park many windows in one
 -- silent sweep. One straggler's report is enough to reassert them all.
@@ -171,19 +184,6 @@ retryParking w = do
         modify $ \s -> s { parkRetries = Map.insert w retries (parkRetries s) }
         reassertHiddenWindows
 
--- Ignore the old display's delayed frame during a move. Otherwise keep
--- the app's position and follow title-bar drags across screens.
-observeNative :: WindowRef -> Rectangle -> WindowSet -> M ()
-observeNative w rect ws = do
-    native <- gets (Map.member w . nativeFloats)
-    moving <- gets (Set.member w . movingNatives)
-    let crossed = crossedScreenTag w rect ws
-    when (native && (not moving || crossed == Nothing)) $ do
-        modify $ \s -> s
-            { nativeFloats = Map.insert w rect (nativeFloats s)
-            , movingNatives = Set.delete w (movingNatives s) }
-        forM_ crossed $ \tag -> windows (W.shiftWin tag w)
-
 -- Option-drag transfers both membership and geometry.
 dropped :: WindowRef -> Rectangle -> M ()
 dropped w rect = do
@@ -194,7 +194,5 @@ dropped w rect = do
         case relativeFrame (W.screenDetail destination) rect of
             Nothing -> io $ logTS "Cannot represent this drop on the destination display. Keeping the previous placement. Retry the drag."
             Just relative -> do
-                modify $ \s -> s
-                    { nativeFloats = Map.adjust (const rect) w (nativeFloats s)
-                    , movingNatives = Set.delete w (movingNatives s) }
+                acceptFrame w rect
                 windows (W.float w relative . W.shiftWin tag w)

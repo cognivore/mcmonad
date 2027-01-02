@@ -5,6 +5,15 @@ import Testing
 enum SearchChecks {
     // MARK: TextSearch
 
+    @Test static func fuzzyScoresUseCharacterPositionsAndConsecutiveRuns() {
+        #expect(FuzzyMatch.score(query: "", in: "abc") == 0)
+        #expect(FuzzyMatch.score(query: "abc", in: "acb") == nil)
+        #expect(FuzzyMatch.score(query: "abc", in: "abc") == 114)
+        #expect(FuzzyMatch.score(query: "abc", in: "axbc") == 102)
+        #expect(FuzzyMatch.score(query: "é📘", in: "e\u{301}📘") == 72)
+        #expect(FuzzyMatch.score(query: "z", in: String(repeating: "a", count: 40) + "z") == 15)
+    }
+
     @Test static func checkTerms() {
         precondition(TextSearch.terms("Where is the deploy notes?") == ["deploy", "notes"])
         precondition(TextSearch.terms("  ") == [])
@@ -37,6 +46,17 @@ enum SearchChecks {
         let clipped = TextSearch.hit(terms: ["needle"], in: long, lower: long.lowercased(), context: 10)!
         precondition(clipped.snippet == "…xxxxxxxxx needle yyyyyyyyy…", clipped.snippet)
         precondition(clipped.ranges == [NSRange(location: 11, length: 6)], "\(clipped.ranges)")
+    }
+
+    @Test static func clippingKeepsComposedCharacters() throws {
+        let line = "prior\r\nxx🔍needle🛠️xx\nnext"
+        let hit = try #require(TextSearch.hit(terms: ["needle"], in: line, lower: line.lowercased(), context: 1))
+        #expect(hit.snippet == "…🔍needle🛠️…")
+        #expect(hit.ranges == [NSRange(location: 3, length: 6)])
+        let text = "the window header goes before this🔍hit and more"
+        let excerpt = TextSearch.excerpt(text, limit: 16, terms: ["hit"])
+        #expect(excerpt == "the wind … 🔍hit …")
+        #expect(!excerpt.contains("\u{fffd}"))
     }
 
     @Test static func checkRanges() {

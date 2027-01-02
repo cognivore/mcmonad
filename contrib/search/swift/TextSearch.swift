@@ -19,12 +19,12 @@ package enum TextSearch {
     /// characters, punctuation trimmed, stopwords dropped. Preserves order and
     /// removes duplicates so highlight passes stay cheap.
     package static func terms(_ query: String) -> [String] {
+        let punctuation = CharacterSet(charactersIn: "-_.")
         var seen = Set<String>()
         var out: [String] = []
         for raw in query.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_" && $0 != "." }) {
-            let word = String(raw).trimmingCharacters(in: CharacterSet(charactersIn: "-_."))
-            guard word.count >= 2, !stopwords.contains(word), !seen.contains(word) else { continue }
-            seen.insert(word)
+            let word = String(raw).trimmingCharacters(in: punctuation)
+            guard word.count >= 2, !stopwords.contains(word), seen.insert(word).inserted else { continue }
             out.append(word)
         }
         return out
@@ -51,19 +51,17 @@ package enum TextSearch {
         let ns = text as NSString
         let first = ns.range(of: terms[0], options: [.caseInsensitive, .diacriticInsensitive])
         guard first.location != NSNotFound else { return nil }
-        // The line the first term sits on, clamped to `context` UTF-16 units
-        // either side of it so a long terminal line does not swallow the row.
-        var line = ns.lineRange(for: first)
-        let trimmedEnd = ns.rangeOfCharacter(from: .newlines, options: [], range: line)
-        if trimmedEnd.location != NSNotFound {
-            line = NSRange(location: line.location, length: trimmedEnd.location - line.location)
-        }
-        let start = max(line.location, first.location - context)
-        let end = min(NSMaxRange(line), NSMaxRange(first) + context)
-        let window = NSRange(location: start, length: max(0, end - start))
+        // AppKit highlights in UTF-16. Expand a clipped edge to include
+        // its whole character, without crossing the line terminator.
+        var start = 0, end = 0
+        ns.getLineStart(&start, end: nil, contentsEnd: &end, for: first)
+        let radius = max(0, min(context, ns.length))
+        let lo = max(start, first.location - radius)
+        let hi = min(end, NSMaxRange(first) + radius)
+        let window = ns.rangeOfComposedCharacterSequences(for: NSRange(location: lo, length: max(0, hi - lo)))
         var snippet = ns.substring(with: window).trimmingCharacters(in: .whitespaces)
-        if start > line.location { snippet = "…" + snippet }
-        if end < NSMaxRange(line) { snippet += "…" }
+        if window.location > start { snippet = "…" + snippet }
+        if NSMaxRange(window) < end { snippet += "…" }
         return Hit(snippet: snippet, ranges: ranges(of: terms, in: snippet))
     }
 
@@ -133,18 +131,13 @@ package enum TextSearch {
         if collapsed.count <= limit { return collapsed }
         // Keep the window header and evidence near a query word, even
         // when a long terminal diff pushed it beyond the prefix budget.
-        let ns = collapsed as NSString
-        let hits = terms.map { ns.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) }
-            .filter { $0.location != NSNotFound }
-        if let hit = hits.min(by: { $0.location < $1.location }), hit.location >= limit / 2 {
-            let head = String(collapsed.prefix(limit / 2))
-            let remaining = limit - head.count - 3
-            if remaining > 0 {
-                let start = max(0, hit.location - remaining / 3)
-                let tail = ns.substring(from: start)
-                return head + " … " + String(tail.prefix(remaining)) + "…"
-            }
-        }
-        return String(collapsed.prefix(limit)) + "…"
+        let head = collapsed.prefix(limit / 2)
+        let remaining = limit - head.count - 3
+        let hit = terms.compactMap {
+            collapsed.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive])?.lowerBound
+        }.min()
+        guard remaining > 0, let hit, hit >= head.endIndex else { return String(collapsed.prefix(limit)) + "…" }
+        let start = collapsed.index(hit, offsetBy: -(remaining / 3), limitedBy: collapsed.startIndex) ?? collapsed.startIndex
+        return String(head) + " … " + String(collapsed[start...].prefix(remaining)) + "…"
     }
 }

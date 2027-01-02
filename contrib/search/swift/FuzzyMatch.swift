@@ -9,28 +9,19 @@ package enum FuzzyMatch {
     /// otherwise a score rewarding contiguous runs and earlier matches.
     /// Both arguments are expected to be lowercased by the caller.
     package static func score(query: String, in haystack: String) -> Int? {
-        let hs = Array(haystack)
-        let qs = Array(query)
-        if qs.isEmpty { return 0 }
-        var hi = 0
+        var characters = haystack.enumerated().makeIterator()
         var score = 0
         var streak = 0
-        for qc in qs {
-            var matched = false
-            while hi < hs.count {
-                let hc = hs[hi]
-                hi += 1
-                if hc == qc {
+        for wanted in query {
+            while true {
+                guard let (offset, candidate) = characters.next() else { return nil }
+                if candidate == wanted {
                     streak += 1
-                    // Contiguous matches and matches near the start score higher.
-                    score += 10 + streak * 5 + max(0, 20 - hi)
-                    matched = true
+                    score += 10 + streak * 5 + max(0, 20 - (offset + 1))
                     break
-                } else {
-                    streak = 0
                 }
+                streak = 0
             }
-            if !matched { return nil }
         }
         return score
     }

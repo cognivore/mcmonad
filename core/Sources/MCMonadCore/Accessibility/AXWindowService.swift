@@ -157,10 +157,10 @@ struct AXFrameAttribute {
     // Prepare everything before changing the app. A position-only move
     // must work even when the window refuses all size writes.
     static func movement(to frame: CGRect, resizeFrom previous: CGRect?) -> [Self]? {
-        guard let position = Self(.position(frame.origin), for: frame) else { return nil }
-        guard let previous else { return [position] }
-        guard let size = Self(.size, for: frame) else { return nil }
-        return FramePlan.grows(frame, from: previous) ? [position, size] : [size, position]
+        guard let previous else { return Self(.position(frame.origin), for: frame).map { [$0] } }
+        let (first, second) = FramePlan.Resize(frame, from: previous).writes(to: frame)
+        guard let a = Self(first, for: frame), let b = Self(second, for: frame) else { return nil }
+        return [a, b]
     }
 
     func apply(to window: AXUIElement) -> AXError {
@@ -280,18 +280,17 @@ package final class AXWindowService {
             logger.error("AXValueCreate failed for wid=\(windowId)")
             return .err
         }
-        let suppressed = suppressEnhancedUserInterface(pids: [pid])
-        defer { restoreEnhancedUserInterface(suppressed) }
-
-        var outcome = FrameWrite.ok
-        for attribute in attributes {
-            let status = attribute.apply(to: axWindow)
-            if status != .success {
-                logger.debug("\(attribute.name) write failed for wid=\(windowId): \(status.rawValue)")
-                outcome = .err
+        return withoutEnhancedUserInterface(pids: [pid]) {
+            var outcome = FrameWrite.ok
+            for attribute in attributes {
+                let status = attribute.apply(to: axWindow)
+                if status != .success {
+                    logger.debug("\(attribute.name) write failed for wid=\(windowId): \(status.rawValue)")
+                    outcome = .err
+                }
             }
+            return outcome
         }
-        return outcome
     }
 
     // MARK: - Close window
@@ -345,35 +344,29 @@ package final class AXWindowService {
 
     // MARK: - Internal: AXEnhancedUserInterface
 
-    /// Clear AXEnhancedUserInterface on every app in `pids` where it is
-    /// currently set, returning the app elements that were cleared so the
-    /// caller can hand them to 'restoreEnhancedUserInterface' when its
-    /// geometry writes are done. While the flag is set, Chrome/Electron/
-    /// Gecko route AX geometry writes through an animated path: the write
-    /// is acknowledged but applies late — or never, for a window whose
-    /// compositing is throttled (fully occluded, e.g. parked in the hide
-    /// corner). With the flag cleared, writes apply synchronously.
-    static func suppressEnhancedUserInterface(
-        pids: some Sequence<pid_t>
-    ) -> [AXUIElement] {
-        var suppressed: [AXUIElement] = []
-        for pid in pids {
+    /// Clear AXEnhancedUserInterface on each unique app where it is set,
+    /// attempting to restore each one on exit. While set, Chrome/
+    /// Electron/Gecko route AX geometry writes through an animated path
+    /// that can land late or drop while occluded; restoring preserves
+    /// VoiceOver.
+    static func withoutEnhancedUserInterface<Value>(
+        pids: some Sequence<pid_t>,
+        read: (AXUIElement) -> AXAttribute = { $0.read(kAXEnhancedUserInterface) },
+        write: (AXUIElement, CFBoolean) -> Void = {
+            _ = AXUIElementSetAttributeValue($0, kAXEnhancedUserInterface as CFString, $1)
+        },
+        _ body: () throws -> Value
+    ) rethrows -> Value {
+        var seen = Set<pid_t>(), suppressed: [AXUIElement] = []
+        for pid in pids where seen.insert(pid).inserted {
             let app = AXUIElementCreateApplication(pid)
-            if app.read(kAXEnhancedUserInterface).isTrue {
-                AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface as CFString, kCFBooleanFalse)
+            if read(app).isTrue {
+                write(app, kCFBooleanFalse)
                 suppressed.append(app)
             }
         }
-        return suppressed
-    }
-
-    /// Re-set AXEnhancedUserInterface on app elements previously cleared by
-    /// 'suppressEnhancedUserInterface'. Restoring matters: VoiceOver relies
-    /// on the flag being left the way its owner set it.
-    static func restoreEnhancedUserInterface(_ apps: [AXUIElement]) {
-        for app in apps {
-            AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface as CFString, kCFBooleanTrue)
-        }
+        defer { for app in suppressed { write(app, kCFBooleanTrue) } }
+        return try body()
     }
 
     // MARK: - Internal: find AX element for window

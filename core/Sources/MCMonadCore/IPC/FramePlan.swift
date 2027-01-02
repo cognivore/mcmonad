@@ -9,28 +9,37 @@ struct FramePlan {
         case size
     }
 
-    private enum Order {
-        case stage(CGPoint), positionFirst, sizeFirst
-    }
+    enum Resize {
+        case positionFirst, sizeFirst
 
-    static func grows(_ target: CGRect, from current: CGRect?) -> Bool {
-        guard let current else { return false }
-        return target.width > current.width + 0.5 || target.height > current.height + 0.5
+        init(_ target: CGRect, from current: CGRect?) {
+            guard let current else { self = .sizeFirst; return }
+            let grows = target.width > current.width + 0.5 || target.height > current.height + 0.5
+            self = grows ? .positionFirst : .sizeFirst
+        }
+
+        func writes(to target: CGRect) -> (first: Write, second: Write) {
+            let move = Write.position(target.origin)
+            return self == .positionFirst ? (move, .size) : (.size, move)
+        }
     }
 
     let assignment: FrameAssignment
-    private let order: Order
+    private let stage: CGPoint?
+    private let resize: Resize
+    private var steps: (first: Write, second: Write) { resize.writes(to: assignment.frame) }
 
     init(_ assignment: FrameAssignment, current: CGRect?, screens: [ScreenInfo]) {
         self.assignment = assignment
         let target = assignment.frame
         if let current, let screen = destinationScreen(for: target, among: screens),
-           let origin = stagingOrigin(target: target, current: current.size,
-                                      screen: screen.frame,
-                                      others: screens.map(\.frame).filter { $0 != screen.frame }) {
-            order = .stage(origin)
+           let origin = stagingOrigin(target: target, current: current.size, screen: screen.frame,
+                                      others: screens.compactMap { $0.frame == screen.frame ? nil : $0.frame }) {
+            stage = origin
+            resize = .sizeFirst
         } else {
-            order = Self.grows(target, from: current) ? .positionFirst : .sizeFirst
+            stage = nil
+            resize = Resize(target, from: current)
         }
     }
 
@@ -40,25 +49,15 @@ struct FramePlan {
         in batch: [(FramePlan, Window)],
         _ perform: (FrameAssignment, Window, Int, Write) -> Void
     ) {
-        for (plan, window) in batch {
-            if case .stage(let point) = plan.order {
-                perform(plan.assignment, window, 0, .position(point))
-            }
-        }
-        for phase in 1...2 {
+        func phase(_ index: Int, _ select: (FramePlan) -> Write?) {
             for (plan, window) in batch {
-                let position: Bool
-                switch plan.order {
-                case .positionFirst: position = phase == 1
-                case .stage, .sizeFirst: position = phase == 2
-                }
-                let target = plan.assignment
-                perform(target, window, phase, position ? .position(target.frame.origin) : .size)
+                if let write = select(plan) { perform(plan.assignment, window, index, write) }
             }
         }
-        for (plan, window) in batch {
-            perform(plan.assignment, window, 3, .size)
-        }
+        phase(0) { $0.stage.map(Write.position) }
+        phase(1) { $0.steps.first }
+        phase(2) { $0.steps.second }
+        phase(3) { _ in .size }
     }
 }
 

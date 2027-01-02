@@ -88,45 +88,42 @@ extension WindowServer {
         // animated-and-dropped, wedging the window wherever it happens to
         // be: on top of every workspace, or lost as the 1px sliver in the
         // park corner.
-        let suppressedEUI = AXWindowService.suppressEnhancedUserInterface(
-            pids: Set(resolved.map { $0.0.pid })
-        )
-        defer { AXWindowService.restoreEnhancedUserInterface(suppressedEUI) }
-
-        skylight.disableUpdate()
-        FramePlan.forEachWrite(in: batch) { a, window, phase, write in
-            guard let attribute = AXFrameAttribute(write, for: a.frame) else {
-                logStderr("AXValueCreate failed for wid=\(a.windowId) phase=\(phase)\n")
-                return
+        AXWindowService.withoutEnhancedUserInterface(pids: resolved.lazy.map { $0.0.pid }) {
+            skylight.disableUpdate()
+            FramePlan.forEachWrite(in: batch) { a, window, phase, write in
+                guard let attribute = AXFrameAttribute(write, for: a.frame) else {
+                    logStderr("AXValueCreate failed for wid=\(a.windowId) phase=\(phase)\n")
+                    return
+                }
+                let status = attribute.apply(to: window.element)
+                FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
+                              tHash: window.digest,
+                              result: status == .success ? "ok" : "err",
+                              extra: "phase=\(phase) axStatus=\(status.rawValue)")
             }
-            let status = attribute.apply(to: window.element)
-            FrameLog.emit(source: attribute.source, windowId: a.windowId, pid: a.pid, rect: attribute.rect,
-                          tHash: window.digest,
-                          result: status == .success ? "ok" : "err",
-                          extra: "phase=\(phase) axStatus=\(status.rawValue)")
-        }
 
-        // No raising here. Windows that have just come on screen are
-        // raised by the show-windows command that follows, and the focused
-        // window by focus-window. Raising every visible window on every
-        // pass (as this once did, with AXRaise) moved keyboard focus
-        // between an application's windows on different screens each time
-        // anything was laid out.
-        skylight.reenableUpdate()
+            // No raising here. Windows that have just come on screen are
+            // raised by the show-windows command that follows, and the focused
+            // window by focus-window. Raising every visible window on every
+            // pass (as this once did, with AXRaise) moved keyboard focus
+            // between an application's windows on different screens each time
+            // anything was laid out.
+            skylight.reenableUpdate()
 
-        // Phase 5: deterministic readback. Independent of the SkyLight
-        // observer (which is coalesced and silenced for moves inside the
-        // disableUpdate bracket above). Tells us per assignment whether
-        // the window actually ended up where we asked.
-        for (plan, window) in batch {
-            let a = plan.assignment
-            let actual = a.target.resolve()?.frame
-            let delta = actual.map(a.delta)
-            FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
-                          tHash: window.digest,
-                          result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
-                          extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
-            if delta?.matches != true { scheduleReverify(a) }
+            // Phase 5: deterministic readback. Independent of the SkyLight
+            // observer (which is coalesced and silenced for moves inside the
+            // disableUpdate bracket above). Tells us per assignment whether
+            // the window actually ended up where we asked.
+            for (plan, window) in batch {
+                let a = plan.assignment
+                let actual = a.target.resolve()?.frame
+                let delta = actual.map(a.delta)
+                FrameLog.emit(source: .verified, windowId: a.windowId, pid: a.pid, rect: actual ?? a.frame,
+                              tHash: window.digest,
+                              result: delta.map { $0.matches ? "obeyed" : "DEFIED" } ?? "no-bounds",
+                              extra: delta.map { "want=\(a.frame.compactDescription) delta=\($0.compactDescription)" })
+                if delta?.matches != true { scheduleReverify(a) }
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+import ApplicationServices
 import MCWindowModel
 @testable import MCWindowServer
 import Foundation
@@ -168,6 +169,29 @@ enum FramePlanChecks {
         #expect(writes(300, 499.25) == [move, .size, .size])
         #expect(writes(302) == [.size, move, .size])
         #expect(writes(302.25) == [.position(CGPoint(x: 697.75, y: 20)), .size, move, .size])
+    }
+
+    @Test static func singleAndNonStagedBatchShareCoreWriteOrder() throws {
+        let target = CGRect(x: 700, y: 20, width: 300, height: 500)
+        let a = try assignment(target)
+        for previous in [
+            CGRect(x: 0, y: 0, width: 300, height: 500),
+            CGRect(x: 0, y: 0, width: 299.5, height: 499.5),
+            CGRect(x: 0, y: 0, width: 299.25, height: 500),
+            CGRect(x: 0, y: 0, width: 300, height: 499.25),
+            CGRect(x: 0, y: 0, width: 302, height: 500),
+        ] {
+            var batchWrites: [FramePlan.Write] = []
+            FramePlan.forEachWrite(in: [(FramePlan(a, current: previous, screens: row), 7)]) {
+                _, _, _, write in batchWrites.append(write)
+            }
+            let single = try #require(AXFrameAttribute.movement(to: target, resizeFrom: previous))
+            let names = batchWrites.map { AXFrameAttribute($0, for: target)?.name }
+            #expect(names == single.map(\.name) + [kAXSizeAttribute])
+        }
+        var emptyCalls = 0
+        FramePlan.forEachWrite(in: [(FramePlan, UInt32)]()) { _, _, _, _ in emptyCalls += 1 }
+        #expect(emptyCalls == 0)
     }
 
     @Test static func delayedReadbackRequiresBothIdentifiers() throws {

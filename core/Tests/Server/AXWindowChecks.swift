@@ -122,10 +122,10 @@ enum AXWindowChecks {
     @Test static func singleWindowGrowthAndAdmission() throws {
         let window = try #require(WindowTarget(observed: (7, getpid())))
         let frame = CGRect(x: -1, y: 12, width: 800, height: 600)
-        #expect(!FramePlan.grows(frame, from: nil))
-        #expect(!FramePlan.grows(frame, from: frame.insetBy(dx: 0.25, dy: 0.25)))
-        #expect(FramePlan.grows(frame, from: frame.insetBy(dx: 0.5, dy: -100)))
-        #expect(FramePlan.grows(frame, from: frame.insetBy(dx: -100, dy: 0.5)))
+        #expect(FramePlan.Resize(frame, from: nil) == .sizeFirst)
+        #expect(FramePlan.Resize(frame, from: frame.insetBy(dx: 0.25, dy: 0.25)) == .sizeFirst)
+        #expect(FramePlan.Resize(frame, from: frame.insetBy(dx: 0.5, dy: -100)) == .positionFirst)
+        #expect(FramePlan.Resize(frame, from: frame.insetBy(dx: -100, dy: 0.5)) == .positionFirst)
         // CGRect.width normalises a negative extent. The raw size must
         // reject it before any AX lookup or change to the application's UI.
         for value in [CGFloat.zero, -1, .infinity, .nan] {
@@ -135,6 +135,73 @@ enum AXWindowChecks {
                 #expect(rejected == .invalid)
             }
         }
+    }
+
+    @Test static func enhancedUISuppressionDeduplicatesAndAlwaysRestores() {
+        struct ProbeError: Error, Equatable {}
+        func pid(of app: AXUIElement) -> pid_t {
+            var owner: pid_t = 0
+            #expect(AXUIElementGetPid(app, &owner) == .success)
+            return owner
+        }
+
+        let states: [pid_t: AXAttribute] = [
+            11: AXAttribute(kCFBooleanTrue),
+            22: AXAttribute(kCFBooleanFalse),
+            33: AXAttribute(NSNumber(value: 1)),
+            44: AXAttribute(kCFBooleanTrue, status: .apiDisabled),
+            55: AXAttribute(nil, status: .noValue),
+            66: AXAttribute(kCFBooleanTrue),
+        ]
+        var reads: [pid_t] = []
+        var events: [String] = []
+        var cleared: [pid_t: AXUIElement] = [:]
+
+        let result = AXWindowService.withoutEnhancedUserInterface(
+            pids: [11, 22, 11, 33, 44, 55, 66, 22, 66],
+            read: { app in
+                let owner = pid(of: app)
+                reads.append(owner)
+                return states[owner] ?? AXAttribute(nil, status: .noValue)
+            },
+            write: { app, enabled in
+                let owner = pid(of: app), flag = CFBooleanGetValue(enabled)
+                if !flag {
+                    cleared[owner] = app
+                } else {
+                    #expect(cleared[owner] === app)
+                }
+                events.append("\(owner):\(flag)")
+            }
+        ) {
+            events.append("body")
+            return 42
+        }
+
+        #expect(result == 42)
+        #expect(reads == [11, 22, 33, 44, 55, 66])
+        #expect(events == ["11:false", "66:false", "body", "11:true", "66:true"])
+
+        var thrownEvents: [String] = []
+        #expect(throws: ProbeError()) {
+            try AXWindowService.withoutEnhancedUserInterface(
+                pids: [11, 11],
+                read: { _ in AXAttribute(kCFBooleanTrue) },
+                write: { app, enabled in thrownEvents.append("\(pid(of: app)):\(CFBooleanGetValue(enabled))") }
+            ) {
+                thrownEvents.append("throw")
+                throw ProbeError()
+            }
+        }
+        #expect(thrownEvents == ["11:false", "throw", "11:true"])
+
+        var emptyTouches = 0
+        let empty = AXWindowService.withoutEnhancedUserInterface(
+            pids: [] as [pid_t],
+            read: { _ in emptyTouches += 1; return AXAttribute(kCFBooleanTrue) },
+            write: { _, _ in emptyTouches += 1 }
+        ) { "ok" }
+        #expect(empty == "ok" && emptyTouches == 0)
     }
 
     @Test static func attributesRejectWrongTypesAndFailedReads() throws {

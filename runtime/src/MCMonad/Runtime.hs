@@ -58,7 +58,7 @@ launchWith profile extensions cfg = do
     initialize <- either (die . show) pure (Restore.prepare profile cfg)
     args <- getArgs
     when ("--protocol-version" `elem` args) $ do
-        putStrLn (show protocolVersion)
+        print protocolVersion
         exitSuccess
 
     bracket connectToCore (hClose . connHandle) (runConnected profile extensions cfg initialize)
@@ -72,13 +72,10 @@ runConnected profile extensions cfg initialize conn = do
     sendCommand conn QueryScreens
     (screens, deferred2) <- awaitScreens reader
 
-    let keyMap    = mcKeys cfg cfg
-        keyList   = Map.toAscList keyMap
-        hotkeySpecs = zipWith (\i ((mods, kc), _) -> HotkeySpec i kc mods)
-                              [0 ..] keyList
+    let bindings    = zip [0 ..] (Map.toAscList (mcKeys cfg cfg))
+        hotkeySpecs = [HotkeySpec i kc mods | (i, ((mods, kc), _)) <- bindings]
         -- Map from hotkey ID to action, for dispatch in the event loop
-        hotkeyIdMap = Map.fromList
-                      $ zipWith (\i (_, action) -> (i, action)) [0 ..] keyList
+        hotkeyIdMap = Map.fromDistinctAscList [(i, action) | (i, (_, action)) <- bindings]
     sendCommand conn (RegisterHotkeys hotkeySpecs)
     mapM_ (sendCommand conn) (configure extensions)
 
@@ -103,9 +100,8 @@ runConnected profile extensions cfg initialize conn = do
         -- A stop during a layout or a user hook must reach that scope.
         launchAction = do
             mainThread <- myThreadId
-            let stopOnSignal = Action.requestStop mainThread
-            _ <- installHandler sigTERM (Catch stopOnSignal) Nothing
-            _ <- installHandler sigINT  (Catch stopOnSignal) Nothing
+            let stopOnSignal = Catch (Action.requestStop mainThread)
+            mapM_ (\sig -> installHandler sig stopOnSignal Nothing) [sigTERM, sigINT]
             void $ runM mconf mst0 $ do
                 mapM_ (\wi -> manageSilent wi (manageHook cfg)) unmatchedLives
                 initialLayout

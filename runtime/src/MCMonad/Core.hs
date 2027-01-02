@@ -81,8 +81,8 @@ import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 import System.IO (Handle, hPutStrLn, stderr)
 import Text.Read (Lexeme(..), Read(..), ReadPrec, lexP, parens, (+++))
-import qualified XMonad.Core as XMonad
-import qualified XMonad.Layout as XMonad (Resize(..), IncMasterN(..), ChangeLayout(..))
+import XMonad.Core (Message, SomeMessage(SomeMessage), fromMessage)
+import XMonad.Layout (Resize, IncMasterN, ChangeLayout)
 import qualified XMonad.StackSet as W
 
 import MCMonad.Kernel.Types
@@ -253,18 +253,9 @@ data StateSnapshot = StateSnapshot
 -- ---------------------------------------------------------------------------
 -- Message system
 
--- | Message system: reuse xmonad's directly so xmonad-contrib layouts work.
-type Message = XMonad.Message
-type SomeMessage = XMonad.SomeMessage
-type Resize = XMonad.Resize
-type IncMasterN = XMonad.IncMasterN
-type ChangeLayout = XMonad.ChangeLayout
-
-fromMessage :: XMonad.Message a => SomeMessage -> Maybe a
-fromMessage = XMonad.fromMessage
-
-someMessage :: XMonad.Message a => a -> SomeMessage
-someMessage = XMonad.SomeMessage
+-- | Wrap any 'XMonad.Core.Message' value into a 'SomeMessage'.
+someMessage :: Message a => a -> SomeMessage
+someMessage = SomeMessage
 
 -- ---------------------------------------------------------------------------
 -- Layout system
@@ -589,13 +580,12 @@ runM conf st (M m) = runStateT (runReaderT m conf) st
 -- | A synchronous exception rolls the hook back to its input state.
 -- Asynchronous cancellation belongs to the enclosing runtime.
 catchM :: M a -> M a -> M a
-catchM (M primary) (M fallback) = M $ ReaderT $ \conf -> StateT $ \st ->
-    Action.orElse (runStateT (runReaderT primary conf) st)
-                  (runStateT (runReaderT fallback conf) st)
+catchM primary fallback = M $ ReaderT $ \conf -> StateT $ \st ->
+    Action.orElse (runM conf st primary) (runM conf st fallback)
 
 -- | Run user code. Return Nothing on synchronous failure.
 userCode :: M a -> M (Maybe a)
-userCode act = catchM (Just <$> act) (return Nothing)
+userCode = userCodeDef Nothing . fmap Just
 
 -- | Run user code with a default value on failure.
 userCodeDef :: a -> M a -> M a

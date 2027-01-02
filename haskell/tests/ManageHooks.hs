@@ -16,7 +16,8 @@ import System.FilePath ((</>))
 import MCMonad
     ( Full(..), Layout(..), MConfig(..), Rectangle(..), WindowRef(..)
     , Departed(..), PendingWindow(..), Query(..), appName, debugOverlays
-    , composeOne, defaultConfig, doFloatNative, doIgnore, gets, ignoredWindows, io, modify
+    , composeOne, composeAll, defaultConfig, doFloat, doFloatNative, doIgnore, doShift
+    , gets, idHook, ignoredWindows, io, modify, (<+>)
     , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata )
 
 import Replay
@@ -39,6 +40,7 @@ main = replayWith config "manage hooks" replay
         case app of
             Just "ignored" -> doIgnore
             Just "native" -> doFloatNative
+            Just "routed" -> composeAll [idHook, doFloat] <+> doShift "2" <+> doShift "3"
             _ -> do
                 -- A failed transform must also roll back the query that supplied it.
                 Query $ modify (\s -> s { debugOverlays = True })
@@ -98,6 +100,17 @@ replay brain = do
     afterIgnored <- readFile (brainHome brain </> "counts")
     unless (afterIgnored == show (reclaimOriginCap, 64 :: Int, True, True, True, False)) $
         fail ("Destroying an ignored window must drop it and its metadata without touching placement history. Observed " ++ afterIgnored)
+    event brain "window-created" (window 5 "routed")
+    routed <- through brain (\o -> parseMaybe (.: "cmd") o == Just ("set-overlay-state" :: Text))
+    let routedWindow o = (,,) <$> o .: "windowId" <*> o .: "workspaceTag" <*> o .: "isFloating"
+        entries o = do
+            snap <- o .: "snapshot"
+            hidden <- snap .: "hiddenWorkspaces"
+            wins <- concat <$> mapM (.: "windows") (hidden :: [Object])
+            mapM routedWindow (wins :: [Object])
+        routes = concat (mapMaybe (parseMaybe entries) routed) :: [(Word32, Text, Bool)]
+    unless (filter (\(n,_,_) -> n == 5) routes == [(5,"2",True)]) $
+        fail ("Expected right-to-left shifts to finish on workspace 2 with window 5 floating. Observed " ++ show routes)
   where
     whole = Rectangle 0 0 1200 800
 

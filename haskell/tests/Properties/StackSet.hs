@@ -1,10 +1,13 @@
 module Properties.StackSet (properties) where
 
-import Data.Maybe (listToMaybe)
-import MCMonad.Core (WindowRef, ScreenDetail(..), LayoutClass(..))
+import Data.Maybe (isNothing, listToMaybe)
+import MCMonad.Core
+    ( WindowRef, ScreenDetail(..), LayoutClass(..)
+    , Message, ChangeLayout, Resize, IncMasterN, fromMessage, someMessage )
 import MCMonad.Layout (Full(..))
 import Properties.Fixtures
 import Test.QuickCheck
+import qualified XMonad.Layout as XMonad (Resize(..), IncMasterN(..), ChangeLayout(..))
 import qualified XMonad.StackSet as W
 
 -- === STRUCTURAL INVARIANTS ===
@@ -211,6 +214,25 @@ prop_fullLayout_places_only_focused =
     forAll genScreenDetail $ \(SD r) ->
         pureLayout Full r (W.Stack focused up down) === [(focused, r)]
 
+newtype CustomMessage = CustomMessage Int deriving (Eq, Show)
+instance Message CustomMessage
+
+-- Direct re-exports let configs declare Message instances and match xmonad messages.
+prop_message_reexport_roundtrip :: Int -> Property
+prop_message_reexport_roundtrip n = conjoin
+    [ fromMessage (someMessage (CustomMessage n)) === Just (CustomMessage n)
+    , isNothing (fromMessage (someMessage (CustomMessage n)) :: Maybe ChangeLayout) === True
+    , case fromMessage (someMessage XMonad.NextLayout) :: Maybe ChangeLayout of
+        Just XMonad.NextLayout -> property True
+        _                      -> property False
+    , case fromMessage (someMessage XMonad.Shrink) :: Maybe Resize of
+        Just XMonad.Shrink -> property True
+        _                  -> property False
+    , case fromMessage (someMessage (XMonad.IncMasterN n)) :: Maybe IncMasterN of
+        Just (XMonad.IncMasterN k) -> k === n
+        Nothing                    -> property False
+    ]
+
 properties :: [(String, Property)]
 properties =
     [ ("invariant", forAll genStackSet prop_invariant)
@@ -257,4 +279,6 @@ properties =
     , ("screens current", forAll genStackSet prop_screens_current)
     , ("mapLayout id", forAll genStackSet prop_mapLayout_id)
     , ("Full layout places only the focused window", prop_fullLayout_places_only_focused)
+    , ("Message re-exports support custom instances and xmonad messages",
+       property prop_message_reexport_roundtrip)
     ]

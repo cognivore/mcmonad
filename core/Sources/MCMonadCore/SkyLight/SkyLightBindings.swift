@@ -153,7 +153,7 @@ final class SkyLight: Sendable {
 
         // Swift cannot verify a private C ABI. Keep one declaration per
         // signature and restrict the cast to resolved, non-null addresses.
-        func load<T>(_ symbol: SkyLightSymbol) -> T {
+        func load<T: Sendable & BitwiseCopyable>(_ symbol: SkyLightSymbol) -> T {
             guard let pointer = addresses[symbol] else {
                 fatalError("SkyLight lost required symbol \(symbol.rawValue) before startup")
             }

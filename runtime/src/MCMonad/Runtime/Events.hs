@@ -45,23 +45,25 @@ eventLoop reader dispatch deferred = do
 findByWindowId :: Word32 -> [WindowRef] -> Maybe WindowRef
 findByWindowId wid = find ((== wid) . wrWindowId)
 
-eventPid :: Desktop l -> Event -> Maybe Int32
-eventPid _  (WindowCreated wi)  = Just (wiPid wi)
-eventPid ws (WindowDestroyed w) = wrPid <$> findByWindowId w (stackWindows ws)
-eventPid _  _                   = Nothing
+-- Only a live, managed sibling could donate a slot. The first window
+-- of an app need not wait for a destroy, nor can a popup leave a slot.
+candidatePid :: MState -> Event -> Maybe Int32
+candidatePid s event = wrPid <$> case event of
+    WindowCreated wi -> find ((== wiPid wi) . wrPid) eligible
+    WindowDestroyed w -> findByWindowId w eligible
+    _ -> Nothing
+  where
+    eligible = filter (flip Map.notMember (nativeFloats s)) (stackWindows (windowset s))
 
--- Some apps swap a window's native identity over a few milliseconds.
--- A native popup closing beside a new window looks just like a swap.
--- It must never donate its geometry to the new window.
 tryCollapseBurst :: EventReader -> Event -> M [Event]
 tryCollapseBurst reader event = do
-    ws <- gets windowset
-    case eventPid ws event of
+    before <- get
+    case candidatePid before event of
         Nothing -> pure [event]
         Just pid -> do
             batch <- io $ threadDelay 30_000 >> drainReadyEvents reader
             let events = event : batch
-            case pairBurst ws pid events of
+            case pairBurst (windowset before) pid events of
                 Just (old, new, rest) -> userCodeDef events $ do
                     replaced <- tryManagedReplacement old new
                     pure (if replaced then rest else events)

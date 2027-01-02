@@ -201,7 +201,14 @@ replay brain = do
     checkHome "a delayed enumeration" (9,"3",False) [back 9, close 8]
     checkHome "a real replacement" (10,"2",True) [close 5, back 10]
 
-    burst brain [close 10, ("window-created", window 7 "ignored")]
+    -- Neither observation can start a swap. Reading ahead on it would
+    -- swallow the real pair queued immediately behind it.
+    let firstApp = ("window-created",
+            ["windowId" .= (11::Int), "pid" .= (99::Int), "appName" .= ("broken"::Text), "frame" .= popup])
+    checkHome "an unrelated app opened" (12,"2",True) [firstApp, close 10, back 12]
+    checkHome "a native popup closed" (13,"2",True) [close 2, close 12, back 13]
+
+    burst brain [close 13, ("window-created", window 7 "ignored")]
     stillIgnored <- inspect
     let hiddenRows = concat (mapMaybe (parseMaybe entries) stillIgnored) :: [(Word32, Text, Bool)]
     unless (snapshots stillIgnored == 2 && all (\(n,_,_) -> n /= 7) hiddenRows) $

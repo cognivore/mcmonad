@@ -314,6 +314,17 @@ fn launcher(guest: &Guest) -> Run<()> {
     guest.press(CloseFocused)?;
     expect(guest, "closing the new Terminal restores the first one", Some(Terminal), &[(Terminal, Full)])?;
 
+    let icon = format!("menu bar item 1 of last menu bar of {core}");
+    guest.ui(&format!("click {icon}"))?;
+    let search = format!(r#"menu item "Search windows…" of menu 1 of {icon}"#);
+    wait("the desktop menu to offer window search", 8, || {
+        Ok((guest.ui(&format!("exists {search}"))? != "true").then(|| "Search item absent".to_owned()))
+    })?;
+    guest.ui(&format!("click {search}"))?;
+    field("WINDOWS", "")?;
+    guest.ui("key code 53")?;
+    expect(guest, "the menu opens window search and returns to Terminal", Some(Terminal), &[(Terminal, Full)])?;
+
     // Reject the confirmation before a search can send anything. Escape
     // must reach the sheet, then the field, exactly once each.
     guest.ui("key code 35 using option down")?;

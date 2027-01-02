@@ -509,6 +509,34 @@ enum WhatsUpChecks {
         runner.onCancel = nil
         #expect(cache.isEnabled && cache.order == ["w"] && cache.entries["w"] != nil)
 
+        // A newer snapshot arriving while we hash the old one owns the cache.
+        let latest = snap(pid: 8)
+        let expected = WhatsUpCache.fingerprint(latest.hiddenWorkspaces[0].windows) { _ in 1 }
+        var sampled = 0
+        var nested = false
+        onHash = {
+            sampled += 1
+            guard !nested else { return }
+            nested = true
+            weakCache?.noteSnapshot(latest)
+        }
+        let obsolete = OverlayWindowEntry(windowId: 9, pid: 7, appName: "TextEdit", title: nil, bundleId: nil,
+                                          workspaceTag: nil, frame: .zero, isFocused: false, isFloating: false)
+        let previous = snap(pid: 7).hiddenWorkspaces[0].windows + [obsolete]
+        cache.noteSnapshot(.init(debugOverlays: false, screens: [],
+                                 hiddenWorkspaces: [.init(tag: "w", windows: previous)], ignoredWindows: []))
+        onHash = nil
+        #expect(sampled == 2)
+        #expect(nested && cache.entries["w"]?.fingerprint == expected)
+        // Reusing the first ID and PID after observing a different owner
+        // does not make the old answer fresh again.
+        cache.noteSnapshot(latest)
+        cache.apply([], asked: ["w": expected])
+        #expect(cache.due().isEmpty)
+        cache.noteSnapshot(snap(pid: 7))
+        cache.noteSnapshot(latest)
+        #expect(cache.due() == ["w"])
+
         // textHash disabling monitoring must not resurrect cleared entries.
         var hashes = 0
         onHash = { hashes += 1; weakCache?.setEnabled(false) }

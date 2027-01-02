@@ -18,6 +18,13 @@ enum LauncherCatalogChecks {
             #expect(TimerCommand("TiMer: " + field) == .start(countdown))
             #expect(LauncherRow.timer(.start(countdown)).title == "Start 15-minutes timer — Check Build 2")
         }
+        #expect(!LauncherRow.countdown("").activatable)
+        #expect(!LauncherRow.countdown("1441").activatable)
+        guard case .timer(.start(let valid)) = LauncherRow.countdown(" five stretch ").action else {
+            Issue.record("A spoken countdown must be selectable in the prompt")
+            return
+        }
+        #expect(valid.minutes == 5 && valid.label == "stretch")
         #expect(Countdown("an")?.minutes == 1)
         #expect(Countdown("1440")?.seconds == 86_400)
         #expect(Countdown("0 30 60")?.label == "0 60")
@@ -37,7 +44,7 @@ enum LauncherCatalogChecks {
         func matches(_ raw: String) -> [LauncherRow] {
             let query = LauncherQuery(raw, summariesEnabled: false)
             let other = query.commands(in: catalog, saved: [], recent: recent)
-            return (query.builtin.map { [$0] } ?? []) + other
+            return query.suggestions(in: nil) + other
         }
         let ordinary = try #require(matches("Acorn").first)
         let bang = try #require(matches("  !  acorn  ").first)

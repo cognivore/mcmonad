@@ -1,6 +1,3 @@
-import MCAsk
-import MCLater
-
 /// While the search field has an active editor,
 /// its text-command delegate owns all navigation except the microphone shortcut.
 enum LauncherKey: Equatable {
@@ -60,36 +57,5 @@ enum VoicePermission: Equatable {
         guard case .pending(let listen) = self else { return false }
         self = granted ? .granted : .denied
         return listen
-    }
-}
-
-enum SpokenCommand {
-    case submitTimer
-    case whereIs(WhereIsQuery)
-    case whatsUp
-    case later(LaterAction)
-    case timer(TimerCommand)
-    case select
-
-    init?(_ text: String, page: LauncherPage, laterEnabled: Bool) {
-        switch page {
-        case .timerPrompt:
-            self = .submitTimer
-        case .browsing:
-            if let query = WhereIsQuery(text) {
-                self = .whereIs(query)
-            } else if WhatsUp.matches(text) {
-                self = .whatsUp
-            } else if laterEnabled, let words = LaterVerb.words(in: text) {
-                self = .later(words.isEmpty ? .browse : .save(words))
-            } else if let timer = TimerCommand(text) {
-                self = .timer(timer)
-            } else {
-                self = .select
-            }
-        case .asking, .indexing, .answered, .summaries, .laterBead:
-            // Never choose a bead action or a model answer by dictation.
-            return nil
-        }
     }
 }

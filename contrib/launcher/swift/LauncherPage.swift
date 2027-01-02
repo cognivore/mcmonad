@@ -74,6 +74,12 @@ enum LauncherPage: Equatable {
 
     var acceptsTyping: Bool { self == .browsing || self == .timerPrompt }
 
+    func transcript(_ text: String, field: String) -> String? {
+        // A punctuation-only final could otherwise run the most recent row.
+        guard acceptsTyping, text.contains(where: { !$0.isWhitespace && !$0.isPunctuation }) else { return nil }
+        return self == .browsing && field.hasPrefix("!") && !text.hasPrefix("!") ? "!" + text : text
+    }
+
     var started: Date? {
         switch self {
         case .indexing(_, let start), .asking(_, _, let start): return start

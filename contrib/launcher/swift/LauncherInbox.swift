@@ -8,8 +8,11 @@ struct LauncherInbox {
     let source: LaterSource?
     let now: Date
 
-    func commands(_ text: String) -> [LauncherRow] {
-        guard let words = LaterVerb.words(in: text) else { return [] }
+    @MainActor
+    func commands(_ query: LauncherQuery) -> [LauncherRow] {
+        guard let words = LaterVerb.words(in: query.text) else { return [] }
+        // Saying “later” alone browses the inbox even over a focused window.
+        if words.isEmpty, query.input == .speech { return [.later(Later.browseRow(snapshot: snapshot))] }
         var rows: [LauncherRow] = [.later(Later.saveRow(words: words, source: source, snapshot: snapshot))]
         if words.isEmpty, source != nil {
             rows.append(.later(Later.browseRow(snapshot: snapshot)))

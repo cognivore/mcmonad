@@ -2,7 +2,7 @@
 import AppKit
 @testable import MCAsk
 import MCWindowModel
-import MCLater
+@testable import MCLater
 import MCNotice
 import Testing
 
@@ -202,13 +202,16 @@ enum LauncherInteractionChecks {
     }
 
     @MainActor @Test static func monitoringCommandsAndReport() {
-        guard case .whatsUp? = SpokenCommand("what's up", page: .browsing, laterEnabled: false),
+        let spoken = LauncherQuery("!what's up", summariesEnabled: true, input: .speech).builtin
+        #expect(spoken?.recentKey == nil)
+        guard case .whatsUp(false)? = spoken?.action,
+              case .whereIs(_, false)? = LauncherQuery("!where is draft", summariesEnabled: true, input: .speech).builtin?.action,
               case .whatsUp(false)? = LauncherQuery("what's up", summariesEnabled: true).builtin?.action,
               case .whatsUp(true)? = LauncherQuery("!sup", summariesEnabled: true).builtin?.action else {
             Issue.record("Only an explicit bang requests a fresh screen pass")
             return
         }
-        #expect(SpokenCommand("what's up", page: .summaries, laterEnabled: false) == nil)
+        #expect(LauncherPage.summaries.transcript("what's up", field: "") == nil)
         let disabled = WorkspaceSummaries.results(nil, lastPassEnded: nil)
         #expect(disabled.count == 2)
         #expect(disabled.allSatisfy { !$0.activatable })
@@ -236,22 +239,37 @@ enum LauncherInteractionChecks {
             return
         }
         let specific = LauncherQuery("later Stargaze", summariesEnabled: false)
-        #expect(inbox.commands(specific.text).count == 1)
+        #expect(inbox.commands(specific).count == 1)
         #expect(inbox.list(specific, recent: recent).isEmpty)
         let actions = inbox.actions(id) { _ in false }
         #expect(actions.count == 3)
         #expect(actions.first?.activatable == false)
         let page = LauncherPage.laterBead(id, returnQuery: "Stargaze")
-        #expect(SpokenCommand("done", page: page, laterEnabled: true) == nil)
-        #expect(SpokenCommand("timer 5", page: .answered, laterEnabled: true) == nil)
-        guard case .later(.save("Stargaze"))? = SpokenCommand("later Stargaze", page: .browsing, laterEnabled: true),
-              case .select? = SpokenCommand("later Stargaze", page: .browsing, laterEnabled: false),
-              case .timer(.start(let timer))? = SpokenCommand("timer five", page: .browsing, laterEnabled: false),
-              case .submitTimer? = SpokenCommand("5", page: .timerPrompt, laterEnabled: false) else {
-            Issue.record("Speech must respect enabled commands and the active prompt")
+        #expect(page.transcript("done", field: "") == nil)
+        #expect(LauncherPage.answered.transcript("timer 5", field: "") == nil)
+        for fragment in [" \t", "!", " !  ", "!!", "!?!"] {
+            #expect(LauncherPage.browsing.transcript(fragment, field: "draft") == nil)
+        }
+        #expect(LauncherPage.browsing.transcript("Terminal", field: "!Ter") == "!Terminal")
+        #expect(LauncherPage.browsing.transcript("!Terminal", field: "!Ter") == "!Terminal")
+        #expect(LauncherPage.timerPrompt.transcript("5", field: "!") == "5")
+
+        let window = LaterSource(window: .mac(windowId: 99, pid: 12), app: "Notes", title: "Test", workspace: nil)
+        let overWindow = LauncherInbox(snapshot: snapshot, problem: nil, source: window, now: inbox.now)
+        func speech(_ text: String) -> LauncherQuery { LauncherQuery(text, summariesEnabled: false, input: .speech) }
+        let typed = overWindow.commands(LauncherQuery("later", summariesEnabled: false))
+        let spoken = overWindow.commands(speech("to do"))
+        #expect(typed.count == 2 && spoken.count == 1)
+        #expect(speech("later Stargaze").suggestions(in: nil).isEmpty)
+        guard case .later(.save(""), _)? = typed.first?.action,
+              case .later(.browse, _)? = spoken.first?.action,
+              case .later(.save("Stargaze"), _)? = speech("later Stargaze").suggestions(in: inbox).first?.action,
+              case .timer(.start(let timer))? = speech("timer five").builtin?.action else {
+            Issue.record("Only an explicit request may save the foreground window")
             return
         }
         #expect(timer.minutes == 5)
+        #expect(speech("timer").builtin?.recentKey == nil)
     }
 
     @Test static func toggleAndModeSequencing() throws {

@@ -73,11 +73,18 @@ struct LauncherRow {
              detail: row.detail.map { Detail($0) })
     }
 
-    @MainActor static func timer(_ command: TimerCommand) -> Self {
+    @MainActor static func countdown(_ raw: String) -> Self {
+        guard let value = Countdown(raw.trimmingCharacters(in: .whitespaces)) else {
+            return .hint("Type minutes, e.g. “15 check on agents”")
+        }
+        return .timer(.start(value))
+    }
+
+    @MainActor static func timer(_ command: TimerCommand, input: LauncherQuery.Input = .field) -> Self {
         switch command {
         case .prompt:
             return Self(title: "Timer — set a countdown", action: .timer(command),
-                        haystack: "timer countdown stopwatch alarm", recentKey: RecentUse.timer)
+                        haystack: "timer countdown stopwatch alarm", recentKey: input == .field ? RecentUse.timer : nil)
         case .start(let countdown):
             let suffix = countdown.label.isEmpty ? "" : " — \(countdown.label)"
             let unit = countdown.minutes == 1 ? "minute" : "minutes"
@@ -91,12 +98,12 @@ struct LauncherRow {
              recentKey: RecentUse.screenshot)
     }
 
-    @MainActor static func whatsUp(enabled: Bool, reindex: Bool = false) -> Self {
+    @MainActor static func whatsUp(enabled: Bool, reindex: Bool = false, input: LauncherQuery.Input = .field) -> Self {
         let title = enabled
             ? "What's up — workspace summaries · adds 15 min"
             : "What's up — start an hour from the mcmonad menu"
         return Self(title: title, action: .whatsUp(reindex: reindex),
                     haystack: "what's up whats up sup summary workspaces overview",
-                    recentKey: RecentUse.whatsUp)
+                    recentKey: input == .field ? RecentUse.whatsUp : nil)
     }
 }

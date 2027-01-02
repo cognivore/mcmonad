@@ -262,28 +262,26 @@ package final class SpotlightController: NSObject, PanelInput,
         return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: laterSource, now: Date())
     }
 
-    private func applyFilter(_ raw: String, preservingSelection: Bool = false) {
+    private func applyFilter(_ raw: String, preservingSelection: Bool = false,
+                             input: LauncherQuery.Input = .field) {
         let rows: [LauncherRow]
         switch state {
         case .timerPrompt:
-            let field = raw.trimmingCharacters(in: .whitespaces)
-            rows = Countdown(field).map { [LauncherRow.timer(.start($0))] }
-                ?? [.hint("Type minutes, e.g. “15 check on agents”")]
+            rows = [.countdown(raw)]
         case .indexing, .asking, .answered, .summaries:
             return
         case .laterBead(let id, _):
             rows = inbox?.actions(id) { later.originAlive($0) }
                 ?? [.hint("That bead is no longer open. Esc goes back to the list.")]
         case .browsing:
-            rows = browsingRows(LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled))
+            rows = browsingRows(LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled, input: input))
         }
         results.replace(rows, preservingSelection: preservingSelection)
     }
 
     private func browsingRows(_ query: LauncherQuery) -> [LauncherRow] {
         let inbox = self.inbox
-        var rows = query.builtin.map { [$0] } ?? []
-        rows += inbox?.commands(query.text) ?? []
+        var rows = query.suggestions(in: inbox)
         rows += awakeItems(query.text)
         switch mode {
         case .command:
@@ -363,10 +361,9 @@ package final class SpotlightController: NSObject, PanelInput,
     // MARK: - Activation
 
     private func activateSelection() {
-        guard let item = results.selected else {
-            if state == .timerPrompt { submitTimerField() }
-            return
-        }
+        // Re-read the editor on Return even if AppKit left no row selected.
+        let selected = state == .timerPrompt ? .countdown(searchField.stringValue) : results.selected
+        guard let item = selected else { return }
         if let key = item.recentKey { recentUse.touch(key) }
         switch item.action {
         case .whereIs(let query, let reindex): beginWhereIs(query, reindex: reindex)
@@ -423,11 +420,6 @@ package final class SpotlightController: NSObject, PanelInput,
         }
     }
 
-    private func submitTimerField() {
-        guard let countdown = Countdown(searchField.stringValue) else { return }
-        activateTimer(.start(countdown))
-    }
-
     // MARK: - Later (the saved-for-later inbox)
 
     private func activateLater(_ action: LaterAction) {
@@ -459,7 +451,7 @@ package final class SpotlightController: NSObject, PanelInput,
 
     // MARK: - Questions to the model ("where is …", "what's up")
 
-    private func beginWhereIs(_ query: WhereIsQuery, reindex: Bool = false) {
+    private func beginWhereIs(_ query: WhereIsQuery, reindex: Bool) {
         guard let panel, panel.isVisible else { return }
         let alert = NSAlert()
         guard approval.present(query, reindex: reindex, on: alert) else { return }
@@ -620,10 +612,7 @@ package final class SpotlightController: NSObject, PanelInput,
 
     private func wireVoice() {
         voice.onPartial = { [weak self] in self?.showSpoken($0) }
-        voice.onFinal = { [weak self] text in
-            self?.showSpoken(text)
-            self?.interpretVoice(text)
-        }
+        voice.onFinal = { [weak self] in self?.showSpoken($0, final: true) }
         voice.onListeningChanged = { [weak self] listening in
             self?.view.updateMicButton(listening: listening)
             self?.updateHint()
@@ -632,10 +621,11 @@ package final class SpotlightController: NSObject, PanelInput,
     }
 
     /// Speech replaces what is in the field, except a bang before it.
-    private func showSpoken(_ text: String) {
-        let bang = state == .browsing && searchField.stringValue.hasPrefix("!")
-        searchField.stringValue = bang ? "!" + text : text
-        applyFilter(searchField.stringValue)
+    private func showSpoken(_ text: String, final: Bool = false) {
+        guard isOpen, !approval.isOpen, let transcript = state.transcript(text, field: searchField.stringValue) else { return }
+        searchField.stringValue = transcript
+        applyFilter(transcript, input: .speech)
+        if final { activateSelection() }
     }
 
     @objc private func micClicked(_ sender: Any?) {
@@ -693,18 +683,6 @@ package final class SpotlightController: NSObject, PanelInput,
                         "Voice unavailable — grant Microphone & Speech Recognition in System Settings."
                 }
             }
-        }
-    }
-
-    private func interpretVoice(_ text: String) {
-        guard let command = SpokenCommand(text, page: state, laterEnabled: laterEnabled) else { return }
-        switch command {
-        case .submitTimer: submitTimerField()
-        case .whereIs(let query): beginWhereIs(query)
-        case .whatsUp: requestWhatsUp(force: false)
-        case .later(let action): activateLater(action)
-        case .timer(let timer): activateTimer(timer)
-        case .select: activateSelection()
         }
     }
 

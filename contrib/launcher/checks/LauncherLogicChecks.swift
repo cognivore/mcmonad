@@ -3,14 +3,19 @@ import Foundation
 import Testing
 
 enum LauncherLogicChecks {
-    @Test static func checkRecency() {
-        let stamps: [String: UInt64] = ["b": 5, "d": 9]
-        let ordered = RecentUse.order(["a", "b", "c", "d"]) { stamps[$0] ?? 0 }
-        precondition(ordered == ["d", "b", "a", "c"], "\(ordered)")
-        precondition(RecentUse.order([String]()) { _ in 0 } == [])
-        precondition(RecentUse.window(12) == "w:12")
-        precondition(RecentUse.app(bundleId: "com.x", path: "/p") == "a:com.x")
-        precondition(RecentUse.app(bundleId: nil, path: "/p") == "a:/p")
+    @MainActor @Test static func checkRecency() {
+        let recent = RecentUse()
+        recent.touch("b")
+        recent.touch("d")
+        let rows = ["a", "b", "c", "d"].map { LauncherRow(title: $0, action: .hint, haystack: "some", recentKey: $0) }
+        for raw in ["", "  ", "!", "some", "!some"] {
+            let query = LauncherQuery(raw, summariesEnabled: false)
+            #expect(query.ranked(rows, recent: recent).map(\.title) == ["d", "b", "a", "c"])
+            #expect(query.ranked([], recent: recent).isEmpty)
+        }
+        #expect(RecentUse.window(12) == "w:12")
+        #expect(RecentUse.app(bundleId: "com.x", path: "/p") == "a:com.x")
+        #expect(RecentUse.app(bundleId: nil, path: "/p") == "a:/p")
     }
 
     // MARK: New window command

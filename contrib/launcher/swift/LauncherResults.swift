@@ -66,6 +66,8 @@ final class LauncherResults: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     func replace(_ rows: [LauncherRow], preservingSelection: Bool = false) {
         let previous = preservingSelection ? table.selectedRow : -1
+        // A later search may find a different app at the same path or PID.
+        if rows.isEmpty { iconCache.removeAll() }
         selection = LauncherSelection(rows: rows)
         table.reloadData()
         if let row = selection.preferred(keeping: previous) { select(row) }
@@ -96,7 +98,7 @@ final class LauncherResults: NSObject, NSTableViewDataSource, NSTableViewDelegat
         let cell = (tableView.makeView(withIdentifier: Self.cellId, owner: self)
                     as? NSTableCellView) ?? Self.makeCellView()
         cell.textField?.attributedStringValue = Self.rowText(item)
-        cell.imageView?.image = icon(for: item)
+        cell.imageView?.image = icon(for: item.icon)
         return cell
     }
 
@@ -174,15 +176,15 @@ final class LauncherResults: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     private var iconCache: [LauncherRow.Icon: NSImage] = [:]
 
-    private func icon(for item: LauncherRow) -> NSImage? {
-        let key = item.icon
+    private func icon(for key: LauncherRow.Icon) -> NSImage? {
         if let cached = iconCache[key] { return cached }
-        let image: NSImage? = switch key {
+        let source: NSImage? = switch key {
         case .file(let path): NSWorkspace.shared.icon(forFile: path)
         case .app(let pid): NSRunningApplication(processIdentifier: pid)?.icon
         case .symbol(let name): LauncherPanel.symbolImage(name, pointSize: 16)
         }
-        image?.size = NSSize(width: Self.iconSize, height: Self.iconSize)
+        guard let image = source?.copy() as? NSImage else { return nil }
+        image.size = NSSize(width: Self.iconSize, height: Self.iconSize)
         iconCache[key] = image
         return image
     }

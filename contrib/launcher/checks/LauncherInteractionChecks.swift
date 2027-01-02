@@ -152,6 +152,27 @@ enum LauncherInteractionChecks {
         #expect(!results.canActivate(clickedRow: 3))
     }
 
+    @MainActor @Test static func closingResultsReleasesTheIconSnapshot() throws {
+        let results = LauncherResults()
+        let table = results.table
+        func firstImage() throws -> NSImage {
+            let cell = try #require(results.tableView(table, viewFor: nil, row: 0) as? NSTableCellView)
+            return try #require(cell.imageView?.image)
+        }
+
+        let rows: [LauncherRow] = [.timer(.prompt)]
+        results.replace(rows)
+        let before = try firstImage()
+        results.replace(rows)
+        let reused = try firstImage()
+        #expect(before === reused)
+        results.replace([])
+        results.replace(rows)
+        let fresh = try firstImage()
+        #expect(before !== fresh)
+        #expect(fresh.size == NSSize(width: 22, height: 22))
+    }
+
     @MainActor @Test static func everyActionSuppliesAnIcon() throws {
         let app = AppIndex.AppEntry(name: "Acorn", url: URL(fileURLWithPath: "/Acorn.app"),
                                     bundleId: "test.acorn", haystack: "acorn")

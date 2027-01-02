@@ -260,8 +260,12 @@ projectWithMoves inFlight retry arrange change =
         placed = concat [xs | (_, xs, _) <- responses] ++ floats change
         known = M.fromList placed
         translated (w,r) = M.lookup w (native prior) /= Just r
+        -- A popup can still be parked even if its saved position is
+        -- already on the right display. A newly opened popup has no
+        -- previous park to undo and keeps its app-owned geometry.
         outstanding = M.fromList
-            [ p | p@(w,_) <- nativeFrames change, translated p || S.member w inFlight ]
+            [ p | p@(w,_) <- nativeFrames change
+            , translated p || S.member w inFlight || S.member w (previouslyHidden change) ]
         restored =
             [ p | p@(w,_) <- nativeFrames change
             , S.notMember w (mapped prior) || translated p

@@ -2,12 +2,13 @@
 -- and layout messages, goes through the same checked transition.
 module MCMonad.Runtime.Display
     ( windows, followScreen, warpToFocus, initialLayout, reassertLayout, reassertHiddenWindows, repairFrame, supersedeFocus
-    , acceptFrame, sendMessage, sendMessageWithNoRefresh
+    , onDisplay, acceptFrame, sendMessage, sendMessageWithNoRefresh
     , screenLayout, placeScreens
     ) where
 
 import Control.Exception (Exception(..), evaluate, throwIO)
 import Control.Monad (forM_, unless, when)
+import Control.Monad.State (get)
 import Data.Int (Int32)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -21,7 +22,8 @@ import MCMonad.Core
 import MCMonad.IPC (Command(..), FrameAssignment(..), ScreenInfo(..), sendToCore)
 import qualified MCMonad.Kernel as K
 import MCMonad.Kernel.Affinity (placeForRoles, visibleRoles)
-import MCMonad.Kernel.Geometry (RepairStep(..), repairStep, retainRepairs, exhaustRepair)
+import MCMonad.Kernel.Geometry
+    ( RepairStep(..), repairStep, retainRepairs, exhaustRepair, crossedScreenTag, frameIsParked )
 import MCMonad.Runtime.StateFile (maybeSaveState)
 
 -- | A saved assignment refers to the position in the display report.
@@ -191,6 +193,9 @@ reassertHiddenWindows = do
         ++ filter (`S.notMember` mapped s) (visibleScreenWindows (windowset s))
     sendBatch HideWindows toHide
 
+onDisplay :: WindowSet -> Rectangle -> Bool
+onDisplay ws = not . frameIsParked (map (screenRect . W.screenDetail) (W.screens ws))
+
 -- A completed move, a manual drop and a live native position all end
 -- the previous request. Only an app-owned float records the new frame.
 acceptFrame :: WindowRef -> Rectangle -> M ()
@@ -212,14 +217,20 @@ repairFrame :: Word32 -> Int32 -> Rectangle -> Rectangle -> M ()
 repairFrame wid pid want actual = do
     -- Swift rereads a defied frame after a grace period. A newer plan can
     -- have parked the window, reused its id or replaced the target by then.
+    s <- get
     let wr = WindowRef wid pid
-    current <- gets $ \s -> M.lookup wr $
-        if S.member wr (movingNatives s) then nativeFloats s else windowRects s
-    when (current == Just want) $ do
-        prior <- gets (M.lookup wid . frameRepairs)
-        let attempts = maybe 0 frAttempts prior
-            remember entry = modify $ \s -> s { frameRepairs = M.insert wid entry (frameRepairs s) }
+        ws = windowset s
+        native = S.member wr (movingNatives s)
+        targets = if native then nativeFloats s else windowRects s
+        prior = M.lookup wid (frameRepairs s)
+        attempts = maybe 0 frAttempts prior
+        remember entry = modify $ \st -> st { frameRepairs = M.insert wid entry (frameRepairs st) }
+    when (M.lookup wr targets == Just want) $
         case repairStep want actual attempts of
+            -- A live notification or a delayed readback may arrive first.
+            -- On its destination display the popup owns its actual frame.
+            _ | native, onDisplay ws actual, Nothing <- crossedScreenTag wr actual ws ->
+                acceptFrame wr actual
             RepairForget -> acceptFrame wr want
             RepairDone -> forM_ (prior >>= exhaustRepair) $ \refused -> do
                 remember refused

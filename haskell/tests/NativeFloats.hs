@@ -8,7 +8,7 @@
 -- is told.
 module Main where
 
-import Control.Monad (unless, void, when)
+import Control.Monad (replicateM_, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.List (nub)
@@ -80,8 +80,56 @@ replay brain = do
     let popup = (300, 200, 400, 300)
     create 21 201 popup False
     expect "Opening a popup" [(21, popup)]
-    view "r1" >> expect "Leaving a popup" []
-    view "1" >> expect "Returning to a popup" [(21, popup)]
+
+    -- Its position can still be in the parking corner after an AX miss.
+    -- Fence the reply with an unrelated command, including when no retry
+    -- should be due. A late refusal cannot override a click or settlement.
+    let actual :: Frame
+        actual = (1199, 799, 400, 300)
+        verify owner wanted observed expected = do
+            event brain "window-frame-defied"
+                [ "windowId" .= (21 :: Int), "pid" .= (owner :: Int)
+                , "want" .= frameOf (wanted :: Frame), "frame" .= frameOf (observed :: Frame) ]
+            event brain "menu-toggle-debug" []
+            sent <- mapMaybe (\case SetFrames fs -> Just fs; _ -> Nothing)
+                    <$> through brain (== Cmd "set-debug-overlays")
+            unless (sent == expected) $
+                fail ("Expected popup recovery " ++ show expected ++ ", got " ++ show sent)
+        miss = verify 201 popup actual
+        returnAgain = do
+            view "r1" >> expect "Parking the popup again" []
+            view "1" >> expect "Restoring the popup again" [(21, popup)]
+    -- A new native window has no outstanding move.
+    miss []
+    returnAgain
+    verify 202 popup actual []
+    verify 201 (301, 200, 400, 300) actual []
+    replicateM_ 3 (miss [[(21, popup)]])
+    miss []
+    verify 201 popup popup []
+    miss []
+    returnAgain
+    event brain "user-mouse-down" []
+    miss []
+    returnAgain
+    let resized = (310, 210, 390, 285) :: Frame
+    let changed rect = event brain "window-frame-changed"
+            ["windowId" .= (21 :: Int), "frame" .= frameOf (rect :: Frame)]
+        checkReturn rect = do
+            view "r1" >> expect "Parking the resized popup" []
+            view "1" >> expect "The app's own change survives the next return" [(21, rect)]
+    -- Live notifications and delayed readbacks can arrive in either
+    -- order. The application owns the visible window's new size.
+    changed resized
+    verify 201 popup resized []
+    checkReturn resized
+    verify 201 resized popup []
+    changed popup
+    checkReturn popup
+    -- The readback can be the only indication the window has landed.
+    verify 201 popup resized []
+    miss []
+    checkReturn resized
 
     -- Sunk, it is a tile like any other.
     event brain "hotkey-pressed" ["hotkeyId" .= sink]

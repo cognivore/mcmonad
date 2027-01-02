@@ -428,9 +428,9 @@ data MState = MState
       -- 'MCMonad.Operations.windows' drops the entries whose window no
       -- longer floats ('MCMonad.Operations.stillNative').
     , movingNatives    :: !(Set WindowRef)
-      -- ^ Native floats sent to another display. Until their first frame
-      -- there or a user click, a report from the old display is not a
-      -- title-bar drag. Only visible native floats can be in flight.
+      -- ^ Native floats returning from parking or changing displays.
+      -- Until a frame lands or the user clicks, an old display's
+      -- notification must not look like a title-bar drag.
     , lastSaveAt       :: !(Maybe UTCTime)
       -- ^ Wall clock of the most recent 'MCMonad.Operations.saveStateIO'
       -- call. The 'windows' transition skips its post-mutation save when

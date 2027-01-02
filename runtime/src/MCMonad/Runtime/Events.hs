@@ -19,7 +19,7 @@ import MCMonad.IPC
 import MCMonad.Kernel (Desktop, stackWindows, canReplace)
 import MCMonad.Kernel.Geometry (relativeFrame)
 import MCMonad.Runtime.Config (MConfig(..))
-import MCMonad.Runtime.Display (acceptFrame)
+import MCMonad.Runtime.Display (acceptFrame, onDisplay)
 import qualified MCMonad.Runtime.Focus as Focus
 import MCMonad.Runtime.Lifecycle (tryManagedReplacement)
 import MCMonad.Runtime.Operations
@@ -153,7 +153,6 @@ frameChanged :: Word32 -> Rectangle -> M ()
 frameChanged wid rect = do
     s <- get
     let ws = windowset s
-        screens = map (screenRect . W.screenDetail) (W.screens ws)
         observe w
             | Set.notMember w (mapped s) = retryParking w
             | Map.notMember w (nativeFloats s) = pure ()
@@ -168,7 +167,7 @@ frameChanged wid rect = do
     case Map.lookup wid (frameRepairs s) of
         Just r | Map.member (WindowRef wid (frPid r)) (windowRects s) ->
             repairFrame wid (frPid r) (frWant r) rect
-        _ -> unless (frameIsParked screens rect) $
+        _ -> when (onDisplay ws rect) $
             forM_ (findByWindowId wid (stackWindows ws)) observe
 
 -- A native fullscreen transition can un-park many windows in one

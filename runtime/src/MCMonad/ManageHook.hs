@@ -136,7 +136,8 @@ subrole = Query $ asks wiSubrole
 isDialog :: Query Bool
 isDialog = Query $ asks wiIsDialog
 
--- | Is this window fixed-size (min size == max size)?
+-- | Does the server see a fixed-size window? On macOS a usable zoom
+-- button or native fullscreen counts as evidence it can resize.
 isFixedSize :: Query Bool
 isFixedSize = Query $ asks wiIsFixedSize
 
@@ -144,7 +145,7 @@ isFixedSize = Query $ asks wiIsFixedSize
 hasCloseButton :: Query Bool
 hasCloseButton = Query $ asks wiHasCloseButton
 
--- | Does this window have a fullscreen/zoom button?
+-- | Is native fullscreen active or is the fullscreen button usable?
 hasFullscreenButton :: Query Bool
 hasFullscreenButton = Query $ asks wiHasFullscreenButton
 

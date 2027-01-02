@@ -14,9 +14,7 @@ import ServiceManagement
 /// stops it on request, and registers awake's root guard, the
 /// `com.mcmonad.core.awake-guard` daemon, with SMAppService.
 ///
-/// The session's stdin is a pipe held here: when mcmonad-core exits, however
-/// it exits, awake sees it close and ends the session, and the guard restores
-/// normal sleep.
+/// Closing the session's input pipe tells awake to release its lease.
 @MainActor
 package final class AwakeController {
     private nonisolated static let logger = Logger(subsystem: "com.mcmonad.core", category: "Awake")
@@ -156,8 +154,7 @@ package final class AwakeController {
         }
     }
 
-    /// Ask the session to end: awake restores normal sleep and does not
-    /// put the Mac to sleep.
+    /// Ask the session to end early. The guard handles a closed lid.
     package func stop() {
         session?.process.terminate()
     }
@@ -169,7 +166,8 @@ package final class AwakeController {
             report = r
         case .success(let r):
             report = nil
-            outcome = r.phase == .ended ? "Ended: \(r.line)" : "\(r.phase == .refused ? "Refused" : "Failed"): \(r.line)"
+            let label = r.phase == .ended ? "Ended" : r.phase == .refused ? "Refused" : "Failed"
+            outcome = "\(label): \(r.summary)"
             Self.logger.info("awake: \(r.phase.rawValue, privacy: .public)")
         case .failure(let e):
             Self.logger.error("awake: unreadable report: \(e.description, privacy: .public)")

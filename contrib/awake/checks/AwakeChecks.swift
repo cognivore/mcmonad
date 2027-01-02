@@ -62,6 +62,12 @@ enum AwakeChecks {
             return expect(false, "an ended report decodes")
         }
         expect(e.phase == .ended && e.warning == nil, "ended, no warning")
+        #expect(e.summary == e.line)
+        let unconfirmed = #"{"awake":1,"phase":"ended","line":"time is up","warning":"Sleep unconfirmed.","holders":[]}"#
+        guard case .success(let report) = AwakeProtocol.decode(Data(unconfirmed.utf8)) else {
+            return expect(false, "an ended report with a warning decodes")
+        }
+        #expect(report.summary == "time is up · Sleep unconfirmed.")
         let v2 = ended.replacingOccurrences(of: #""awake":1"#, with: #""awake":2"#)
         expect(AwakeProtocol.decode(Data(v2.utf8)) == .failure(.version(2)), "another version is refused")
         let odd = ended.replacingOccurrences(of: #""ended""#, with: #""napping""#)

@@ -30,7 +30,7 @@ package struct AwakeReport: Decodable, Equatable, Sendable {
         case ready
         /// Keeping the Mac awake; `line` says for how long and on what charge.
         case running
-        /// Over; `line` says why and whether the Mac goes to sleep.
+        /// The session ended. Report the reason and any request to sleep.
         case ended
         /// Never started: the request or the Mac's state did not allow it.
         case refused
@@ -50,6 +50,8 @@ package struct AwakeReport: Decodable, Equatable, Sendable {
     package let line: String
     package let warning: String?
     package let holders: [Holder]
+
+    var summary: String { warning.map { "\(line) · \($0)" } ?? line }
 }
 
 enum AwakeProtocol {

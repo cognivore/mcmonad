@@ -1,5 +1,5 @@
 //! `awake`: keep the Mac awake, locked and dark with the lid closed, for a
-//! while; then it goes to sleep.
+//! limited time, then ask the guard to request sleep.
 //!
 //! AI-generated module: model Claude Opus 5.5 (`claude-opus-5-5`); reasoning
 //! effort unavailable (not exposed by the harness).
@@ -16,14 +16,12 @@
 //!
 //! A length is minutes (`90`), hours (`2h`) or both (`1h30m`); it may span
 //! words (`1h 30m`). A session runs in the foreground until time, the
-//! battery floor (default 20%) or the heat ends it, and then puts the Mac to
-//! sleep. Ctrl-C, or `awake stop` from elsewhere, ends it early without
-//! sleeping. With `--json` it prints protocol-1 report lines for mcmonad and
-//! also ends when stdin closes. `awake check` says what it sees of the Mac
-//! and what a session would do (with `--json`, one report in phase `ready`,
-//! `refused` or `failed`), and changes nothing. The root guard beside this
-//! program in MCMonadCore.app is what actually holds sleep off; it honours
-//! only the `awake` beside it.
+//! battery floor (default 20%) or heat triggers a sleep request. Ctrl-C or
+//! `awake stop` ends the session early. With `--json` it prints protocol-1
+//! report lines for mcmonad and ends when stdin closes. `awake check`
+//! says what it sees of the Mac and what a session would do (with `--json`,
+//! one report in phase `ready`, `refused` or `failed`). The root guard in
+//! MCMonadCore.app honours only the `awake` beside it.
 
 use awake_core::{DEFAULT_FLOOR, Phase, Report};
 use awake_native::{
@@ -129,7 +127,7 @@ fn stop() -> i32 {
     let Ok(pid) = i32::try_from(lease.pid) else { return 1 };
     // SAFETY: plain kill(2) on a pid just seen to run this program.
     if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
-        println!("awake: asked the session (pid {pid}) to stop; normal sleep comes back");
+        println!("awake: asked the session (pid {pid}) to stop");
         0
     } else {
         eprintln!("awake: could not signal pid {pid}: {}", std::io::Error::last_os_error());

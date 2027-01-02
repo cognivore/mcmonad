@@ -204,7 +204,7 @@ impl fmt::Display for EndReason {
 pub enum Tick {
     /// Go on. Lock first if asked, then darken the display if asked.
     Continue { lock: bool, display_off: bool },
-    /// End, and put the Mac to sleep: it may be in a bag.
+    /// End and request sleep.
     End(EndReason),
 }
 
@@ -300,10 +300,8 @@ pub struct GuardPlan {
     pub sleep_now: bool,
 }
 
-/// The guard's rule: SleepDisabled is 1 exactly while a live `awake` holds
-/// an unexpired lease wanting it awake. Losing that restores normal sleep,
-/// and sleeps at once when the session asked to, or when it was lost while
-/// the lid is closed (a session that died in a bag must not leave it awake).
+/// A live, unexpired lease can request that sleep stay disabled. On loss
+/// of the lease, undo our own setting and request sleep if the lid is closed.
 pub fn guard_step(g: &GuardSight) -> GuardPlan {
     let valid = g.lease.filter(|l| {
         g.holder_is_awake && g.now < l.until && l.until <= g.now.saturating_add(MAX_SECONDS + LEASE_GRACE)
@@ -411,7 +409,7 @@ pub enum Phase {
     Ready,
     /// Keeping the Mac awake; `line` says for how long and on what charge.
     Running,
-    /// Over; `line` says why and whether the Mac goes to sleep.
+    /// The session ended. Report the reason and any request to sleep.
     Ended,
     /// Never started: the request or the Mac's state did not allow it.
     Refused,

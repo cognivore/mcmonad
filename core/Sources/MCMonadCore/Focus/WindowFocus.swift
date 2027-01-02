@@ -80,31 +80,29 @@ package enum WindowFocus {
             return
         }
 
-        // Step 1: Set front process with private API
+        // A live window can lose its process serial number lookup (-600)
+        // during a workspace switch. Only the two SLPS calls need it.
         var psn = ProcessSerialNumber()
-        let psnStatus = getProcessForPID(pid, &psn)
-        guard psnStatus == noErr else {
-            record(.cmdFocusSLPS, "getProcessForPID-failed", extra: "osStatus=\(psnStatus)")
-            return
-        }
+        let status = getProcessForPID(pid, &psn)
         guard target.isCurrent() else { return record(.cmdFocusSLPS, "unconfirmed-owner") }
-        let slpsStatus = _SLPSSetFrontProcessWithOptions(&psn, windowId, kCPSUserGenerated)
-        record(.cmdFocusSLPS, slpsStatus == noErr ? "ok" : "err", extra: "osStatus=\(slpsStatus)")
+        if status == noErr {
+            let slps = _SLPSSetFrontProcessWithOptions(&psn, windowId, kCPSUserGenerated)
+            record(.cmdFocusSLPS, slps == noErr ? "ok" : "err", extra: "osStatus=\(slps)")
+            let posts = makeKeyWindow(windowId) { SLPSPostEventRecordTo(&psn, &$0) }
+            record(.cmdFocusKey, posts == (noErr, noErr) ? "ok" : "err",
+                   extra: "firstOSStatus=\(posts.first) secondOSStatus=\(posts.second)")
+        } else {
+            record(.cmdFocusSLPS, "getProcessForPID-failed", extra: "osStatus=\(status)")
+        }
 
-        // Step 2: Post synthetic key-window events
-        let posts = makeKeyWindow(windowId) { SLPSPostEventRecordTo(&psn, &$0) }
-        record(.cmdFocusKey, posts == (noErr, noErr) ? "ok" : "err",
-               extra: "firstOSStatus=\(posts.first) secondOSStatus=\(posts.second)")
-
-        // Step 3: Raise the window via Accessibility
         record(.cmdFocusRaise, raiseWindow(target))
 
-        // Step 4: activate last — this fires the OS activation notification that
-        // external AX observers react to, so doing it last gives the app time to
-        // update its own focus state first
+        // Raise first so activation observers can see the new focus.
+        // AX can block long enough for the window to disappear.
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
             record(.cmdFocusActivate, "already-frontmost")
         } else if let app = NSRunningApplication(processIdentifier: pid) {
+            guard target.isCurrent() else { return record(.cmdFocusActivate, "unconfirmed-owner") }
             record(.cmdFocusActivate, app.activate() ? "ok" : "err")
         } else {
             record(.cmdFocusActivate, "no-running-app")

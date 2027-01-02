@@ -486,8 +486,16 @@ fn desktop(guest: &Guest, mode: Mode, ghostty: bool) -> Run<()> {
     }
     guest.press(ShiftToTwo)?;
     expect(guest, "shifting Terminal parks it", Some(TextEdit), &[(Terminal, Parked), (TextEdit, Full)])?;
-    guest.press(ViewTwo)?;
-    expect(guest, "workspace 2 reveals Terminal", Some(Terminal), &[(Terminal, Full), (TextEdit, Parked)])?;
+    // An AX raise can succeed while the previous app keeps the keyboard.
+    // Check both directions after each destination has already been parked.
+    for visit in 0..2 {
+        if visit > 0 {
+            guest.press(ViewOne)?;
+            expect(guest, "workspace 1 reveals TextEdit", Some(TextEdit), &[(Terminal, Parked), (TextEdit, Full)])?;
+        }
+        guest.press(ViewTwo)?;
+        expect(guest, "workspace 2 reveals Terminal", Some(Terminal), &[(Terminal, Full), (TextEdit, Parked)])?;
+    }
     guest.press(ShiftToOne)?;
     expect(guest, "the empty workspace shows neither app", None, &[(Terminal, Parked), (TextEdit, Parked)])?;
     guest.press(ViewOne)?;

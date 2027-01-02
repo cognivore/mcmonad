@@ -3,11 +3,11 @@
     "ask": {
       "flake": false,
       "locked": {
-        "lastModified": 1798853531,
-        "narHash": "sha256-K/kK5vNXFOYCIFuS1sVdrRi9K/+HIO8Fum0RFPsd5vo=",
+        "lastModified": 1798867403,
+        "narHash": "sha256-hP7+4ovrbGxFl0exgSVrX8uSJ8eBQ3iWQ1+RxZxP8LM=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-ask",
-        "rev": "871375723426c68987f86257acc7e23e06f31927",
+        "rev": "5e1bb523af9c633736c52b74cdbc3904561f76b2",
         "type": "github"
       },
       "original": {

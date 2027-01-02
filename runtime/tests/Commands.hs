@@ -6,7 +6,7 @@
 module Commands (checkCommands) where
 
 import Control.Monad (unless)
-import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
+import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, toJSON, (.=))
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -76,6 +76,14 @@ checkCommands = do
   where
     matches :: C.Command -> Value -> IO ()
     matches cmd expected = do
-        let actual = eitherDecode (encode cmd)
-        unless (actual == Right expected) $
-            fail ("Wire command changed: expected " ++ show expected ++ ", got " ++ show actual)
+        let bytes = encode cmd
+            actual = eitherDecode bytes
+            value = toJSON cmd
+        unless (actual == Right expected && value == expected) $
+            fail ("Wire command changed: expected " ++ show expected
+                  ++ ", streamed " ++ show actual ++ ", value " ++ show value)
+        -- A command that fit before must still fit in one socket line.
+        let sizes = (BL.length bytes, BL.length (encode value))
+        unless (uncurry (<=) sizes) $
+            fail ("The streamed command exceeded its previous byte budget. "
+                  ++ "Observed (streamed, original) " ++ show sizes)

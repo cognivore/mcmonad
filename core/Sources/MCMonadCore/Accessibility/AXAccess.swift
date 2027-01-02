@@ -35,21 +35,19 @@ enum AXAccess {
     /// The user requested a live diagnostic. The window manager keeps
     /// running even if no visible SkyLight window maps to an AX element.
     static func probe() {
-        let snapshots = SkyLightQuery.queryAllVisibleWindows()
+        let snapshots = SkyLightQuery.clientWindows()
 
         guard !snapshots.isEmpty else {
             logger.fault(
-                "AX<->SkyLight bridge probe found no visible top-level windows. Bridge cannot be exercised right now."
+                "AX<->SkyLight bridge probe found no visible top-level windows from another application. Bridge cannot be exercised right now."
             )
             return
         }
 
-        let ownPid = getpid()
         var bridged = 0
         var failureCounts: [String: Int] = [:]
 
         for snap in snapshots {
-            if snap.pid == ownPid { continue }
             switch AXWindowService.lookup(windowId: snap.windowId, pid: snap.pid) {
             case .success: bridged += 1
             case .failure(let error): failureCounts[classifyAXFailure(error), default: 0] += 1

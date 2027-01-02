@@ -122,6 +122,8 @@ enum ManagedWindowChecks {
             #expect(SkyLightQuery.windowNumber(id).uint32Value == id)
             #expect(window(id: id).isDocument)
         }
+        #expect(!window(pid: 11).isClientWindow(of: 11))
+        #expect(window(pid: 12).isClientWindow(of: 11))
         #expect(window(level: 3, tags: 0x8000_0002).isDocument)
         #expect(window(level: 8, tags: 0x0040_0000_0000_0001, attributes: 0).isDocument)
         for invalid in [
@@ -129,6 +131,7 @@ enum ManagedWindowChecks {
             window(tags: 2), window(tags: 0x8000_0000), window(attributes: 0), window(parent: 1)
         ] {
             #expect(!invalid.isDocument)
+            #expect(!invalid.isClientWindow(of: 42))
         }
     }
 

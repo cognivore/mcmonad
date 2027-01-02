@@ -166,6 +166,12 @@ enum AXWindowChecks {
             return AXAttribute(kCFBooleanFalse)
         }
         #expect(info.hasFullscreenButton && !info.isFixedSize)
+        // NSNumber(1) bridges to Bool, but the AX attribute requires CFBoolean.
+        let number = try #require(AXBatch(names: names + ["AXFullScreen"], values: values + [NSNumber(value: 1)]))
+        let fixed = AXWindowService.describe(number, windowId: 7, pid: 3, appName: nil, bundleId: nil) { _ in
+            AXAttribute(kCFBooleanFalse)
+        }
+        #expect(!fixed.hasFullscreenButton && fixed.isFixedSize)
     }
 
     @Test static func onlyAnAXPointAndSizeYieldAFrame() throws {

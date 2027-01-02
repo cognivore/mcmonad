@@ -12,9 +12,8 @@ extension WindowServer {
             let attempts = 4
             for attempt in 1...attempts {
                 guard socketServer.isCurrent else { return }
-                let own = getpid()
-                let snapshots = SkyLightQuery.queryAllVisibleWindows().filter { $0.pid != own }
-                let windows = snapshots.compactMap { AXWindowService.info(windowId: $0.windowId, pid: $0.pid) }
+                let snapshots = SkyLightQuery.clientWindows()
+                let windows = snapshots.compactMap(AXWindowService.info)
                 let retry = windows.isEmpty && attempt < attempts
                 let verdict = retry ? "retry" : (windows.isEmpty ? "empty" : "ok")
                 logStderr("ENUM: attempt=\(attempt) skylight=\(snapshots.count) "
@@ -137,9 +136,7 @@ extension WindowServer {
     }
 
     private func adoptOrphanWindows() {
-        let ownPid = getpid()
-        for snap in SkyLightQuery.queryAllVisibleWindows() {
-            guard snap.pid != ownPid else { continue }
+        for snap in SkyLightQuery.clientWindows() {
             guard managed[snap.windowId] == nil, !admission.settling(snap) else { continue }
             guard admission.due(snap) else { continue }
             adoptWindow(snap, found: .bySweep)
@@ -151,7 +148,7 @@ extension WindowServer {
     /// The event and sweep paths must agree on when an AX reading is final.
     private func adoptWindow(_ snap: WindowSnapshot, found: Found, reads: Int = 1) {
         guard snap.pid != getpid() else { return }
-        let reading = AXWindowService.info(windowId: snap.windowId, pid: snap.pid)
+        let reading = AXWindowService.info(snap)
         let info: WindowInfo
         switch admission.inspect(snap, reading, reads: reads) {
         case .deferred(let reason, let sweeps):
@@ -237,8 +234,8 @@ extension WindowServer {
             guard let pid = managed[windowId] else { break }
             if let title = SkyLight.shared.getWindowTitle(windowId) {
                 socketServer.send(.windowTitleChanged(windowId: windowId, pid: pid, title: title))
-            } else if let info = AXWindowService.info(windowId: windowId, pid: pid) {
-                socketServer.send(.windowTitleChanged(windowId: windowId, pid: pid, title: info.title))
+            } else if let batch = AXWindowService.read([kAXTitleAttribute], windowId: windowId, pid: pid) {
+                socketServer.send(.windowTitleChanged(windowId: windowId, pid: pid, title: batch[kAXTitleAttribute].string))
             }
         }
     }

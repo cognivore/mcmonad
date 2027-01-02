@@ -180,19 +180,24 @@ package enum AXWindowService {
         kAXFullScreenButtonAttribute, kAXZoomButtonAttribute, kAXFullScreen,
     ]
 
-    /// Read metadata for a window identified by windowId + pid.
-    static func info(windowId: UInt32, pid: pid_t) -> WindowInfo? {
+    static func read(_ names: [String], windowId: UInt32, pid: pid_t) -> AXBatch? {
         guard let window = findAXWindow(windowId: windowId, pid: pid) else {
             logger.debug("AX window not found: wid=\(windowId) pid=\(pid)")
             return nil
         }
-        guard let batch = AXBatch.read(metadata, from: window) else {
+        guard let batch = AXBatch.read(names, from: window) else {
             logger.debug("Failed to batch-fetch AX attributes for wid=\(windowId)")
             return nil
         }
+        return batch
+    }
+
+    static func info(_ snapshot: WindowSnapshot) -> WindowInfo? {
+        let pid = snapshot.pid
+        guard let batch = read(metadata, windowId: snapshot.windowId, pid: pid) else { return nil }
         let name = AXUIElementCreateApplication(pid).read(kAXTitleAttribute).string
         let app = NSRunningApplication(processIdentifier: pid)
-        return describe(batch, windowId: windowId, pid: pid,
+        return describe(batch, windowId: snapshot.windowId, pid: pid,
                         appName: name ?? app?.localizedName, bundleId: app?.bundleIdentifier)
     }
 
@@ -210,7 +215,7 @@ package enum AXWindowService {
 
         // Native fullscreen itself establishes both capabilities, even
         // while the zoom button is disabled. Geometry may arrive later.
-        let full = batch[kAXFullScreen].value as? Bool ?? false
+        let full = batch[kAXFullScreen].isTrue
         let canEnter = full || batch[kAXFullScreenButtonAttribute].usableButton(read: readEnabled)
         let resizable = full || batch[kAXZoomButtonAttribute].usableButton(read: readEnabled)
         return WindowInfo(
@@ -341,8 +346,7 @@ package enum AXWindowService {
 
     /// Read frame from AX for a given window.
     package static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
-        guard let window = findAXWindow(windowId: windowId, pid: pid) else { return nil }
-        return AXBatch.read(geometry, from: window)?.frame
+        read(geometry, windowId: windowId, pid: pid)?.frame
     }
 
     static func decodeFrame(position: Any?, size: Any?) -> CGRect? {

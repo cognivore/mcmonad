@@ -29,6 +29,8 @@ extension WindowTarget {
 extension WindowSnapshot {
     /// The document filter is shared by enumeration and individual lookups.
     /// A live window can fail it while moving between fullscreen Spaces.
+    func isClientWindow(of server: pid_t) -> Bool { pid != server && isDocument }
+
     var isDocument: Bool {
         guard windowId != 0, pid > 0, parentId == 0,
               level == 0 || level == 3 || level == 8,
@@ -57,13 +59,14 @@ enum SkyLightQuery {
         case present(WindowSnapshot)
     }
 
-    static func queryAllVisibleWindows() -> [WindowSnapshot] {
+    static func clientWindows() -> [WindowSnapshot] {
         do {
             return try withIterator(for: nil) { sky, iterator in
+                let server = getpid()
                 var results: [WindowSnapshot] = []
                 while sky.iteratorAdvance(iterator) {
                     let window = snapshot(sky, iterator)
-                    if window.isDocument { results.append(window) }
+                    if window.isClientWindow(of: server) { results.append(window) }
                 }
                 return results
             }

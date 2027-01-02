@@ -7,9 +7,24 @@ import os
 
 private let logger = Logger(subsystem: "com.mcmonad.core", category: "QueryServer")
 
-/// Request: which screen (by frame) is the caller asking about.
-struct WorkspaceWindowsQuery: Decodable {
-    let screenFrame: FlatRect
+/// A lookup must never be able to open a link. Unknown extensions
+/// are allowed, but exactly one operation key must be present.
+private enum Request: Decodable {
+    case screen(CGRect)
+    case link(OpenLinkRequest)
+
+    private enum Key: String, CodingKey { case screenFrame, openLink }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        switch fields.allKeys {
+        case [.screenFrame]: self = .screen(try fields.decode(FlatRect.self, forKey: .screenFrame).cgRect)
+        case [.openLink]: self = .link(try OpenLinkRequest(from: decoder))
+        default:
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "Expected exactly one of screenFrame or openLink to choose a query operation."))
+        }
+    }
 }
 
 /// Response: the exact window IDs on the workspace shown on that screen.
@@ -144,15 +159,16 @@ package final class QueryServer: Sendable {
         if line.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5B {
             return control.query(line, fd: fd, send: enqueue)
         }
-        if let request = try? JSONDecoder().decode(OpenLinkRequest.self, from: line) {
+        switch try? JSONDecoder().decode(Request.self, from: line) {
+        case .link(let request):
             return try? JSONEncoder().encode(OpenLinkResponse(accepted: offer(request)))
+        case .screen(let target):
+            let ids = WorkspaceWindowLookup.windowIds(forScreenFrame: target, in: snapshot) {
+                attributedIgnoredWindowIds(in: $0, forScreenFrame: target)
+            }
+            return try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: ids))
+        case nil: return nil
         }
-        guard let request = try? JSONDecoder().decode(WorkspaceWindowsQuery.self, from: line) else { return nil }
-        let target = request.screenFrame.cgRect
-        let windowIds = WorkspaceWindowLookup.windowIds(forScreenFrame: target, in: snapshot) {
-            attributedIgnoredWindowIds(in: $0, forScreenFrame: target)
-        }
-        return try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: windowIds))
     }
 
     /// Put a link to the router on the main thread. If that is too busy to
@@ -185,15 +201,14 @@ package final class QueryServer: Sendable {
     private func attributedIgnoredWindowIds(
         in snapshot: OverlaySnapshot, forScreenFrame frame: CGRect
     ) -> [UInt32] {
-        guard !snapshot.ignoredWindows.isEmpty else { return [] }
-        var facts: [IgnoredAttributionFact] = []
-        for ignored in snapshot.ignoredWindows {
+        let facts = snapshot.ignoredWindows.compactMap { ignored -> IgnoredAttributionFact? in
             guard let live = readFrame(ignored.windowId, ignored.pid) else {
                 logger.debug("IGNORED-QUERY: window \(ignored.windowId) pid \(ignored.pid) has no live AX frame, skipping")
-                continue
+                return nil
             }
-            facts.append(IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live)))
+            return IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live))
         }
+        guard !facts.isEmpty else { return [] }
         let outcome = waiters.query(frame, timeout: .milliseconds(250)) {
             enqueue(.ignoredAttributionQuery(screenFrame: frame, windows: facts))
         }

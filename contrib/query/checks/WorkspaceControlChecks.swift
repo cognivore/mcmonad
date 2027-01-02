@@ -243,4 +243,60 @@ enum WorkspaceControlChecks {
         #expect(commands == [["v1", "status"], guardedStatus, view, shift])
         #expect(links == [[41]])
     }
+
+    @MainActor @Test static func ambiguousObjectRequestsTriggerNoEffects() async throws {
+        let target = CGRect(x: 0, y: 0, width: 10, height: 10)
+        let query = QueryServer(
+            enqueue: { _ in Issue.record("An ambiguous or malformed object reached the brain.") },
+            readFrame: { _, _ in Issue.record("An ambiguous or malformed object read AX frames."); return nil },
+            openLink: { _, _ in Issue.record("An ambiguous or non-web link opened a browser."); return true }
+        )
+        let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: Data(#"{"windowId":71,"pid":12}"#.utf8))
+        query.update(OverlaySnapshot(debugOverlays: false, screens: [
+            OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [])
+        ], hiddenWorkspaces: [], ignoredWindows: [live]))
+
+        for rejected in [
+            #"{"openLink":"https://example.org/","senderPids":[41],"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#,
+            #"{"openLink":"https://example.org/","screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#,
+            #"{"openLink":null,"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#,
+            #"{"openLink":"https://example.org/","senderPids":[41],"screenFrame":null}"#,
+            #"{"args":["v1","status"]}"#,
+        ] {
+            let response = try await exchange(rejected + "\n", with: query)
+            #expect(response.isEmpty)
+        }
+        // Unambiguous non-http links keep the legacy refused reply without dispatching.
+        let refused = try await exchange(#"{"openLink":"file:///etc/passwd","senderPids":[41]}"# + "\n", with: query)
+        #expect(refused == "{\"accepted\":false}\n")
+    }
+
+    @MainActor @Test static func emptyIgnoredFactsSkipBrainAttribution() async throws {
+        let target = CGRect(x: 0, y: 0, width: 10, height: 10)
+        let probed = OSAllocatedUnfairLock(initialState: [UInt32]())
+        let query = QueryServer(
+            enqueue: { _ in Issue.record("Empty ignored facts must not query the brain.") },
+            readFrame: { wid, _ in
+                probed.withLock { $0.append(wid) }
+                return nil
+            },
+            openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
+        )
+        let managed = OverlayWindowEntry(
+            windowId: 5, pid: 10, appName: nil, title: nil, bundleId: nil,
+            workspaceTag: "1", frame: target, isFocused: true, isFloating: false
+        )
+        let ignored = try JSONDecoder().decode(
+            [OverlayIgnoredWindow].self,
+            from: Data(#"[{"windowId":71,"pid":12},{"windowId":72,"pid":13}]"#.utf8)
+        )
+        query.update(OverlaySnapshot(debugOverlays: false, screens: [
+            OverlayScreenEntry(screenId: 0, frame: target, workspaceTag: "1", isActive: true, windows: [managed])
+        ], hiddenWorkspaces: [], ignoredWindows: ignored))
+
+        let screen = #"{"screenFrame":{"x":0,"y":0,"w":10,"h":10}}"#
+        let response = try await exchange(screen + "\n", with: query)
+        #expect(response == "{\"windowIds\":[5]}\n")
+        #expect(probed.withLock { $0 } == [71, 72])
+    }
 }

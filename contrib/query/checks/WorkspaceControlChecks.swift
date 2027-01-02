@@ -1,7 +1,7 @@
 import Foundation
 import os
 @testable import MCQuery
-import MCWindowModel
+@testable import MCWindowModel
 import Testing
 
 enum WorkspaceControlChecks {

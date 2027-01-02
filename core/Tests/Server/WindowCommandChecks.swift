@@ -1,5 +1,5 @@
 import Foundation
-import MCWindowModel
+@testable import MCWindowModel
 import Testing
 
 enum WindowCommandChecks {

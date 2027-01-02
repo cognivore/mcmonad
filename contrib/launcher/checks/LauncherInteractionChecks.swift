@@ -1,7 +1,7 @@
 @testable import MCLauncher
 import AppKit
 @testable import MCAsk
-import MCWindowModel
+@testable import MCWindowModel
 @testable import MCLater
 import MCNotice
 import Testing

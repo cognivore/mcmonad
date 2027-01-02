@@ -1,5 +1,5 @@
 @testable import MCIndex
-import MCWindowModel
+@testable import MCWindowModel
 @testable import MCCapture
 @testable import MCSearch
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).

@@ -25,8 +25,13 @@ main = replayWith config "sway actions" $ \brain -> do
     -- Drain the complete hook even on failure. Stopping while it is
     -- still writing frames can mask the failed checkpoint with EPIPE.
     commands <- through brain ((== Just "passed") . marker)
-    unless (mapMaybe marker commands == ["passed"]) $
+    unless (mapMaybe marker commands == ["swap", "swapped", "passed"]) $
         fail ("Sway actions violated a checkpoint: " ++ show (mapMaybe marker commands))
+    let swap = takeWhile ((/= Just "swapped") . marker) $
+            dropWhile ((/= Just "swap") . marker) commands
+        snapshots = length [() | o <- swap, parseMaybe (.: "cmd") o == Just ("set-overlay-state" :: Text)]
+    unless (snapshots == 1) $
+        fail ("Expected one layout for the pad swap, saw " ++ show snapshots)
     let tags = [tag | o <- commands
                     , parseMaybe (.: "cmd") o == Just ("set-workspace-indicator" :: Text)
                     , Just tag <- [parseMaybe (.: "tag") o]]
@@ -73,14 +78,25 @@ checkActions = do
     let grown = W.RationalRect 0.1 0.1 (0.8 - toRational (0.05 :: Double))
                                        (0.8 + toRational (0.05 :: Double))
     expect "floating axes" ((== Just grown) . rectangle second . M.windowset)
-    M.modify $ \s -> s { M.scratchpads = Map.fromList [("existing",second), ("hidden",third)] }
+    let small = W.RationalRect 0.3 0.3 0.4 0.4
+    M.windows (W.float first small)
+    M.modify $ \s -> s { M.scratchpads = Map.fromList
+        [("other", first), ("existing", second), ("hidden", third)] }
+    M.showSpotlight "swap"
     M.toggleScratchpad "hidden" "true"
-    expect "swap scratchpads" $ \s -> on "NSP" second (M.windowset s)
-        && on "1" third (M.windowset s) && Map.lookup "existing" (M.scratchpadRects s) == Just grown
+    M.showSpotlight "swapped"
+    expect "swap scratchpads" $ \s ->
+        all (\w -> on "NSP" w (M.windowset s)) [first, second]
+        && focused third (M.windowset s)
+        && M.scratchpadRects s == Map.fromList [("other",small), ("existing",grown)]
     M.toggleScratchpad "hidden" "true"
     expect "hide selected pad" (on "NSP" third . M.windowset)
     M.toggleScratchpad "existing" "true"
     expect "restore pad geometry" ((== Just grown) . rectangle second . M.windowset)
+    M.windows (W.focusWindow second . W.shiftWin "1" first)
+    M.toggleScratchpad "other" "true"
+    expect "hiding another pad preserves focus" $ \s ->
+        on "NSP" first (M.windowset s) && focused second (M.windowset s)
     M.setAffinity "2" (M.S 0)
     M.setAffinity "3" (M.S 1)
     M.cycleOnOutput M.Prev

@@ -226,7 +226,8 @@ toggleSticky = withFocused $ \w -> do
 -- | Toggle a named scratchpad window. If the scratchpad exists and is on
 -- the current workspace, hide it. If it exists elsewhere, bring it to the
 -- current workspace and float it. If it doesn't exist, spawn @cmd@ and
--- register the next window created as this scratchpad.
+-- register the next fresh, managed window as this scratchpad.
+-- Include @NSP@ in @mcWorkspaces@ as the parking workspace.
 --
 -- This gives quake-style dropdown behaviour:
 --
@@ -235,35 +236,29 @@ toggleSticky = withFocused $ \w -> do
 -- toggleScratchpad \"notes\" \"kitty -e nvim ~\/Notes\"
 -- @
 toggleScratchpad :: String -> String -> M ()
-toggleScratchpad name cmd = do
+toggleScratchpad name cmd = withWindowSet $ \ws -> do
     pads <- gets scratchpads
-    ws <- gets windowset
-    let start = do
-            modify $ \s -> s { pendingScratchpad = Just name }
-            spawn cmd
-        here w = W.findTag w ws == Just (W.currentTag ws)
     case Map.lookup name pads of
-        Nothing -> start
-        Just w | not (W.member w ws) -> do
-            modify $ \s -> s { scratchpads = Map.delete name pads
-                             , scratchpadRects = Map.delete name (scratchpadRects s) }
-            start
-        Just w | here w -> hideScratchpad name w
-        Just w -> do
-            forM_ (Map.toList pads) $ \(other, pad) ->
-                when (other /= name && here pad) (hideScratchpad other pad)
-            rect <- gets (Map.findWithDefault initial name . scratchpadRects)
-            windows $ \current -> W.float w rect (W.shiftWin (W.currentTag current) w current)
-  where
-    initial = W.RationalRect 0.1 0.05 0.8 0.6
-
--- Save each pad's actual geometry before moving it off screen.
-hideScratchpad :: String -> WindowRef -> M ()
-hideScratchpad name w = do
-    rect <- gets (Map.lookup w . W.floating . windowset)
-    forM_ rect $ \r -> modify $ \s ->
-        s { scratchpadRects = Map.insert name r (scratchpadRects s) }
-    windows (W.shift "NSP" . W.focusWindow w)
+        Just w | W.member w ws -> do
+            -- A swap has one destination. Save the old sizes before
+            -- parking the outgoing pads, then publish only that destination.
+            sizes <- gets scratchpadRects
+            let here = Set.fromList (W.index ws)
+                hide = Set.member w here
+                outgoing | hide = Map.singleton name w
+                         | otherwise = Map.filter (`Set.member` here) pads
+                saved = Map.mapMaybe (`Map.lookup` W.floating ws) outgoing
+                parked = Map.foldl' (flip (W.shiftWin "NSP")) ws outgoing
+                rect = Map.findWithDefault (W.RationalRect 0.1 0.05 0.8 0.6) name sizes
+            modify $ \s -> s { scratchpadRects = Map.union saved sizes }
+            windows . const $ if hide then parked
+                else W.float w rect (W.shiftWin (W.currentTag ws) w parked)
+        _ -> do
+            modify $ \s -> s
+                { scratchpads = Map.delete name pads
+                , scratchpadRects = Map.delete name (scratchpadRects s)
+                , pendingScratchpad = Just name }
+            spawn cmd
 
 -- ---------------------------------------------------------------------------
 -- Affinity-aware workspace switching

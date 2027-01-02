@@ -14,14 +14,14 @@ package final class WindowServer {
     let hotkeyManager = HotkeyManager()
     let drag = MouseDragHandler()
     let spaceReveal = SpaceReveal()
-    let desktop: (any Desktop)?
+    let desktop: Desktop?
 
     var parking = Parking()
     var managed = ManagedWindows()
     var admission = WindowAdmission()
     var verificationFailure: SkyLightQuery.Failure?
 
-    init(install: (WindowServices) -> (any Desktop)?) {
+    init(install: @MainActor (WindowServices) -> Desktop?) {
         desktop = install(WindowServices(
             send: { [weak socketServer] event in socketServer?.send(event) },
             displays: { [weak displayManager] in displayManager?.assignedDisplays() ?? [] },
@@ -31,7 +31,7 @@ package final class WindowServer {
         ))
     }
 
-    package static func run(install: (WindowServices) -> (any Desktop)? = { _ in nil }) {
+    package static func run(install: @MainActor (WindowServices) -> Desktop? = { _ in nil }) {
         logger.info("mcmonad-core starting")
         // A vanished reader must surface as a write failure.
         signal(SIGPIPE, SIG_IGN)
@@ -57,7 +57,7 @@ package final class WindowServer {
         }
         displayManager.onScreensChanged = { [weak self] screens in
             self?.socketServer.send(.screensChanged(screens: screens))
-            self?.desktop?.screensChanged()
+            self?.desktop?.receive(.screensChanged)
         }
         displayManager.startObserving()
 

@@ -5,8 +5,6 @@ import MCWindowServer
 enum MCMonadCoreApp {
     @MainActor static func main() {
         PermissionAudit.rememberLaunch()
-        WindowServer.run { services in
-            WorkspaceDesktop(services)
-        }
+        WindowServer.run(install: WorkspaceDesktop.install)
     }
 }

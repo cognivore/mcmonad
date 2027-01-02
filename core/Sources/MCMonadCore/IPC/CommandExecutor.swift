@@ -32,7 +32,7 @@ extension WindowServer {
         case .queryFocusedWindow(let id):
             executeQueryFocusedWindow(id)
         case .desktop(let command):
-            desktop?.execute(command)
+            desktop?.receive(.command(command))
         }
     }
 

@@ -5,25 +5,19 @@ import Testing
 
 @MainActor
 enum DesktopCommandChecks {
-    final class Receiver: Desktop {
-        private(set) var commands: [DesktopCommand] = []
-
-        func execute(_ command: DesktopCommand) { commands.append(command) }
-        func screensChanged() {}
-        func noteFocus() {}
-        func isFocusEcho(of pid: Int32) -> Bool { false }
-        func focusedWindow(_ windowId: UInt32) {}
-    }
-
     /// Build the same dispatcher as the app, without starting Carbon, AX or a socket.
-    private static func executor(_ desktop: Receiver?) -> WindowServer {
-        WindowServer { _ in desktop }
+    private static func recording(_ record: @escaping @MainActor (DesktopCommand) -> Void) -> WindowServer {
+        WindowServer { _ in
+            Desktop(isFocusEcho: { _ in false }) {
+                if case .command(let command) = $0 { record(command) }
+            }
+        }
     }
 
     @Test static func acceptsBothLauncherSpellingsAndDefaultMode() throws {
-        let receiver = Receiver()
-        let full = executor(receiver)
-        let minimal = executor(nil)
+        var commands: [DesktopCommand] = []
+        let full = recording { commands.append($0) }
+        let minimal = WindowServer { _ in nil }
         for (line, expected) in [
             (#"{"cmd":"show-window-picker"}"#, "window"),
             (#"{"cmd":"show-spotlight","mode":"window"}"#, "window"),
@@ -32,12 +26,12 @@ enum DesktopCommandChecks {
             (#"{"cmd":"show-spotlight"}"#, "command"),
         ] {
             let command = try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8))
-            let before = receiver.commands.count
+            let before = commands.count
             minimal.execute(command)
-            #expect(receiver.commands.count == before)
+            #expect(commands.count == before)
             full.execute(command)
-            #expect(receiver.commands.count == before + 1)
-            guard case .showSpotlight(let mode) = receiver.commands.last else {
+            #expect(commands.count == before + 1)
+            guard case .showSpotlight(let mode) = commands.last else {
                 Issue.record("A launcher request must reach the desktop as a launcher command.")
                 return
             }
@@ -46,9 +40,9 @@ enum DesktopCommandChecks {
     }
 
     @Test static func deliversDesktopStateInOrder() throws {
-        let receiver = Receiver()
-        let full = executor(receiver)
-        let minimal = executor(nil)
+        var events: [DesktopCommand] = []
+        let full = recording { events.append($0) }
+        let minimal = WindowServer { _ in nil }
         let lines = [
             #"{"cmd":"set-workspace-indicator","tag":"3"}"#,
             #"{"cmd":"set-overlay-state","snapshot":{"debugOverlays":false,"screens":[],"hiddenWorkspaces":[],"ignoredWindows":[]}}"#,
@@ -66,7 +60,6 @@ enum DesktopCommandChecks {
             minimal.execute(command)
             full.execute(command)
         }
-        let events = receiver.commands
         try #require(events.count == lines.count)
         guard case .setWorkspaceIndicator("3") = events[0],
               case .setOverlayState(let snapshot) = events[1],
@@ -94,8 +87,8 @@ enum DesktopCommandChecks {
     }
 
     @Test static func rejectsIncompleteCommandsBeforeDispatch() {
-        let receiver = Receiver()
-        let full = executor(receiver)
+        var commands: [DesktopCommand] = []
+        let full = recording { commands.append($0) }
         for line in [
             #"{"cmd":"set-overlay-state","snapshot":{"debugOverlays":false,"screens":[],"hiddenWorkspaces":[]}}"#,
             #"{"cmd":"set-ocr-index","on":"true"}"#,
@@ -108,7 +101,37 @@ enum DesktopCommandChecks {
                 full.execute(try JSONDecoder().decode(IPCCommand.self, from: Data(line.utf8)))
             }
         }
-        #expect(receiver.commands.isEmpty)
+        #expect(commands.isEmpty)
+    }
+
+    @Test static func hookObservesWorkspaceFocusEchoesAndReleasesServer() {
+        var observed = 0
+        var checked: [Int32] = []
+        var retainedServices: WindowServices?
+        weak var released: WindowServer?
+        let first: Int32 = getpid() == 42 ? 44 : 42
+        let second = first + 1
+        autoreleasepool {
+            let server = WindowServer { services in
+                retainedServices = services
+                return Desktop(isFocusEcho: { pid in
+                    _ = services
+                    checked.append(pid)
+                    return true
+                }) { event in
+                    if case .focusObserved = event { observed += 1 }
+                }
+            }
+            released = server
+            server.activated(getpid(), via: .workspace)
+            #expect(observed == 0 && checked.isEmpty)
+            server.activated(first, via: .skyLight)
+            #expect(observed == 0 && checked == [first])
+            server.activated(second, via: .workspace)
+            #expect(observed == 1 && checked == [first, second])
+        }
+        #expect(released == nil)
+        #expect(retainedServices?.displays().isEmpty == true)
     }
 
     @Test static func hotkeyListComesOnlyFromTheConfig() throws {

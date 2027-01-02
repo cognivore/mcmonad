@@ -13,12 +13,13 @@ import MCTimer
 import MCWindowModel
 import MCWindowServer
 
-/// Each desktop client sees the part of this session it consumes.
-/// Only the composition root owns the unrestricted event sender.
+/// The menu and launcher see their own service protocols. Route their
+/// selections through the brain so parked windows follow the same rules
+/// as hotkeys.
 @MainActor
-private struct Session: LauncherServices, MenuServices {
-    let services: WindowServices
-    let query: QueryServer
+struct WorkspaceDesktop: LauncherServices, MenuServices {
+    private let services: WindowServices
+    private let query: QueryServer
     let index: ScreenIndex
     let summaries: WhatsUpCache
     let ledger: AskLedger
@@ -36,23 +37,11 @@ private struct Session: LauncherServices, MenuServices {
     var recentAsks: ([Ask.Receipt], Ask.Retention)? { (ledger.recent(), ledger.retention) }
     func setMonitoring(_ enabled: Bool) { summaries.setEnabled(enabled) }
     func toggleDebug() { services.send(.menuToggleDebug) }
-}
 
-/// The optional desktop owns its services for the lifetime of the window server.
-/// Selections go back through the brain so they follow the same workspace and
-/// focus rules as a hotkey, including when the target is parked.
-@MainActor
-final class WorkspaceDesktop: Desktop {
-    private let menu: StatusBarController
-    private let timers: TimerController
-    private let overlay: OverlayManager
-    private let launcher: SpotlightController
-    private let links: LinkRouter
-    private let session: Session
-
-    init(_ services: WindowServices) {
+    /// Assemble the desktop for the lifetime of a window server run.
+    static func install(_ services: WindowServices) -> Desktop {
         let send = services.send
-        overlay = OverlayManager(bounds: services.bounds, onEnable: services.probe)
+        let overlay = OverlayManager(bounds: services.bounds, onEnable: services.probe)
         let links = LinkRouter(send: send)
         let query = QueryServer(
             enqueue: { event in Task { @MainActor in send(event) } },
@@ -70,14 +59,11 @@ final class WorkspaceDesktop: Desktop {
         let awake = AwakeController.inBundle().map { AwakeController(cli: $0) }
         if awake != nil { AwakeController.refreshGuard() }
 
-        let session = Session(services: services, query: query, index: index,
-                              summaries: summaries, ledger: ledger, awake: awake)
+        let session = Self(services: services, query: query, index: index,
+                           summaries: summaries, ledger: ledger, awake: awake)
         let launcher = SpotlightController(desktop: session)
-        menu = StatusBarController(desktop: session, searchWindows: launcher.showWindowSearch)
-        timers = TimerController { send(.timer($0)) }
-        self.links = links
-        self.session = session
-        self.launcher = launcher
+        let menu = StatusBarController(desktop: session, searchWindows: launcher.showWindowSearch)
+        let timers = TimerController { send(.timer($0)) }
 
         index.onUpdated = { [weak launcher, weak summaries] in
             launcher?.refresh(.index)
@@ -102,35 +88,33 @@ final class WorkspaceDesktop: Desktop {
             try? await Task.sleep(for: .seconds(2))
             launcher?.primeVoiceAuthorization()
         }
-    }
 
-    func execute(_ command: DesktopCommand) {
-        switch command {
-        case .setWorkspaceIndicator(let tag): menu.updateWorkspace(tag)
-        case .setDebugOverlays(let enabled): overlay.setEnabled(enabled)
-        case .showSpotlight(let mode): launcher.toggle(mode)
-        case .setTimers(let list): timers.setTimers(list)
-        case .setOcrIndex(let enabled): session.index.setEnabled(enabled)
-        case .setLinkBrowsers(let bundleIds): links.setBrowsers(bundleIds)
-        case .setOverlayState(let snapshot):
-            session.query.update(snapshot)
-            session.index.noteSnapshot(snapshot)
-            session.summaries.noteSnapshot(snapshot)
-            menu.refreshIcon()
-            overlay.apply(snapshot)
-        case .openLink(let id, let window, let quiet, let from, let workspace):
-            links.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
-        case .workspaceReply(let id, let reply, let from, let workspace):
-            if let placement = session.query.control.deliver(id, reply: reply, from: from, workspace: workspace) {
-                links.showPlacement(sender: placement.sender, from: placement.from, to: placement.to)
+        return Desktop(isFocusEcho: links.isEcho) { event in
+            switch event {
+            case .screensChanged: menu.refreshIcon()
+            case .focusObserved: links.noteFocus()
+            case .windowFocused(let id): launcher.noteFocus(id)
+            case .command(.setWorkspaceIndicator(let tag)): menu.updateWorkspace(tag)
+            case .command(.setDebugOverlays(let enabled)): overlay.setEnabled(enabled)
+            case .command(.showSpotlight(let mode)): launcher.toggle(mode)
+            case .command(.setTimers(let list)): timers.setTimers(list)
+            case .command(.setOcrIndex(let enabled)): index.setEnabled(enabled)
+            case .command(.setLinkBrowsers(let bundleIds)): links.setBrowsers(bundleIds)
+            case .command(.setOverlayState(let snapshot)):
+                query.update(snapshot)
+                index.noteSnapshot(snapshot)
+                summaries.noteSnapshot(snapshot)
+                menu.refreshIcon()
+                overlay.apply(snapshot)
+            case .command(.openLink(let id, let window, let quiet, let from, let workspace)):
+                links.open(id: id, target: window, quiet: quiet, from: from, workspace: workspace)
+            case .command(.workspaceReply(let id, let reply, let from, let workspace)):
+                if let placement = query.control.deliver(id, reply: reply, from: from, workspace: workspace) {
+                    links.showPlacement(sender: placement.sender, from: placement.from, to: placement.to)
+                }
+            case .command(.ignoredAttributionReply(let frame, let ids)):
+                query.deliver(screenFrame: frame, windowIds: ids)
             }
-        case .ignoredAttributionReply(let frame, let ids):
-            session.query.deliver(screenFrame: frame, windowIds: ids)
         }
     }
-
-    func screensChanged() { menu.refreshIcon() }
-    func noteFocus() { links.noteFocus() }
-    func isFocusEcho(of pid: Int32) -> Bool { links.isEcho(of: pid) }
-    func focusedWindow(_ windowId: UInt32) { launcher.noteFocus(windowId) }
 }

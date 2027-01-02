@@ -12,13 +12,23 @@ package struct WindowServices {
     package let bounds: (WindowTarget) -> CGRect?
 }
 
-/// The desktop can be left out at link time. Both builds accept the same
-/// command stream, so either can be paired with a user's compiled config.
+/// Optional desktop hook attached to a running window server. Both builds
+/// decode the same command stream. The minimal build omits this hook.
 @MainActor
-package protocol Desktop: AnyObject, Sendable {
-    func execute(_ command: DesktopCommand)
-    func screensChanged()
-    func noteFocus()
-    func isFocusEcho(of pid: Int32) -> Bool
-    func focusedWindow(_ windowId: UInt32)
+package struct Desktop {
+    package enum Event: Sendable {
+        case command(DesktopCommand)
+        case screensChanged
+        case focusObserved
+        case windowFocused(UInt32)
+    }
+
+    let isFocusEcho: @MainActor (Int32) -> Bool
+    let receive: @MainActor (Event) -> Void
+
+    package init(isFocusEcho: @escaping @MainActor (Int32) -> Bool,
+                 receive: @escaping @MainActor (Event) -> Void) {
+        self.isFocusEcho = isFocusEcho
+        self.receive = receive
+    }
 }

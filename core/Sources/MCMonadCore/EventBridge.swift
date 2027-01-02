@@ -57,19 +57,19 @@ extension WindowServer {
     func activated(_ pid: pid_t, via source: Activation) {
         // Reporting our own panel would trigger focus repair and close it.
         guard pid != getpid() else { return }
-        if source == .workspace { desktop?.noteFocus() }
-        guard desktop?.isFocusEcho(of: pid) != true else { return }
+        if source == .workspace { desktop?.receive(.focusObserved) }
+        guard desktop?.isFocusEcho(pid) != true else { return }
         FocusLog.emit(source: .emitFrontAppChanged, pid: pid, extra: "via=\(source.rawValue)")
         socketServer.send(.frontAppChanged(pid: pid))
     }
 
     private func focused(_ id: UInt32, pid: pid_t) {
-        desktop?.noteFocus()
-        guard desktop?.isFocusEcho(of: pid) != true else { return }
+        desktop?.receive(.focusObserved)
+        guard desktop?.isFocusEcho(pid) != true else { return }
         FocusLog.emit(source: .emitFocusedWindowChanged, windowId: id, pid: pid,
                       extra: "via=axFocusedWindowChanged")
         socketServer.send(.focusedWindowChanged(windowId: id, pid: pid))
-        desktop?.focusedWindow(id)
+        desktop?.receive(.windowFocused(id))
     }
 
     private func setOwner(_ owner: pid_t?, for id: UInt32) {

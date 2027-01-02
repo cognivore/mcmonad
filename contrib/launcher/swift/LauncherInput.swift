@@ -1,7 +1,7 @@
 import MCAsk
 import MCLater
 
-/// The event monitor runs outside the main actor. While the editor is active,
+/// While the search field has an active editor,
 /// its text-command delegate owns all navigation except the microphone shortcut.
 enum LauncherKey: Equatable {
     case toggleVoice

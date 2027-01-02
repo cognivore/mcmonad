@@ -32,7 +32,7 @@ import os
 /// stream into the field live, and the final transcript is interpreted as a
 /// command (set a timer / launch an app / focus a window).
 @MainActor
-package final class SpotlightController: NSObject, NSWindowDelegate,
+package final class SpotlightController: NSObject, PanelInput,
     NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
 
     private static let logger = Logger(
@@ -116,20 +116,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
     /// That window, described for a note saved for later.
     private var laterSource: LaterSource?
 
-    private var keyMonitor: Any?
-
-    /// Mirror of "the search field's editor currently holds first
-    /// responder", maintained on the main thread by the
-    /// `controlTextDidBeginEditing`/`controlTextDidEndEditing` delegate
-    /// callbacks. Read by the local key monitor's closure.
-    ///
-    /// `nonisolated(unsafe)` on purpose: the local monitor is always
-    /// delivered on the main thread and so is every writer, so there is no
-    /// real data race — but the monitor's closure must stay *non*-isolated
-    /// (see `installKeyMonitor`), which means it cannot touch `@MainActor`
-    /// state. A plain stored flag it can read is the whole point.
-    private nonisolated(unsafe) var editorHasFocus = false
-
     // Observe visibility without constructing a panel when background services update.
     private weak var panel: NSPanel?
     private lazy var view: LauncherPanel = {
@@ -201,7 +187,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
             // Menu commands and global shortcuts can replace the search while
             // its confirmation sheet is up, even when the field cannot be edited.
             cancelApproval()
-            installKeyMonitor()
         }
         let panel = view.window
         self.mode = mode.resolved(laterEnabled: laterEnabled)
@@ -212,7 +197,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
             panel.makeKeyAndOrderFront(nil)
         }
         panel.makeFirstResponder(searchField)
-        if opening { installKeyMonitor() }
         if !text.isEmpty {
             let end = (text as NSString).length
             searchField.currentEditor()?.selectedRange = NSRange(location: end, length: 0)
@@ -225,7 +209,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         stopVoice()
         cancelApproval()
         cleanupQuestion()
-        removeKeyMonitor()
         panel?.orderOut(nil)
     }
 
@@ -491,7 +474,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         let alert = NSAlert()
         guard approval.present(query, reindex: reindex, on: alert) else { return }
         stopVoice()
-        removeKeyMonitor()
         alert.messageText = "Send window information to OpenAI for this search?"
         alert.informativeText = "Your question, workspace names, app names, window titles and excerpts of recognised screen text from visible and hidden workspaces — including lines and titles those windows, and windows closed today, showed earlier today — will be sent to OpenAI through your Codex CLI, and, if Codex gives no answer, to Anthropic through your Claude CLI. This authorises one search; it does not enable background monitoring."
         alert.addButton(withTitle: "Send this search")
@@ -500,7 +482,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
             guard let self, let alert else { return }
             let choice = self.approval.resolve(alert, confirmed: response == .alertFirstButtonReturn)
             guard choice != .stale, self.isOpen else { return }
-            self.installKeyMonitor()
             guard case .send(let search) = choice else { return }
             if search.reindex { self.reindexThen(.whereIs(search)) }
             else { self.askWhereIs(search) }
@@ -741,20 +722,13 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
 
     // MARK: - Keyboard and table delegates
 
-    private func installKeyMonitor() {
-        removeKeyMonitor()
-        // AppKit calls this synchronously outside the main actor. A synchronous
-        // actor-isolation check here previously crashed inside sendEvent:.
-        // Read only the event and field-editor mirror, then hop to the main queue.
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let key = LauncherKey(
-                code: event.keyCode, command: event.modifierFlags.contains(.command),
-                shift: event.modifierFlags.contains(.shift), characters: event.charactersIgnoringModifiers,
-                editing: self.editorHasFocus
-            ) else { return event }
-            self.onMain { $0.handle(key) }
-            return nil
-        }
+    package func consume(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, isOpen, !approval.isOpen,
+              let key = LauncherKey(code: event.keyCode, command: event.modifierFlags.contains(.command),
+                                    shift: event.modifierFlags.contains(.shift), characters: event.charactersIgnoringModifiers,
+                                    editing: searchField.currentEditor() != nil) else { return false }
+        handle(key)
+        return true
     }
 
     private func handle(_ key: LauncherKey) {
@@ -765,26 +739,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         case .cancel: cancel()
         case .move(let direction): results.move(direction)
         case .cycle(let forward): show(mode: mode.step(forward: forward, among: availableModes))
-        }
-    }
-
-    /// Run `body` on the main actor on the next runloop tick. Nonisolated
-    /// so the non-isolated key monitor can call it; the async hop is the
-    /// same one HotkeyManager / MouseDownMonitor use, and it never inserts
-    /// the synchronous isolation check that crashes.
-    private nonisolated func onMain(
-        _ body: @escaping @MainActor (SpotlightController) -> Void
-    ) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            body(self)
-        }
-    }
-
-    private func removeKeyMonitor() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
         }
     }
 
@@ -818,18 +772,6 @@ package final class SpotlightController: NSObject, NSWindowDelegate,
         } else {
             enter(.browsing)
         }
-    }
-
-    // Keep `editorHasFocus` in step with the field editor's lifecycle so
-    // the non-isolated key monitor can tell "typing in the field" from
-    // "the results table has first responder" without touching @MainActor
-    // state (see installKeyMonitor). These fire on the main thread.
-    package func controlTextDidBeginEditing(_ obj: Notification) {
-        editorHasFocus = true
-    }
-
-    package func controlTextDidEndEditing(_ obj: Notification) {
-        editorHasFocus = false
     }
 
     package func control(_ control: NSControl,

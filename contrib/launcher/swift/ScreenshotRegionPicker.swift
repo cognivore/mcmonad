@@ -5,9 +5,8 @@ import AppKit
 /// Select a rectangle without taking an image, so the countdown can start
 /// after selection. Actual capture and timing are left to screencapture.
 @MainActor
-final class ScreenshotRegionPicker {
+final class ScreenshotRegionPicker: NSObject, PanelInput {
     private var panel: KeyablePanel?
-    private var monitor: Any?
     private var start: NSPoint?
     private let shade = CAShapeLayer()
     private var completion: ((CGRect) -> Void)?
@@ -53,43 +52,38 @@ final class ScreenshotRegionPicker {
                                     y: screen.visibleFrame.maxY - desktop.minY - 48))
         view.addSubview(hint)
 
-        let windowNumber = panel.windowNumber
-        // Keep the ObjC event callback nonisolated, just like the launcher;
-        // hop to the main actor before touching the picker state.
-        monitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]
-        ) { @Sendable [weak self] event in
-            guard event.windowNumber == windowNumber else { return event }
-            let type = event.type
-            let point = event.locationInWindow
-            let escape = type == .keyDown && event.keyCode == 53
-            if type == .keyDown && !escape { return event }
-            DispatchQueue.main.async { [weak self] in
-                self?.handle(type, point: point, escape: escape)
-            }
-            return nil
-        }
+        panel.delegate = self
         NSCursor.crosshair.push()
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
 
-    private func handle(_ type: NSEvent.EventType, point: NSPoint, escape: Bool) {
-        if escape { dismiss(); return }
-        guard let panel else { return }
-        if type == .leftMouseDown { start = point }
-        guard let start else { return }
+    func consume(_ event: NSEvent) -> Bool {
+        guard let panel, event.window === panel, let bounds = panel.contentView?.bounds else { return false }
+        switch event.type {
+        case .keyDown where event.keyCode == 53:
+            dismiss()
+            return true
+        case .leftMouseDown: start = event.locationInWindow
+        case .leftMouseDragged, .leftMouseUp: break
+        default: return false
+        }
+        guard let start else { return true }
+        let point = event.locationInWindow
         let rect = CGRect(x: start.x, y: start.y,
                           width: point.x - start.x, height: point.y - start.y)
-            .standardized.intersection(panel.contentView!.bounds)
+            .standardized.intersection(bounds)
         updateSelection(rect)
-        if type == .leftMouseUp, !rect.isEmpty {
+        if event.type == .leftMouseUp {
+            self.start = nil
+            guard !rect.isEmpty else { return true }
             let global = rect.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)
             let region = ScreenshotCommand.captureRegion(global, desktopTop: desktopTop)
             let selected = completion
             dismiss()
             selected?(region)
         }
+        return true
     }
 
     private func updateSelection(_ rect: CGRect) {
@@ -104,8 +98,6 @@ final class ScreenshotRegionPicker {
     }
 
     private func dismiss() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
         if panel != nil { NSCursor.pop() }
         panel?.orderOut(nil)
         panel = nil

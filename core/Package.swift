@@ -73,7 +73,7 @@ let desktop: [Target] = [
     checks("Capture", ["MCIndex", "MCWindowModel"]),
     checks("Index", ["MCCapture", "MCSearch", "MCWindowModel"]),
     checks("Later", ["MCCapture"]),
-    checks("Launcher", ["MCWindowModel", "MCAsk", "MCLater"]),
+    checks("Launcher", ["MCWindowModel", "MCAsk", "MCLater", "MCNotice"]),
     checks("Links", ["MCLinkWire"]),
     checks("Menu", ["MCWindowModel"]),
     checks("Query", ["MCWindowModel"]),

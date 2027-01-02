@@ -3,6 +3,7 @@ import AppKit
 @testable import MCAsk
 import MCWindowModel
 import MCLater
+import MCNotice
 import Testing
 
 enum LauncherInteractionChecks {
@@ -15,6 +16,32 @@ enum LauncherInteractionChecks {
         #expect(panel.isFloatingPanel && !panel.ignoresMouseEvents)
         #expect(panel.level == .popUpMenu)
         #expect(view.searchField.window === panel)
+    }
+
+    @MainActor private final class Receiver: NSObject, PanelInput {
+        var seen: [UInt16] = []
+        func consume(_ event: NSEvent) -> Bool {
+            guard event.type == .keyDown else { return false }
+            seen.append(event.keyCode)
+            return true
+        }
+    }
+
+    @MainActor @Test static func onlyTheReceivingPanelSeesAKey() throws {
+        _ = NSApplication.shared
+        let first = LauncherPanel(results: LauncherResults()).window
+        let second = LauncherPanel(results: LauncherResults()).window
+        let a = Receiver(), b = Receiver()
+        first.delegate = a
+        second.delegate = b
+        for (window, code) in [(first, UInt16(48)), (second, UInt16(53))] {
+            let press = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, characters: "",
+                                         charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)
+            window.sendEvent(try #require(press))
+        }
+        #expect(a.seen == [48])
+        #expect(b.seen == [53])
     }
 
     @Test static func editorOwnsNavigation() {

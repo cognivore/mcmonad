@@ -1,11 +1,21 @@
 import AppKit
 
+/// Intercept only events AppKit routed to this panel.
+@MainActor
+package protocol PanelInput: NSWindowDelegate {
+    func consume(_ event: NSEvent) -> Bool
+}
+
 /// A borderless panel that becomes key so its embedded search field can
 /// receive keystrokes. mcmonad-core runs as an `.accessory` app, so we
 /// also `NSApp.activate` before showing it.
 package final class KeyablePanel: NSPanel {
     package override var canBecomeKey: Bool { true }
     package override var canBecomeMain: Bool { false }
+
+    package override func sendEvent(_ event: NSEvent) {
+        if (delegate as? any PanelInput)?.consume(event) != true { super.sendEvent(event) }
+    }
 }
 
 /// Cards stay above managed windows without taking keyboard focus.

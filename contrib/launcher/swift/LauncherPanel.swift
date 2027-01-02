@@ -13,7 +13,7 @@ final class LauncherPanel {
     private let resultsScroll: NSScrollView
     private let transcriptScroll: NSScrollView
     private let transcriptView: NSTextView
-    private let spinner: SpinnerView
+    private let spinner = CAShapeLayer()
 
     static let panelWidth: CGFloat = 660
     private static let panelHeight: CGFloat = 460
@@ -63,10 +63,25 @@ final class LauncherPanel {
             frame: NSRect(x: Self.rowInset, y: 4, width: Self.panelWidth - 2 * Self.rowInset, height: Self.footHeight - 6),
             alignment: .center
         )
-        spinner = SpinnerView(frame: NSRect(
-            x: scrollFrame.midX - spinnerSide / 2, y: scrollFrame.midY - spinnerSide / 2,
+        let backdrop = NSView(frame: scrollFrame)
+        backdrop.wantsLayer = true
+        spinner.frame = NSRect(
+            x: backdrop.bounds.midX - spinnerSide / 2, y: backdrop.bounds.midY - spinnerSide / 2,
             width: spinnerSide, height: spinnerSide
-        ))
+        )
+        // A 288° arc with round caps, behind the transcript. Core Animation
+        // turns it without waking the main thread to draw each frame.
+        let unit = spinnerSide / 24
+        let arc = CGMutablePath()
+        arc.addArc(center: CGPoint(x: spinnerSide / 2, y: spinnerSide / 2), radius: 9 * unit,
+                   startAngle: 0, endAngle: -1.6 * .pi, clockwise: true)
+        spinner.path = arc
+        spinner.lineWidth = 2 * unit
+        spinner.lineCap = .round
+        spinner.fillColor = nil
+        spinner.strokeColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
+        spinner.actions = ["hidden": NSNull()]
+        backdrop.layer?.addSublayer(spinner)
         resultsScroll = Self.makeScrollView(frame: scrollFrame, document: results.table)
         transcriptView = transcript
         transcriptScroll = Self.makeScrollView(frame: scrollFrame, document: transcript, hidden: true)
@@ -118,7 +133,7 @@ final class LauncherPanel {
 
         let subviews: [NSView] = [
             glyphView, micButton, modeLabel, searchField, divider, hintLabel,
-            resultsScroll, spinner, transcriptScroll,
+            backdrop, resultsScroll, transcriptScroll,
         ]
         for subview in subviews { container.addSubview(subview) }
     }
@@ -169,12 +184,19 @@ final class LauncherPanel {
     }
 
     func setBusy(_ busy: Bool) {
-        if busy { spinner.start() } else { spinner.stop() }
+        guard spinner.isHidden == busy else { return }
+        spinner.isHidden = !busy
+        guard busy else { return spinner.removeAnimation(forKey: "turn") }
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.byValue = -2 * Double.pi
+        turn.duration = 1
+        turn.repeatCount = .infinity
+        spinner.add(turn, forKey: "turn")
     }
 
     func beginTranscript() {
         setTranscriptVisible(true)
-        spinner.start()
+        setBusy(true)
     }
 
     func showResults() {

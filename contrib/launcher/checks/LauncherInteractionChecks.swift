@@ -56,7 +56,30 @@ enum LauncherInteractionChecks {
         let transcriptView = try #require(transcriptScroll.documentView as? NSTextView)
         #expect(!resultsScroll.isHidden && transcriptScroll.isHidden)
 
+        let subviews = try #require(view.window.contentView?.subviews)
+        let backdrop = try #require(subviews.first { $0.layer?.sublayers?.contains { $0 is CAShapeLayer } == true })
+        let ring = try #require(backdrop.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        let ringIndex = try #require(subviews.firstIndex(of: backdrop))
+        for scroll in [transcriptScroll, resultsScroll] {
+            let index = try #require(subviews.firstIndex(of: scroll))
+            #expect(ringIndex < index)
+            #expect(backdrop.frame == scroll.frame)
+        }
+        #expect(ring.isHidden && ring.animationKeys() == nil)
+        #expect(ring.frame.midX == backdrop.bounds.midX && ring.frame.midY == backdrop.bounds.midY)
+        let path = try #require(ring.path)
+        let bounds = path.boundingBoxOfPath
+        #expect(abs(bounds.width - 165) < 0.1 && abs(bounds.height - 165) < 0.1)
+        #expect(ring.lineCap == .round && abs(ring.lineWidth - 220 / 12) < 0.001)
         view.beginTranscript()
+        view.setBusy(true)
+        let turn = try #require(ring.animation(forKey: "turn") as? CABasicAnimation)
+        #expect(!ring.isHidden && ring.animationKeys() == ["turn"])
+        #expect(turn.duration == 1 && turn.repeatCount.isInfinite)
+        #expect(turn.byValue as? Double == -2 * Double.pi)
+        let end = path.currentPoint
+        #expect(abs(end.x - (110 + 82.5 * cos(0.4 * .pi))) < 0.1)
+        #expect(abs(end.y - (110 + 82.5 * sin(0.4 * .pi))) < 0.1)
         view.appendTranscript("sensitive excerpt\n")
         #expect(resultsScroll.isHidden && !transcriptScroll.isHidden)
         #expect(transcriptView.string == "sensitive excerpt\n")
@@ -65,6 +88,7 @@ enum LauncherInteractionChecks {
         #expect(!resultsScroll.isHidden && transcriptScroll.isHidden)
         #expect(transcriptView.string.isEmpty)
         view.setBusy(false)
+        #expect(ring.isHidden && ring.animation(forKey: "turn") == nil)
     }
 
     @Test static func detailsKeepOnlyRangesWithinTheUtf16Text() {

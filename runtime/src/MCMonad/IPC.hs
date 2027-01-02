@@ -9,28 +9,10 @@ module MCMonad.IPC
     , readEvent, readEventBefore
     , awaitReady, awaitScreens, awaitWindows
     , decodeEvent
-    , eventLogSummary
     , drainReadyEvents
-      -- * Command types (Haskell -> Swift)
-    , Command(..)
-    , LinkNotice(..), LinkPlan(..)
-    , FrameAssignment(..)
-    , HotkeySpec(..)
-      -- * Overlay/menu snapshot
-    , OverlaySnapshot(..)
-    , OverlayScreenEntry(..)
-    , OverlayHiddenWorkspace(..)
-    , OverlayIgnoredWindow(..)
-    , OverlayWindowEntry(..)
-      -- * Event types (Swift -> Haskell)
-    , Event(..)
-    , parseIgnoredFact
-    , WindowInfo(..)
-    , ScreenInfo(..)
-      -- * Metadata helpers
-    , metadataFromInfo
-      -- * Protocol versioning
-    , protocolVersion
+      -- * Commands to the server and events from it
+    , module MCMonad.Wire.Command
+    , module MCMonad.Wire.Event
     ) where
 
 import Control.Concurrent (threadDelay)
@@ -41,18 +23,17 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Word (Word64, Word8)
 import Network.Socket
-import System.Directory (getHomeDirectory)
 import System.FilePath ((</>))
 import System.IO (hFlush)
 import System.IO.Error (ioeGetErrorType)
 import System.Posix.User (getEffectiveUserID)
 
-
 import MCMonad.Core (Connection(..), M, io, logTS, withConnection)
 import qualified MCMonad.Runtime.Lines as Lines
+import MCMonad.Runtime.Profile (getConfigDir)
 import qualified MCMonad.Runtime.Startup as Startup
 import MCMonad.Wire.Command
-import MCMonad.Wire.Event
+import MCMonad.Wire.Event hiding (windowRef)
 
 -- | Connect to the mcmonad-core Unix domain socket at
 -- @~\/.config\/mcmonad\/core.sock@.  Retries with exponential backoff
@@ -60,10 +41,10 @@ import MCMonad.Wire.Event
 -- mcmonad-core has created its socket.
 connectToCore :: IO Connection
 connectToCore = do
-    home <- getHomeDirectory
+    dir <- getConfigDir
     owner <- getEffectiveUserID
     lock <- newMVar ()
-    let address = SockAddrUnix (home </> ".config" </> "mcmonad" </> "core.sock")
+    let address = SockAddrUnix (dir </> "core.sock")
         acquire = Startup.openCore (fromIntegral owner) (socket AF_UNIX Stream defaultProtocol)
                                    (\sock -> connect sock address)
     handle <- go acquire 500_000

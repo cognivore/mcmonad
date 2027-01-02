@@ -21,8 +21,7 @@ module MCMonad.Core
       -- * Window and screen types
     , WindowRef(..), ScreenId(..), ScreenDetail(..)
       -- * Screen roles and affinity rules (see "MCMonad.Affinity")
-    , ScreenRole(..), roleName, parseRole
-    , AffinityRule(..), ViewMode(..)
+    , module MCMonad.Kernel.Affinity
     , WindowSet, WindowSpace
       -- * Window metadata cache
     , WindowMetadata(..)
@@ -41,27 +40,12 @@ module MCMonad.Core
     , Resize, IncMasterN, ChangeLayout
       -- * Geometry
     , Rectangle(..)
-    , FrameRepair(..)
-    , ParkRetries(..)
+    , module MCMonad.Kernel.Geometry
       -- * IPC connection (opaque)
     , Connection(..)
-      -- * Affinity
-    , updateAffinities
-    , visibleAffinities
-      -- * Focus resolution
-    , resolveFocusedWindow
-    , visibleScreenWindows
-      -- * Focus authority
-    , FocusIntent(..), WorkspaceFocusCheck(..)
-    , armingIntent
-    , isFocusIntentTarget
-    , armKillChurnSuppression
-    , armEmptyWorkspaceGuard
-    , shouldSuppressFrontApp
-    , isIntentTargetPid
-    , isSettlingEcho
-    , isSettlingPidEcho
-    , withinSettleWindow
+      -- * Focus resolution and authority
+    , WorkspaceFocusCheck(..)
+    , module MCMonad.Kernel.Focus
     ) where
 
 import Control.Concurrent.MVar
@@ -90,6 +74,10 @@ import MCMonad.Kernel.Affinity
     ( ScreenRole(..), roleName, parseRole, AffinityRule(..), ViewMode(..)
     , updateAffinities, visibleAffinities )
 import MCMonad.Kernel.Focus
+    ( resolveFocusedWindow, visibleScreenWindows
+    , FocusIntent(..), armingIntent, isFocusIntentTarget, isIntentTargetPid
+    , armKillChurnSuppression, armEmptyWorkspaceGuard, shouldSuppressFrontApp
+    , isSettlingEcho, isSettlingPidEcho, withinSettleWindow )
 import MCMonad.Kernel.Geometry (FrameRepair(..), ParkRetries(..))
 import qualified MCMonad.Runtime.Action as Action
 import MCMonad.Runtime.Profile (Profile(..))

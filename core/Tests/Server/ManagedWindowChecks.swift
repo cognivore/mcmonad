@@ -165,6 +165,50 @@ enum ManagedWindowChecks {
         }
     }
 
+    @Test static func reconnectKeepsObserversButReportsMissingWindowsToTheNextBrain() {
+        var windows = ManagedWindows()
+        let visible = window(), missing = window(id: 8)
+        _ = windows.setOwner(11, for: 7)
+        _ = windows.setOwner(11, for: 8)
+        for _ in 1...3 {
+            windows.beginSession()
+            // The first enumeration resolved one AX window but not its sibling.
+            let reported = windows.setOwner(11, for: 7)
+            #expect(reported.isEmpty)
+            #expect(!windows.needsReport(visible))
+            #expect(windows.needsReport(missing))
+            #expect(windows.target(8)?.pid == 11)
+            #expect(!windows.needsReport(window(id: 8, pid: 22)))
+
+            // A successful SkyLight sighting doesn't deliver a missing AX record.
+            let result = windows.retirement(of: 8, after: .present(missing), during: .sweep) { _ in false }
+            #expect(result == nil)
+            #expect(windows.needsReport(missing))
+            let recovered = windows.setOwner(11, for: 8)
+            #expect(recovered.isEmpty)
+            #expect(!windows.needsReport(missing))
+        }
+        windows.beginSession()
+        let actions = windows.setOwner(nil, for: 8) + windows.setOwner(nil, for: 7)
+        #expect(actions == [.stop(11)])
+        #expect(windows.needsReport(window(id: 8, pid: 22)))
+    }
+
+    @Test static func recoveryUsesLiveMetadataAndNeverBypassesAdmissionForANewOwner() throws {
+        var policy = WindowAdmission()
+        let old = try #require(WindowTarget(observed: (7, 11)))
+        guard case .deferred(.unavailable, 1) = policy.inspect(window(), nil, reads: 1, restoring: old),
+              case .deferred(.unavailable, 2) = policy.inspect(window(), reading(pid: 12), reads: 1, restoring: old),
+              case .accept(let live) = policy.inspect(window(), reading(close: false), reads: 1, restoring: old),
+              case .deferred(.noCloseButton, 1) = policy.inspect(
+                window(pid: 12), reading(pid: 12, close: false), reads: 1, restoring: old)
+        else { Issue.record("Only a confirmed, previously admitted owner may resume."); return }
+        #expect(live.pid == old.pid && !live.hasCloseButton)
+        let alert = reading(bundle: "com.apple.notificationcenterui")
+        guard case .deferred(.systemUI, 15) = policy.inspect(window(), alert, reads: 1, restoring: old)
+        else { Issue.record("A system alert cannot satisfy a missing document."); return }
+    }
+
     @Test static func onlyPeriodicMissesRetireAHiddenPanel() {
         let hidden = SkyLightQuery.Observation.present(window(attributes: 0))
         var windows = ManagedWindows()

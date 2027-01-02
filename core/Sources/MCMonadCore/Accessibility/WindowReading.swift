@@ -75,7 +75,8 @@ struct WindowAdmission {
         return tick &- last.tick >= last.delay
     }
 
-    mutating func inspect(_ snap: WindowSnapshot, _ info: WindowInfo?, reads: Int) -> Decision {
+    mutating func inspect(_ snap: WindowSnapshot, _ info: WindowInfo?, reads: Int,
+                          restoring: WindowTarget? = nil) -> Decision {
         waiting[snap.windowId] = nil
         guard let info, info.windowId == snap.windowId, info.pid == snap.pid else {
             return deferWindow(snap, .unavailable)
@@ -86,9 +87,11 @@ struct WindowAdmission {
             return deferWindow(snap, .systemUI)
         default: break
         }
-        guard info.hasCloseButton else { return deferWindow(snap, .noCloseButton) }
+        // A restart must also recover an admitted window without a close button.
+        let known = restoring?.matches(snap) == true
+        guard known || info.hasCloseButton else { return deferWindow(snap, .noCloseButton) }
         misses[snap.windowId] = nil
-        guard shouldReadAgain(info, reads: reads) else { return .accept(info) }
+        guard !known, shouldReadAgain(info, reads: reads) else { return .accept(info) }
         let ticket = Ticket(snap)
         waiting[ticket.id] = ticket
         return .reread(ticket)

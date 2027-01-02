@@ -159,8 +159,7 @@ extension WindowServer {
     private func adoptOrphanWindows() {
         let batch = AXWindowService()
         for snap in SkyLightQuery.clientWindows() {
-            guard managed[snap.windowId] == nil, !admission.settling(snap) else { continue }
-            guard admission.due(snap) else { continue }
+            guard managed.needsReport(snap), !admission.settling(snap), admission.due(snap) else { continue }
             adoptWindow(snap, found: .bySweep, batch: batch)
         }
     }
@@ -173,7 +172,7 @@ extension WindowServer {
         guard snap.pid != getpid() else { return }
         let reading = batch.info(snap)
         let info: WindowInfo
-        switch admission.inspect(snap, reading, reads: reads) {
+        switch admission.inspect(snap, reading, reads: reads, restoring: managed.target(snap.windowId)) {
         case .deferred(let reason, let sweeps):
             if found == .appearing {
                 logStderr("ADOPT: defer wid=\(snap.windowId) pid=\(snap.pid) reason=\(reason.rawValue) retrySweeps=\(sweeps)\n")

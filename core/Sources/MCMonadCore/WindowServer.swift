@@ -46,6 +46,7 @@ package final class WindowServer {
         socketServer.onClientConnected = { [weak self] in
             guard let self else { return }
             drag.cancel()
+            managed.beginSession()
             logger.info("Haskell client connected — sending ready event")
             socketServer.send(.ready)
             socketServer.send(.screensChanged(screens: displayManager.currentScreens()))

@@ -10,7 +10,7 @@ private let logger = Logger(subsystem: "com.mcmonad.core", category: "Main")
 package final class WindowServer {
     let displayManager = DisplayManager()
     let socketServer = SocketServer()
-    let focusTracker = AXFocusTracker()
+    var focusTrackers: [pid_t: AXFocusTracker] = [:]
     let hotkeyManager = HotkeyManager()
     let drag = MouseDragHandler()
     let spaceReveal = SpaceReveal()
@@ -63,16 +63,6 @@ package final class WindowServer {
 
         // AX distinguishes windows of the same application. NSWorkspace
         // also reports activations that SkyLight occasionally misses.
-        AXFocusTracker.shared = focusTracker
-        focusTracker.onFocusedWindowChanged = { [weak self] id, pid in
-            guard let self else { return }
-            desktop?.noteFocus()
-            guard desktop?.isFocusEcho(of: pid) != true else { return }
-            FocusLog.emit(source: .emitFocusedWindowChanged, windowId: id, pid: pid,
-                          extra: "via=axFocusedWindowChanged")
-            socketServer.send(.focusedWindowChanged(windowId: id, pid: pid))
-            desktop?.focusedWindow(id)
-        }
         let center = NSWorkspace.shared.notificationCenter
         let activation = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                             object: nil, queue: .main) { [weak self] note in
@@ -93,7 +83,8 @@ package final class WindowServer {
             sweep.invalidate()
             center.removeObserver(activation)
             displayManager.stopObserving()
-            AXFocusTracker.shared = nil
+            for tracker in focusTrackers.values { tracker.stop() }
+            focusTrackers.removeAll()
             disconnect()
         }
 

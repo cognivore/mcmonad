@@ -43,6 +43,15 @@ extension WindowServer {
         socketServer.send(.frontAppChanged(pid: pid))
     }
 
+    private func focused(_ id: UInt32, pid: pid_t) {
+        desktop?.noteFocus()
+        guard desktop?.isFocusEcho(of: pid) != true else { return }
+        FocusLog.emit(source: .emitFocusedWindowChanged, windowId: id, pid: pid,
+                      extra: "via=axFocusedWindowChanged")
+        socketServer.send(.focusedWindowChanged(windowId: id, pid: pid))
+        desktop?.focusedWindow(id)
+    }
+
     private func setOwner(_ owner: pid_t?, for id: UInt32) {
         admission.forget(id)
         if managed[id] != owner {
@@ -58,8 +67,12 @@ extension WindowServer {
         }
         for action in managed.setOwner(owner, for: id) {
             switch action {
-            case .start(let pid): focusTracker.trackApp(pid: pid)
-            case .stop(let pid): focusTracker.untrackApp(pid: pid)
+            case .start(let pid):
+                let tracker = AXFocusTracker(pid: pid) { [weak self] in self?.focused($0, pid: $1) }
+                focusTrackers[pid] = tracker
+                tracker.start()
+            case .stop(let pid):
+                focusTrackers.removeValue(forKey: pid)?.stop()
             }
         }
     }

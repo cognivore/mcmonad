@@ -4,6 +4,30 @@ import Foundation
 import Testing
 
 enum AXWindowChecks {
+    @MainActor @Test static func retiredObserverCannotReportIntoAReusedPid() async {
+        var notices: [UInt32] = []
+        func tracker() -> AXFocusTracker {
+            AXFocusTracker(pid: 17) { id, pid in
+                #expect(pid == 17)
+                notices.append(id)
+            }
+        }
+        let held = tracker()
+        let inFlight = held.enqueue(9)
+        held.stop()
+        var active = tracker()
+        weak var retired: AXFocusTracker?
+        retired = active
+        let stale = active.enqueue(11)
+        active = tracker()
+        #expect(retired == nil)
+        let current = active.enqueue(22)
+        await inFlight.value
+        await stale.value
+        await current.value
+        withExtendedLifetime((held, active)) { #expect(notices == [22]) }
+    }
+
     @MainActor @Test static func enrollingAppsReportsOnlyTheFrontmostWindow() {
         let owners = (1...36).map(pid_t.init)
         for order in [owners, owners.reversed()] {

@@ -2,58 +2,46 @@ import AppKit
 @preconcurrency import ApplicationServices
 import os
 
-/// C-level callback for AXObserver — receives kAXFocusedWindowChangedNotification.
-/// The `refcon` encodes the PID as a raw pointer value.
-private func axFocusCallback(
-    _ observer: AXObserver,
-    _ element: AXUIElement,
-    _ notification: CFString,
-    _ refcon: UnsafeMutableRawPointer?
-) {
-    let pid = pid_t(Int(bitPattern: refcon))
+private let logger = Logger(subsystem: "com.mcmonad.core", category: "AXFocusTracker")
 
-    guard let wid = element.windowID() else { return }
-    Task { @MainActor in
-        AXFocusTracker.shared?.handleFocusChange(windowId: wid, pid: pid)
-    }
-}
-
+/// One subscription per managed application. Only the server's main run
+/// loop owns the observation and can deliver or retire it.
 @MainActor
 final class AXFocusTracker {
-    static var shared: AXFocusTracker?
+    private let pid: pid_t
+    private var notify: ((UInt32, pid_t) -> Void)?
+    private var observer: AXObserver?
 
-    private static let logger = Logger(
-        subsystem: "com.mcmonad.core",
-        category: "AXFocusTracker"
-    )
+    init(pid: pid_t, notify: @escaping (UInt32, pid_t) -> Void) {
+        self.pid = pid
+        self.notify = notify
+    }
 
-    private var observers: [pid_t: AXObserver] = [:]
-    var onFocusedWindowChanged: ((_ windowId: UInt32, _ pid: pid_t) -> Void)?
-
-    func trackApp(pid: pid_t) {
-        guard observers[pid] == nil else { return }
-        var observer: AXObserver?
-        guard AXObserverCreate(pid, axFocusCallback, &observer) == .success,
-              let observer else { return }
-        let appElement = AXUIElementCreateApplication(pid)
-        let refcon = UnsafeMutableRawPointer(bitPattern: Int(pid))
-        AXObserverAddNotification(
-            observer, appElement,
-            kAXFocusedWindowChangedNotification as CFString, refcon
-        )
-        CFRunLoopAddSource(
-            CFRunLoopGetMain(),
-            AXObserverGetRunLoopSource(observer),
-            .defaultMode
-        )
-        observers[pid] = observer
-        Self.logger.debug("Tracking AX focus for pid \(pid)")
-
-        // The observer only sends changes. A background app can remember a
-        // focused window of its own while another app has the keyboard.
-        if let wid = Self.initialFocus(pid, frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-                                       read: { WindowFocus.focusedWindow(of: appElement)?.id }) {
-            onFocusedWindowChanged?(wid, pid)
+    func start() {
+        guard observer == nil, notify != nil else { return }
+        let status = AXObserverCreate(pid, { _, element, _, context in
+            guard let context else { return }
+            let owner = Unmanaged<AXFocusTracker>.fromOpaque(context).takeUnretainedValue()
+            if let id = element.windowID() { owner.enqueue(id) }
+        }, &observer)
+        guard status == .success, let observer else {
+            logger.error("Could not observe focus for pid \(self.pid), AX result \(status.rawValue). Activation events remain available.")
+            return
+        }
+        let app = AXUIElementCreateApplication(pid)
+        let result = AXObserverAddNotification(observer, app, kAXFocusedWindowChangedNotification as CFString,
+                                               Unmanaged.passUnretained(self).toOpaque())
+        if result == .success {
+            // Releasing this AXObserver also removes its run-loop source.
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            logger.debug("Tracking AX focus for pid \(self.pid)")
+        } else {
+            logger.error("Focus notifications unavailable for pid \(self.pid), AX result \(result.rawValue). Activation events remain available.")
+        }
+        // A background app can remember focus without owning the keyboard.
+        if let id = Self.initialFocus(pid, frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+                                     read: { WindowFocus.focusedWindow(of: app)?.id }) {
+            notify?(id, pid)
         }
     }
 
@@ -62,21 +50,16 @@ final class AXFocusTracker {
         return id
     }
 
-    func untrackApp(pid: pid_t) {
-        if let observer = observers.removeValue(forKey: pid) {
-            // Remove from run loop before releasing
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .defaultMode
-            )
-            Self.logger.debug("Stopped tracking AX focus for pid \(pid)")
-        }
+    func stop() {
+        notify = nil
+        observer = nil
     }
 
-    nonisolated func handleFocusChange(windowId: UInt32, pid: pid_t) {
-        MainActor.assumeIsolated {
-            onFocusedWindowChanged?(windowId, pid)
+    @discardableResult
+    nonisolated func enqueue(_ id: UInt32) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            notify?(id, pid)
         }
     }
 }

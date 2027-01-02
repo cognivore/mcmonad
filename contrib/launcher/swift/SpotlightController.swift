@@ -71,7 +71,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             guard self.laterEnabled else { return }
             self.show(mode: .later, page: id.map { .laterBead($0, returnQuery: "") } ?? .browsing)
         case .openCommand(let text): self.show(mode: .command, typing: text)
-        case .changed: self.laterUpdated()
+        case .changed: self.refresh(.later)
         }
     }
 
@@ -80,6 +80,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private var laterEnabled: Bool { later.isOn }
     // Background updates must not construct the panel before the first session.
     private var isOpen: Bool { session != nil && view.window.isVisible }
+    private var interactive: Bool { isOpen && !approval.isOpen }
 
     /// The modes Tab cycles through now.
     private var availableModes: [Mode] {
@@ -107,6 +108,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         let catalog: LauncherCatalog
         let target: WindowTarget?
         let source: LaterSource?
+        var input = LauncherQuery.Input.field
     }
 
     private var session: Session?
@@ -150,6 +152,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     private func show(mode: Mode, page: LauncherPage = .browsing, typing text: String = "") {
         let opening = !isOpen
+        cancelApproval()
         if opening {
             later.refresh()
             let catalog = LauncherCatalog(
@@ -161,10 +164,6 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             let target = WindowFocus.frontmostFocusedWindow()
             let source = target.flatMap { later.describe(windowId: $0.windowId, pid: $0.pid) }
             session = Session(catalog: catalog, target: target, source: source)
-        } else if approval.isOpen {
-            // Menu commands and global shortcuts can replace the search while
-            // its confirmation sheet is up, even when the field cannot be edited.
-            cancelApproval()
         }
         let panel = view.window
         self.mode = mode.resolved(laterEnabled: laterEnabled)
@@ -223,7 +222,10 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     private func enter(_ page: LauncherPage, query: String? = nil) {
         stopQuestion()
         state = page
-        if let query, query != searchField.stringValue { searchField.stringValue = query }
+        if let query, query != searchField.stringValue {
+            session?.input = .field
+            searchField.stringValue = query
+        }
         applyModeChrome()
         if page.started != nil {
             results.replace([])
@@ -231,7 +233,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             askTicker = Timer.repeating(for: self) { $0.askTick() }
         } else {
             view.showResults()
-            applyFilter(searchField.stringValue, preservingSelection: page == .summaries)
+            applyFilter(preservingSelection: page == .summaries)
         }
     }
 
@@ -254,8 +256,8 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: session?.source, now: Date())
     }
 
-    private func applyFilter(_ raw: String, preservingSelection: Bool = false,
-                             input: LauncherQuery.Input = .field) {
+    private func applyFilter(preservingSelection: Bool = false) {
+        let raw = searchField.stringValue
         let rows: [LauncherRow]
         switch state {
         case .timerPrompt:
@@ -269,13 +271,14 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         case .laterBead(let id, _):
             rows = inbox?.actions(id) { later.originAlive($0) } ?? [.hint(LauncherInbox.missingBeadHint)]
         case .browsing:
-            rows = browsingRows(LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled, input: input))
+            guard let session else { return }
+            let query = LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled, input: session.input)
+            rows = browsingRows(query, in: session.catalog)
         }
         results.replace(rows, preservingSelection: preservingSelection)
     }
 
-    private func browsingRows(_ query: LauncherQuery) -> [LauncherRow] {
-        guard let catalog = session?.catalog else { return [] }
+    private func browsingRows(_ query: LauncherQuery, in catalog: LauncherCatalog) -> [LauncherRow] {
         let inbox = self.inbox
         var rows = query.suggestions(in: inbox)
         rows += awakeItems(query.text)
@@ -318,46 +321,34 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         return [primary] + (awake.outcome.map { [LauncherRow.hint("Last session: \($0)")] } ?? [])
     }
 
-    /// The screen index changed while the launcher may be open: show a
-    /// forced pass moving, or re-rank a live window search unless the user
-    /// has moved the selection.
-    package func screenIndexUpdated() {
-        guard isOpen else { return }
-        let left = desktop.index.passRemaining
-        if case .indexing = state, left > 0 {
-            view.appendTranscript("· \(left) windows left\n")
-            return
-        }
-        guard state == .browsing, mode == .window, !searchField.stringValue.isEmpty,
-              !results.selectionMoved else { return }
-        applyFilter(searchField.stringValue)
-    }
+    package enum Change { case index, awake, summaries, later }
 
-    /// awake answered a preview: redraw its rows if they are on screen.
-    package func awakeUpdated() {
-        guard isOpen, state == .browsing,
-              AwakeVerb.words(in: searchField.stringValue) != nil else { return }
-        applyFilter(searchField.stringValue, preservingSelection: true)
-    }
-
-    /// The inbox changed: redraw whatever shows it, keeping the selection
-    /// where it still lands on a row that can be chosen.
-    private func laterUpdated() {
-        guard isOpen else { return }
+    /// Background updates must preserve the input's origin. In particular,
+    /// refreshing a spoken “later” must not turn browsing into saving.
+    package func refresh(_ change: Change) {
+        guard interactive else { return }
         let query = searchField.stringValue
-        switch state {
-        case .laterBead: break
-        case .browsing where mode == .later || LaterVerb.words(in: query) != nil || (mode == .command && !query.isEmpty):
-            break
+        switch (change, state) {
+        case (.index, .indexing):
+            let left = desktop.index.passRemaining
+            if left > 0 { view.appendTranscript("· \(left) windows left\n") }
+            return
+        case (.index, .browsing):
+            guard mode == .window, !query.isEmpty, !results.selectionMoved else { return }
+        case (.awake, .browsing):
+            guard AwakeVerb.words(in: query) != nil else { return }
+        case (.later, .browsing):
+            guard mode == .later || LaterVerb.words(in: query) != nil || (mode == .command && !query.isEmpty) else { return }
+        case (.later, .laterBead), (.summaries, .summaries): break
         default: return
         }
-        applyFilter(query, preservingSelection: true)
+        applyFilter(preservingSelection: change != .index)
     }
 
     // MARK: - Activation
 
     private func activateSelection() {
-        guard isOpen, !approval.isOpen else { return }
+        guard interactive else { return }
         // Re-read the editor on Return even if AppKit left no row selected.
         let selected = state == .timerPrompt ? .countdown(searchField.stringValue) : results.selected
         guard let item = selected else { return }
@@ -515,11 +506,6 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         else { enter(.summaries) }
     }
 
-    package func whatsUpUpdated() {
-        guard isOpen, state == .summaries else { return }
-        applyFilter(searchField.stringValue, preservingSelection: true)
-    }
-
     private func askWhereIs(_ search: ApprovedQuestion) {
         let start = Date()
         let snapshot = desktop.snapshot
@@ -592,9 +578,10 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
 
     /// Speech replaces what is in the field, except a bang before it.
     private func showSpoken(_ text: String, final: Bool = false) {
-        guard isOpen, !approval.isOpen, let transcript = state.transcript(text, field: searchField.stringValue) else { return }
+        guard interactive, let transcript = state.transcript(text, field: searchField.stringValue) else { return }
+        session?.input = .speech
         searchField.stringValue = transcript
-        applyFilter(transcript, input: .speech)
+        applyFilter()
         if final { activateSelection() }
     }
 
@@ -625,7 +612,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     }
 
     private func beginVoice() {
-        guard !voice.isListening, isOpen, !approval.isOpen else { return }
+        guard !voice.isListening, interactive else { return }
         let effect = permission.request(listen: true)
         if permission.isWaiting {
             view.hintLabel.stringValue = "Requesting microphone & speech permission…"
@@ -659,7 +646,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     // MARK: - Keyboard and table delegates
 
     package func consume(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, isOpen, !approval.isOpen,
+        guard event.type == .keyDown, interactive,
               let key = LauncherKey(code: event.keyCode, command: event.modifierFlags.contains(.command),
                                     shift: event.modifierFlags.contains(.shift), characters: event.charactersIgnoringModifiers,
                                     editing: searchField.currentEditor() != nil) else { return false }
@@ -668,7 +655,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     }
 
     private func handle(_ key: LauncherKey) {
-        guard isOpen, !approval.isOpen else { return }
+        guard interactive else { return }
         switch key {
         case .toggleVoice: toggleVoice()
         case .activate: activateSelection()
@@ -689,9 +676,11 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         // A real keystroke (programmatic transcript updates don't fire this)
         // means the user chose to type — hand off from voice to keyboard so
         // partials stop overwriting what they're typing.
+        guard interactive else { return }
         stopVoice()
+        session?.input = .field
         if state.acceptsTyping {
-            applyFilter(searchField.stringValue)
+            applyFilter()
         } else {
             enter(.browsing)
         }

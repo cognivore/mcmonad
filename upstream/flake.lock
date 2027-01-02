@@ -122,11 +122,11 @@
     "launcher": {
       "flake": false,
       "locked": {
-        "lastModified": 1798869736,
-        "narHash": "sha256-nAKcC4sNZVwe4jNP/dgBm2Z+5VklZzE4NSWNVLz5DNk=",
+        "lastModified": 1798871154,
+        "narHash": "sha256-6TMxkaZA3XcBBIwTyO2fso38YZiFcbwIYiv43MOi5C4=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-launcher",
-        "rev": "859c0199c0955769f755df3378bbbd623d236d7c",
+        "rev": "6febef7b08177c7296d19c52c42d96e60e61f2a2",
         "type": "github"
       },
       "original": {

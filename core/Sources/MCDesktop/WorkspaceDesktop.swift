@@ -80,7 +80,7 @@ final class WorkspaceDesktop: Desktop {
         self.launcher = launcher
 
         index.onUpdated = { [weak launcher, weak summaries] in
-            launcher?.screenIndexUpdated()
+            launcher?.refresh(.index)
             summaries?.noteTextChanged()
         }
         index.onPassEnded = { [weak launcher, weak summaries] forced in
@@ -88,8 +88,8 @@ final class WorkspaceDesktop: Desktop {
             if !forced { summaries?.refreshNow() }
             launcher?.screenIndexPassEnded(forced: forced)
         }
-        summaries.onUpdated = { [weak launcher] in launcher?.whatsUpUpdated() }
-        awake?.onPreview = { [weak launcher] in launcher?.awakeUpdated() }
+        summaries.onUpdated = { [weak launcher] in launcher?.refresh(.summaries) }
+        awake?.onPreview = { [weak launcher] in launcher?.refresh(.awake) }
 
         menu.setup()
         query.start()

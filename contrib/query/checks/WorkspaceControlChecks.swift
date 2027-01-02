@@ -183,7 +183,7 @@ enum WorkspaceControlChecks {
             held = item
             let query = QueryServer(
                 enqueue: { _ in Issue.record("Link offers must not be sent over the brain socket.") },
-                readFrame: { _, _ in Issue.record("A link offer must not read AX frames."); return nil },
+                frameReader: { { _, _ in Issue.record("A link offer must not read AX frames."); return nil } },
                 openLink: { [item] _, _ in
                     withExtendedLifetime(item) {
                         Issue.record("A withdrawn offer must never reach the router.")
@@ -222,7 +222,7 @@ enum WorkspaceControlChecks {
                 server?.deliver(screenFrame: frame.offsetBy(dx: 0, dy: 0.49), windowIds: [71])
                 server?.deliver(screenFrame: frame, windowIds: [])
             },
-            readFrame: { wid, pid in (wid == 70 || wid == 71) && pid == 12 ? target : nil },
+            frameReader: { { wid, pid in (wid == 70 || wid == 71) && pid == 12 ? target : nil } },
             openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
         )
         recipient.withLock { $0 = query }
@@ -257,7 +257,7 @@ enum WorkspaceControlChecks {
                     server?.deliver(screenFrame: frame, windowIds: impossible)
                     server?.deliver(screenFrame: frame, windowIds: [70, 72])
                 },
-                readFrame: { _, _ in target },
+                frameReader: { { _, _ in target } },
                 openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
             )
             recipient.withLock { $0 = query }
@@ -288,7 +288,7 @@ enum WorkspaceControlChecks {
         }
         let query = QueryServer(
             enqueue: { event in Task { @MainActor in send(event) } },
-            readFrame: { _, _ in nil },
+            frameReader: { { _, _ in nil } },
             openLink: { _, pids in links.append(pids); return !pids.isEmpty }
         )
         control = query.control
@@ -325,7 +325,7 @@ enum WorkspaceControlChecks {
         let target = CGRect(x: 0, y: 0, width: 10, height: 10)
         let query = QueryServer(
             enqueue: { _ in Issue.record("An ambiguous or malformed object reached the brain.") },
-            readFrame: { _, _ in Issue.record("An ambiguous or malformed object read AX frames."); return nil },
+            frameReader: { { _, _ in Issue.record("An ambiguous or malformed object read AX frames."); return nil } },
             openLink: { _, _ in Issue.record("An ambiguous or non-web link opened a browser."); return true }
         )
         let live = try JSONDecoder().decode(OverlayIgnoredWindow.self, from: Data(#"{"windowId":71,"pid":12}"#.utf8))
@@ -348,15 +348,72 @@ enum WorkspaceControlChecks {
         #expect(refused == "{\"accepted\":false}\n")
     }
 
+    @MainActor @Test static func screenQueriesKeepOrderAndReadOneFreshBatch() async throws {
+        func window(_ id: UInt32) -> OverlayWindowEntry {
+            OverlayWindowEntry(windowId: id, pid: 1, appName: nil, title: nil, bundleId: nil,
+                               workspaceTag: nil, frame: .zero, isFocused: false, isFloating: false)
+        }
+        let left = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let right = left.offsetBy(dx: 100, dy: 0)
+        let screens = [
+            OverlayScreenEntry(screenId: 0, frame: left, workspaceTag: "1", isActive: true, windows: [window(1), window(2)]),
+            OverlayScreenEntry(screenId: 1, frame: right, workspaceTag: "2", isActive: false, windows: [window(3)]),
+        ]
+        let ignored = try JSONDecoder().decode([OverlayIgnoredWindow].self, from: Data(
+            #"[{"windowId":50,"pid":12},{"windowId":51,"pid":12}]"#.utf8
+        ))
+        let batches = OSAllocatedUnfairLock(initialState: 0)
+        let recipient = OSAllocatedUnfairLock(initialState: Optional<QueryServer>.none)
+        defer { recipient.withLock { $0 = nil } }
+        let query = QueryServer(
+            enqueue: { event in
+                guard case .ignoredAttributionQuery(let frame, let facts) = event else {
+                    Issue.record("Expected an ignored-window query.")
+                    return
+                }
+                #expect(facts.map(\.windowId) == [50, 51])
+                #expect(facts.map(\.pid) == [12, 12])
+                let frames = facts.map(\.frame.cgRect)
+                #expect(frames == [left, left] || frames == [right, right])
+                let ids: [UInt32] = frames.first == left ? [50] : [51]
+                recipient.withLock { $0 }?.deliver(screenFrame: frame, windowIds: ids)
+            },
+            frameReader: {
+                let batch = batches.withLock { $0 += 1; return $0 }
+                return { _, _ in batch == 1 ? left : right }
+            },
+            openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
+        )
+        recipient.withLock { $0 = query }
+        func expectScreen(_ x: Int, _ expected: String) async throws {
+            let request = #"{"screenFrame":{"x":\#(x),"y":1,"w":100,"h":100}}"#
+            let response = try await exchange(request + "\n", with: query)
+            #expect(response == "{\"windowIds\":\(expected)}\n")
+        }
+        try await expectScreen(0, "[]")
+        query.update(OverlaySnapshot(debugOverlays: false, screens: [], hiddenWorkspaces: [], ignoredWindows: ignored))
+        try await expectScreen(0, "[]")
+        query.update(OverlaySnapshot(debugOverlays: false, screens: screens, hiddenWorkspaces: [], ignoredWindows: []))
+        try await expectScreen(0, "[1,2]")
+        try await expectScreen(100, "[3]")
+        try await expectScreen(102, "[3]")
+        try await expectScreen(50, "[1,2]")
+        #expect(batches.withLock { $0 } == 0)
+        query.update(OverlaySnapshot(debugOverlays: false, screens: screens, hiddenWorkspaces: [], ignoredWindows: ignored))
+        try await expectScreen(0, "[1,2,50]")
+        try await expectScreen(0, "[1,2,51]")
+        #expect(batches.withLock { $0 } == 2)
+    }
+
     @MainActor @Test static func emptyIgnoredFactsSkipBrainAttribution() async throws {
         let target = CGRect(x: 0, y: 0, width: 10, height: 10)
         let probed = OSAllocatedUnfairLock(initialState: [UInt32]())
         let query = QueryServer(
             enqueue: { _ in Issue.record("Empty ignored facts must not query the brain.") },
-            readFrame: { wid, _ in
+            frameReader: { { wid, _ in
                 probed.withLock { $0.append(wid) }
                 return nil
-            },
+            } },
             openLink: { _, _ in Issue.record("A screen lookup opened a link."); return false }
         )
         let managed = OverlayWindowEntry(

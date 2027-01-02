@@ -56,7 +56,7 @@ final class MouseDragHandler {
         write: @MainActor (WindowTarget, CGRect, CGRect?) -> Void = { target, frame, previous in
             AXWindowService.move(target, to: frame, resizeFrom: previous)
         },
-        read: @MainActor (WindowTarget) -> CGRect? = { AXWindowService.readFrame(windowId: $0.windowId, pid: $0.pid) }
+        read: @MainActor (WindowTarget) -> CGRect? = { AXWindowService().readFrame(windowId: $0.windowId, pid: $0.pid) }
     ) -> Bool {
         if type == .leftMouseDown || type == .rightMouseDown {
             // A second press of the same button ends the old drag

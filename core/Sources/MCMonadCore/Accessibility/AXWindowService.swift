@@ -325,9 +325,10 @@ package final class AXWindowService {
 
     // MARK: - Read frame only
 
-    /// Read frame from AX for a given window.
-    package static func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
-        AXWindowService().read(geometry, windowId: windowId, pid: pid)?.frame
+    package init() {}
+
+    package func readFrame(windowId: UInt32, pid: pid_t) -> CGRect? {
+        read(Self.geometry, windowId: windowId, pid: pid)?.frame
     }
 
     static func decodeFrame(position: Any?, size: Any?) -> CGRect? {

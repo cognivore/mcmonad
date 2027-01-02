@@ -47,7 +47,7 @@ struct WorkspaceDesktop: LauncherServices, MenuServices {
         let links = LinkRouter(send: send)
         let query = QueryServer(
             enqueue: { event in Task { @MainActor in send(event) } },
-            readFrame: AXWindowService.readFrame,
+            frameReader: { AXWindowService().readFrame },
             openLink: { [weak links] link, pids in links?.receive(link, senderPids: pids) ?? false }
         )
         let ledger = AskLedger()

@@ -112,7 +112,7 @@ extension WindowServer {
             let observation = SkyLightQuery.observe(wid)
             if case .unavailable(let reason) = observation { failure = failure ?? reason }
             let reason = managed.retirement(of: wid, after: observation, during: check) { pid in
-                guard let frame = AXWindowService.readFrame(windowId: wid, pid: pid) else { return false }
+                guard let frame = AXWindowService().readFrame(windowId: wid, pid: pid) else { return false }
                 return isAlreadyParked(frame, screens: screens)
             }
             if let reason { retire(wid, reason: reason) }
@@ -279,7 +279,7 @@ extension WindowServer {
             // read the live AX frame instead, same ground truth parking
             // itself writes to.
             guard let window = managed.target(wid),
-                  let frame = AXWindowService.readFrame(windowId: wid, pid: window.pid),
+                  let frame = AXWindowService().readFrame(windowId: wid, pid: window.pid),
                   isAlreadyParked(frame, screens: screens),
                   let home = homeScreen(for: frame, among: screens)
             else { continue }

@@ -86,19 +86,22 @@ package final class QueryServer: Sendable {
     package let control = WorkspaceControl()
     private let path: String
     private let enqueue: @Sendable (IPCEvent) -> Void
-    private let readFrame: @Sendable (UInt32, Int32) -> CGRect?
+    // Each synchronous request owns its reader. A reader can remember
+    // windows within a request but never passes AX handles between workers.
+    package typealias ReadFrame = (UInt32, Int32) -> CGRect?
+    private let frameReader: @Sendable () -> ReadFrame
     private let openLink: @MainActor @Sendable (WebLink, [Int32]) -> Bool
     private let waiters = PendingReplies<(frame: CGRect, offered: [UInt32]), [UInt32]>()
     private let latest = OSAllocatedUnfairLock<OverlaySnapshot?>(initialState: nil)
 
     package init(
         enqueue: @escaping @Sendable (IPCEvent) -> Void,
-        readFrame: @escaping @Sendable (UInt32, Int32) -> CGRect?,
+        frameReader: @escaping @Sendable () -> ReadFrame,
         openLink: @escaping @MainActor @Sendable (WebLink, [Int32]) -> Bool,
         path: String? = nil
     ) {
         self.enqueue = enqueue
-        self.readFrame = readFrame
+        self.frameReader = frameReader
         self.openLink = openLink
         self.path = path ?? LinkPaths.socket
     }
@@ -161,10 +164,7 @@ package final class QueryServer: Sendable {
         case .link(let request):
             return try? JSONEncoder().encode(OpenLinkResponse(accepted: offer(request)))
         case .screen(let target):
-            let ids = WorkspaceWindowLookup.windowIds(forScreenFrame: target, in: snapshot) {
-                attributedIgnoredWindowIds(in: $0, forScreenFrame: target)
-            }
-            return try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: ids))
+            return try? JSONEncoder().encode(WorkspaceWindowsResponse(windowIds: windowIds(on: target)))
         case nil: return nil
         }
     }
@@ -190,14 +190,17 @@ package final class QueryServer: Sendable {
         return state.withLock { $0.accepted }
     }
 
-    /// Ignored windows (doIgnore) carry no frame or workspace tag, so their
-    /// screen is resolved on every query. Core only reads their live AX
-    /// frames; the brain, which owns screen geometry, decides which screen
-    /// each one belongs to. If the brain doesn't answer in time, the ignored
-    /// windows are left out of this screen's list.
-    private func attributedIgnoredWindowIds(
-        in snapshot: OverlaySnapshot, forScreenFrame frame: CGRect
-    ) -> [UInt32] {
+    /// Match the nearest origin, keeping screen order on ties. The caller
+    /// may have observed a slightly different visible frame. Only the brain
+    /// can attribute ignored windows, using fresh frames from this request.
+    private func windowIds(on frame: CGRect) -> [UInt32] {
+        func distance(_ screen: OverlayScreenEntry) -> CGFloat {
+            hypot(screen.frame.origin.x - frame.origin.x, screen.frame.origin.y - frame.origin.y)
+        }
+        guard let snapshot, let screen = snapshot.screens.min(by: { distance($0) < distance($1) }) else { return [] }
+        let managed = screen.windows.map(\.windowId)
+        guard !snapshot.ignoredWindows.isEmpty else { return managed }
+        let readFrame = frameReader()
         let facts = snapshot.ignoredWindows.compactMap { ignored -> IgnoredAttributionFact? in
             guard let live = readFrame(ignored.windowId, ignored.pid) else {
                 logger.debug("IGNORED-QUERY: window \(ignored.windowId) pid \(ignored.pid) has no live AX frame, skipping")
@@ -205,14 +208,14 @@ package final class QueryServer: Sendable {
             }
             return IgnoredAttributionFact(windowId: ignored.windowId, pid: ignored.pid, frame: FlatRect(live))
         }
-        guard !facts.isEmpty else { return [] }
+        guard !facts.isEmpty else { return managed }
         let outcome = waiters.query((frame, facts.map(\.windowId)), timeout: .milliseconds(250)) {
             enqueue(.ignoredAttributionQuery(screenFrame: frame, windows: facts))
         }
         guard case .received(let reply) = outcome else {
             logger.error("IGNORED-QUERY: no brain reply within 250ms for screen \(frame.debugDescription); omitting ignored windows")
-            return []
+            return managed
         }
-        return reply
+        return managed + reply
     }
 }

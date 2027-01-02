@@ -134,6 +134,12 @@ broken :: [(String, SerialState WindowRef)]
 broken =
     [ ("duplicate workspace", saved { ssStacks = ssStacks saved ++ [("1", Nothing)] })
     , ("one stack on two screens", saved { ssAffinity = [("1", 0), ("1", 1)] })
+    , ("empty workspace on two displays", saved
+        { ssStacks = [], ssAffinity = [("1", 0), ("1", 1)] })
+    , ("negative floating width", saved { ssFloating = [(w, (0,0,-1,1))] })
+    , ("negative height before rounding", saved { ssFloating = [(w, (0,0,1,-1 / 10^(400 :: Int)))] })
+    , ("non-finite floating point origin", saved { ssFloating = [(w, (10^(400 :: Int),0,1,1))] })
+    , ("unrepresentable far edge", saved { ssFloating = [(w, (10^(308 :: Int),0,10^(308 :: Int),1))] })
     , ("duplicate window across workspaces", saved
         { ssVersion = 3, ssStacks = ssStacks saved ++ [("2", Just (SerStack other [] [w]))] })
     , ("duplicate in one zipper", stack (SerStack w [other] [other]))

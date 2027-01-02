@@ -17,6 +17,7 @@ import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
 import Data.Int (Int32)
 import Data.Maybe (fromMaybe)
@@ -37,6 +38,7 @@ import qualified XMonad.StackSet as W
 
 import MCMonad.Core
 import MCMonad.Kernel (ensureUnique, stackWindows)
+import MCMonad.Kernel.Geometry (validFrame)
 import MCMonad.Persistence
     ( SerialState(..), persistenceVersion, windowSetToSerial, mergePending
     , StateExtras(..), noExtras, encodeExtras, decodeExtras, pruneExtras, snapshotLayouts
@@ -257,7 +259,7 @@ checkpoint path bytes = storing Preserve $
 data Rejection
     = BadEncoding | BadRecord | UnknownVersion Int | BadFraction
     | RepeatedTag | ConflictingScreens | RepeatedWindow | NullWindow | InvalidOwner
-    | RepeatedTimer | InvalidSequence | InvalidTime
+    | RepeatedTimer | InvalidSequence | InvalidTime | InvalidFloat
     | OrphanedExtras | BadExtras
 
 -- A diagnosis may identify the broken relation, never user-authored
@@ -267,6 +269,7 @@ explain BadEncoding = "The snapshot is not UTF-8."
 explain BadRecord = "The snapshot is incomplete or malformed."
 explain (UnknownVersion v) = "Snapshot version " ++ show v ++ " is unsupported."
 explain BadFraction = "A floating coordinate has a zero denominator."
+explain InvalidFloat = "A saved floating frame has a negative extent or a non-finite edge."
 explain RepeatedTag = "A workspace has more than one saved stack."
 explain ConflictingScreens = "A saved workspace is assigned to multiple displays."
 explain RepeatedWindow = "The same window and owner occupy multiple stack positions."
@@ -329,27 +332,27 @@ parseSnapshot bytes = catchJust (guard . (== RatioZeroDenominator))
         text <- first (const BadEncoding) (Text.decodeUtf8' bytes)
         state <- maybe (Left BadRecord) Right (readMaybe (Text.unpack text))
         let version = ssVersion state
-            tags = S.fromList (map fst (ssStacks state))
             refs = [w | (_, Just z) <- ssStacks state, w <- toList z]
             ids = map tmId (ssTimers state)
             next = ssNextTimerId state
         unless (version `elem` [3, persistenceVersion]) (Left (UnknownVersion version))
-        unless (S.size tags == length (ssStacks state)) (Left RepeatedTag)
-        -- Distinct tags can remember the same screen. One saved stack on
-        -- two screens would duplicate all its windows during reconstruction.
-        let hints = S.fromList [h | h@(tag, _) <- ssAffinity state, S.member tag tags]
-        unless (S.size (S.map fst hints) == S.size hints) (Left ConflictingScreens)
+        ensureUnique (const RepeatedTag) (map fst (ssStacks state))
+        -- Repeated hints and a display shared by many tags are fine. Even
+        -- a tag with no saved stack can be configured on the next launch.
+        ensureUnique (const ConflictingScreens) (map fst (nubOrd (ssAffinity state)))
         when (any ((== 0) . wrWindowId) refs) (Left NullWindow)
         when (any ((<= 0) . wrPid) refs) (Left InvalidOwner)
         ensureUnique (const RepeatedWindow) refs
         ensureUnique (const RepeatedTimer) ids
         unless (next > 0 && all (\n -> n > 0 && n < next) ids) (Left InvalidSequence)
         unless (all validTimer (ssTimers state)) (Left InvalidTime)
-        -- Old saves can contain stale affinities and orphan floats. The
-        -- rebuilder prunes those, but Read Rational can defer division by zero.
-        let forceRect (_, (x,y,w,h)) rest = x `seq` y `seq` w `seq` h `seq` rest
-        foldr forceRect () (ssFloating state) `seq` pure state
+        unless (all validFloat (ssFloating state)) (Left InvalidFloat)
+        pure state
 
+    -- Force even orphan coordinates here, while a lazy zero denominator
+    -- can still be attributed to this file. Check signs before rounding.
+    validFloat (_, (x,y,w,h)) = w >= 0 && h >= 0
+        && validFrame (Rectangle (fromRational x) (fromRational y) (fromRational w) (fromRational h))
     validTimer t = fitsCountdown (tmFireAt t) && all fitsCountdown (tmDurationSec t)
 
 -- | Is a process with this pid still running?

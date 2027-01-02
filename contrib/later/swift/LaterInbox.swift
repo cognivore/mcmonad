@@ -15,7 +15,8 @@ enum LaterFault: Error, Equatable, Sendable, CustomStringConvertible {
     /// `later` explains there what failed and what happened to the change.
     case exited(verb: String, status: Helper.Exit.Status, stderr: String)
     case timedOut(verb: String, seconds: Int)
-    case malformed(verb: String, LaterDecodeError)
+    case malformed(verb: String, Helper.ReplyError)
+    case encoding
 
     var description: String {
         switch self {
@@ -28,7 +29,9 @@ enum LaterFault: Error, Equatable, Sendable, CustomStringConvertible {
         case .timedOut(let verb, let seconds):
             return "`later \(verb)` gave no answer within \(seconds) s and may have done its work. Check the inbox before retrying."
         case .malformed(let verb, let why):
-            return "`later \(verb)` answered something unexpected: \(why)"
+            return "`later \(verb)` answered unexpectedly. \(why) Check the inbox before retrying."
+        case .encoding:
+            return "Could not encode the save request as JSON. Nothing was sent. Keep your note and try again."
         }
     }
 
@@ -36,6 +39,7 @@ enum LaterFault: Error, Equatable, Sendable, CustomStringConvertible {
     var kind: String {
         switch self {
         case .missing: return "missing"
+        case .encoding: return "save encoding failed"
         case .helper(let verb, _): return "\(verb) failed"
         case .exited(let verb, let status, _): return "\(verb) \(status)"
         case .timedOut(let verb, _): return "\(verb) timed out"
@@ -70,7 +74,8 @@ struct LaterInbox: Sendable {
     }
 
     func save(_ request: LaterSaveRequest) async -> Result<LaterSaved, LaterFault> {
-        await answer("save", stdin: Later.encode(request))
+        guard let data = try? Later.encode(request) else { return .failure(.encoding) }
+        return await answer("save", stdin: data)
     }
 
     func start(_ id: BeadID) async -> Result<LaterStarted, LaterFault> {
@@ -110,7 +115,7 @@ struct LaterInbox: Sendable {
         let started = Date()
         let result: Result<Data, LaterFault>
         do {
-            let arguments = [verb] + (id.map { [$0.raw] } ?? [])
+            let arguments = [verb] + (id.map { [$0.rawValue] } ?? [])
             let child = Helper(cli, arguments, directory: URL(fileURLWithPath: NSHomeDirectory()),
                                input: stdin, diagnostics: true)
             let exit = try await child.run(timeout: deadline)

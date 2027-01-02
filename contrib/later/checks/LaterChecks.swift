@@ -60,11 +60,11 @@ enum LaterChecks {
 
     @Test static func checkProtocol() {
         let s = snapshot()
-        expect(s.beads.map(\.id.raw) == ["later-u3r", "later-lwp"], "order is later's")
+        expect(s.beads.map(\.id.rawValue) == ["later-u3r", "later-lwp"], "order is later's")
         expect(s.readyCount == 1 && s.startedCount == 0, "counts")
         expect(s.beads[0].origin?.window == .mac(windowId: 123, pid: 456), "mac window")
         expect(s.beads[0].origin?.screenshot == "/later/attachments/20261115-221623.png", "screenshot path")
-        expect(s.beads[1].waitsFor == [BeadID(raw: "later-u3r")] && s.beads[1].standing == .waiting, "waits for")
+        expect(s.beads[1].waitsFor == [BeadID(rawValue: "later-u3r")] && s.beads[1].standing == .waiting, "waits for")
         expect(s.beads[0].origin?.savedAt == Date.iso("2026-11-15T22:16:23.759672Z"), "fractional seconds")
 
         if case .success(let st) = Later.decode(LaterStarted.self, Data(startedJSON.utf8)) {
@@ -76,7 +76,7 @@ enum LaterChecks {
             expect(e.description.contains("protocol 2"), "another version says which: \(e)")
         } else { expect(false, "protocol 2 must be refused") }
         if case .failure(let e) = Later.decode(LaterSnapshot.self, Data("later: no".utf8)) {
-            expect(e.description.contains("later: no"), "garbage is quoted")
+            expect(e.description.contains("LaterSnapshot") && !e.description.contains("later: no"), "identify the reply without quoting it")
         } else { expect(false, "garbage must be refused") }
         let oddStanding = snapshotJSON.replacingOccurrences(of: "\"standing\":\"ready\"", with: "\"standing\":\"maybe\"")
         if case .success = Later.decode(LaterSnapshot.self, Data(oddStanding.utf8)) {
@@ -84,9 +84,38 @@ enum LaterChecks {
         }
     }
 
-    @Test static func checkRequest() {
+    @Test static func repliesRequireTheirOwnVersion() {
+        let saved = Data(#"{"protocol":2,"id":"later-x","title":"unused"}"#.utf8)
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(LaterSaved.self, from: saved) }
+        guard case .failure(let wrongVersion) = Later.decode(LaterSnapshot.self, Data(#"{"protocol":3}"#.utf8)) else {
+            Issue.record("A future snapshot must fail before interpreting its body")
+            return
+        }
+        #expect(wrongVersion.description.contains("protocol 3"))
+        let data = Data(#"{"protocol":1,"id":"secret-id","prompt":"confidential","claimed":7}"#.utf8)
+        guard case .failure(let why) = Later.decode(LaterStarted.self, data) else {
+            Issue.record("Claimed must be a Boolean")
+            return
+        }
+        #expect(why.description.contains("claimed"))
+        #expect(!why.description.contains("secret-id"))
+        #expect(!why.description.contains("confidential"))
+    }
+
+    @Test static func beadReferencesArePlainStrings() throws {
+        for text in ["", "later-19", "🔑 \\ with\nspacing"] {
+            let bytes = try JSONEncoder().encode(text)
+            let id = try JSONDecoder().decode(BeadID.self, from: bytes)
+            #expect(id.description == text)
+            #expect(try JSONEncoder().encode(id) == bytes)
+        }
+        let record = Data(#"{"rawValue":"later-19"}"#.utf8)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(BeadID.self, from: record) }
+    }
+
+    @Test static func checkRequest() throws {
         let source = LaterSource(window: .mac(windowId: 42, pid: 7), app: "Ghostty", title: "codex", workspace: nil)
-        let data = Later.encode(LaterSaveRequest(words: "p1 note", source: source, screenshot: "/tmp/x.png", text: nil, missing: ["No text."]))
+        let data = try Later.encode(LaterSaveRequest(words: "p1 note", source: source, screenshot: "/tmp/x.png", text: nil, missing: ["No text."]))
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         expect(json["protocol"] as? Int == 1 && json["words"] as? String == "p1 note", "version and words")
         let window = ((json["source"] as? [String: Any])?["window"] as? [String: Any]) ?? [:]
@@ -184,24 +213,24 @@ enum LaterChecks {
         guard case .success(let saved) = await inbox.save(LaterSaveRequest(words: "p1 note", source: source, screenshot: nil, text: "x", missing: [])) else {
             expect(false, "save"); return
         }
-        expect(saved.id == BeadID(raw: "later-new"), "saved id")
+        expect(saved.id == BeadID(rawValue: "later-new"), "saved id")
         let sent = (try? String(contentsOfFile: cli + ".save.stdin", encoding: .utf8)) ?? ""
         expect(sent.contains("\"words\":\"p1 note\"") && sent.contains("\"kind\":\"mac\""), "the request goes in on stdin: \(sent)")
 
-        expect(await inbox.prompt(BeadID(raw: "later-u3r")) == .success("the prompt"), "prompt as text")
+        expect(await inbox.prompt(BeadID(rawValue: "later-u3r")) == .success("the prompt"), "prompt as text")
         let args = (try? String(contentsOfFile: cli + ".prompt.args", encoding: .utf8)) ?? ""
         expect(args == "prompt\nlater-u3r\n", "prompt arguments: \(args)")
 
-        if case .failure(.exited(let verb, let status, let err)) = await inbox.change(.done, BeadID(raw: "later-x")) {
+        if case .failure(.exited(let verb, let status, let err)) = await inbox.change(.done, BeadID(rawValue: "later-x")) {
             expect(verb == "done" && status == .exited(1) && err == "bd close failed with status 1: no issue found matching later-x", "stderr kept, prefix dropped: \(err)")
         } else { expect(false, "a non-zero exit is a fault") }
 
         let t0 = Date()
-        if case .failure(.timedOut(_, let secs)) = await inbox.change(.snooze, BeadID(raw: "later-x")) {
+        if case .failure(.timedOut(_, let secs)) = await inbox.change(.snooze, BeadID(rawValue: "later-x")) {
             expect(secs == 1 && Date().timeIntervalSince(t0) < 4, "stopped at the deadline")
         } else { expect(false, "a hung call times out") }
 
-        if case .failure(.malformed(let verb, let why)) = await inbox.start(BeadID(raw: "later-x")) {
+        if case .failure(.malformed(let verb, let why)) = await inbox.start(BeadID(rawValue: "later-x")) {
             expect(verb == "start" && why.description.contains("protocol 2"), "a later of another protocol is refused")
         } else { expect(false, "protocol 2 from later must be refused") }
 
@@ -229,7 +258,7 @@ enum LaterChecks {
             }
             try #require(changes > count)
         }
-        let id = BeadID(raw: "later-x")
+        let id = BeadID(rawValue: "later-x")
         controller.change(.done, id)
         try await waitForRefresh(after: 0)
         #expect(controller.snapshot?.beads.count == 2)
@@ -288,7 +317,7 @@ enum LaterChecks {
         let selector = try #require(rows[1].action)
         rows[1].representedObject = 42
         _ = target.perform(selector, with: rows[1])
-        #expect(events == [.openLauncher(BeadID(raw: "later-u3r")), .openLauncher(nil), .openCommand("later ")])
+        #expect(events == [.openLauncher(BeadID(rawValue: "later-u3r")), .openLauncher(nil), .openCommand("later ")])
 
         weak var released: LaterController?
         autoreleasepool {

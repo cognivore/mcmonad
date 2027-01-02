@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import MCProcess
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
@@ -35,22 +36,11 @@ package enum LaterVerb {
 
 // MARK: - Protocol 1
 
-/// The protocol version this launcher speaks; `later` refuses others, and
-/// so does this.
-enum LaterProtocol {
-    static let version = 1
-}
-
 /// A bead's id as `later` gives it. Never made up here.
-package struct BeadID: Hashable, Sendable, Codable, CustomStringConvertible {
-    let raw: String
-    package var description: String { raw }
-    init(raw: String) { self.raw = raw }
-    package init(from decoder: Decoder) throws { raw = try decoder.singleValueContainer().decode(String.self) }
-    package func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
-        try c.encode(raw)
-    }
+package struct BeadID: RawRepresentable, Hashable, Sendable, Codable, CustomStringConvertible {
+    package let rawValue: String
+    package var description: String { rawValue }
+    package init(rawValue: String) { self.rawValue = rawValue }
 }
 
 /// A window as the launcher that saw it names it.
@@ -65,8 +55,8 @@ enum LaterWindow: Equatable, Sendable, Codable {
         switch try c.decode(String.self, forKey: .kind) {
         case "mac": self = .mac(windowId: try c.decode(UInt32.self, forKey: .windowId), pid: try c.decode(Int32.self, forKey: .pid))
         case "wayland": self = .wayland(identifier: try c.decode(String.self, forKey: .identifier))
-        case let other:
-            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown window kind \(other)")
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "Expected a mac or wayland window.")
         }
     }
 
@@ -130,12 +120,12 @@ struct LaterUnreadable: Decodable, Equatable, Sendable {
 }
 
 protocol LaterReply: Decodable {
-    var `protocol`: Int { get }
+    var `protocol`: Helper.Version1 { get }
 }
 
 /// `later snapshot`: every open bead, in the order to show them.
 package struct LaterSnapshot: LaterReply, Equatable, Sendable {
-    let `protocol`: Int
+    let `protocol`: Helper.Version1
     let readAt: Date
     let unreadable: [LaterUnreadable]
     package var unreadableCount: Int { unreadable.count }
@@ -148,7 +138,7 @@ package struct LaterSnapshot: LaterReply, Equatable, Sendable {
 
 /// `later start`.
 struct LaterStarted: LaterReply, Equatable, Sendable {
-    let `protocol`: Int
+    let `protocol`: Helper.Version1
     let id: BeadID
     let prompt: String
     let claimed: Bool
@@ -157,7 +147,7 @@ struct LaterStarted: LaterReply, Equatable, Sendable {
 
 /// `later save`.
 struct LaterSaved: LaterReply, Equatable, Sendable {
-    let `protocol`: Int
+    let `protocol`: Helper.Version1
     let id: BeadID
     let title: String
 }
@@ -174,7 +164,7 @@ package struct LaterSource: Equatable, Sendable, Encodable {
 
 /// What `later save` reads on stdin.
 struct LaterSaveRequest: Encodable, Equatable, Sendable {
-    let `protocol` = LaterProtocol.version
+    let `protocol` = Helper.Version1.number
     let words: String
     let source: LaterSource?
     /// A picture the launcher wrote; `later` moves it into the inbox.
@@ -183,40 +173,25 @@ struct LaterSaveRequest: Encodable, Equatable, Sendable {
     let missing: [String]
 }
 
-/// `later`'s answer did not parse, or is of another protocol version.
-struct LaterDecodeError: Error, Equatable, Sendable, CustomStringConvertible {
-    let description: String
-}
-
 extension Later {
     /// Decode one of `later`'s answers, checking its protocol version.
-    static func decode<T: LaterReply>(_ type: T.Type, _ data: Data) -> Result<T, LaterDecodeError> {
+    static func decode<T: LaterReply>(_ type: T.Type, _ data: Data) -> Result<T, Helper.ReplyError> {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { d in
-            let s = try d.singleValueContainer().decode(String.self)
+            let field = try d.singleValueContainer()
+            let s = try field.decode(String.self)
             guard let date = Date.iso(s) else {
-                throw DecodingError.dataCorruptedError(in: try d.singleValueContainer(), debugDescription: "not a timestamp: \(s)")
+                throw DecodingError.dataCorruptedError(in: field, debugDescription: "Expected an ISO 8601 timestamp.")
             }
             return date
         }
-        let value: T
-        do {
-            value = try decoder.decode(T.self, from: data)
-        } catch {
-            let head = String(decoding: data.prefix(200), as: UTF8.self)
-            return .failure(LaterDecodeError(description: "expected \(T.self); got “\(head)” (\(error))"))
-        }
-        guard value.protocol == LaterProtocol.version else {
-            return .failure(LaterDecodeError(description: "later answered protocol \(value.protocol); mcmonad speaks \(LaterProtocol.version): build them together"))
-        }
-        return .success(value)
+        return Helper.decode(type, from: data, using: decoder)
     }
 
-    static func encode(_ request: LaterSaveRequest) -> Data {
+    static func encode(_ request: LaterSaveRequest) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        // Strings, integers and optionals of them: encoding cannot fail.
-        return (try? encoder.encode(request)) ?? Data("{}".utf8)
+        return try encoder.encode(request)
     }
 }
 
@@ -288,7 +263,7 @@ package enum Later {
             if let ws = o.workspace { bits.append("ws \(ws)") }
         }
         bits.append(age(from: bead.createdAt, to: now))
-        let haystack = ([bead.title, bead.id.raw] + bead.labels + [bead.origin?.app ?? "", bead.origin?.title ?? ""])
+        let haystack = ([bead.title, bead.id.rawValue] + bead.labels + [bead.origin?.app ?? "", bead.origin?.title ?? ""])
             .joined(separator: " ").lowercased()
         return LaterRow(title: "\(bead.standing.mark) \(bead.title)", detail: bits.joined(separator: " · "),
                         action: .open(bead.id), haystack: haystack, symbol: "tray.full")

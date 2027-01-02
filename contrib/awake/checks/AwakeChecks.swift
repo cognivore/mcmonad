@@ -53,7 +53,29 @@ enum AwakeChecks {
         expect(plan.phase == .ready && plan.line == "2:00 · 100% on power · floor 20%", "a check's plan")
     }
 
+    @Test static func reportRequiresItsOwnVersion() {
+        let v2 = ended.replacingOccurrences(of: #""awake":1"#, with: #""awake":2"#)
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(AwakeReport.self, from: Data(v2.utf8)) }
+        #expect(AwakeProtocol.decode(Data(#"{"awake":2}"#.utf8)) == .failure(.version(2)))
+        let data = Data(ended.replacingOccurrences(of: #""ended""#, with: #""private-phase""#).utf8)
+        guard case .failure(let why) = AwakeProtocol.decode(data) else {
+            Issue.record("An unknown phase must fail")
+            return
+        }
+        #expect(why.description.contains("phase"))
+        #expect(!why.description.contains("private-phase"))
+    }
+
     @Test static func checkLines() {
+        let source = Data("🪴\n\nthree\nlast".utf8)
+        for i in 0...source.count {
+            var bytes = Data("prefix".utf8) + source.prefix(i)
+            bytes.removeFirst(6)
+            let part = AwakeProtocol.takeLines(&bytes)
+            bytes.append(source.dropFirst(i))
+            #expect(part + AwakeProtocol.takeLines(&bytes) == [Data("🪴".utf8), Data("three".utf8)])
+            #expect(bytes == Data("last".utf8))
+        }
         var buffer = Data("one\ntwo\n\nthr".utf8)
         let lines = AwakeProtocol.takeLines(&buffer).map { String(decoding: $0, as: UTF8.self) }
         expect(lines == ["one", "two"], "complete lines, blank ones dropped: \(lines)")

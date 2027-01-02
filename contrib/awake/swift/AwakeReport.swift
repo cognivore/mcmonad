@@ -1,4 +1,5 @@
 import Foundation
+import MCProcess
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 // AI-assisted update (the launcher verb and the "ready" phase): model
@@ -44,52 +45,23 @@ package struct AwakeReport: Decodable, Equatable, Sendable {
         package let what: String
     }
 
-    let awake: Int
+    let awake: Helper.Version1
     package let phase: Phase
     package let line: String
     package let warning: String?
     package let holders: [Holder]
 }
 
-/// Why a line from `awake` was not a report this mcmonad can show.
-enum AwakeDecodeError: Error, Equatable, Sendable, CustomStringConvertible {
-    case version(Int)
-    case malformed(String)
-
-    var description: String {
-        switch self {
-        case .version(let v): return "protocol \(v), not \(AwakeProtocol.version)"
-        case .malformed(let why): return why
-        }
-    }
-}
-
 enum AwakeProtocol {
-    static let version = 1
-
-    /// A report of exactly this protocol version, or why not.
-    static func decode(_ line: Data) -> Result<AwakeReport, AwakeDecodeError> {
-        struct Tag: Decodable { let awake: Int }
-        let decoder = JSONDecoder()
-        guard let tag = try? decoder.decode(Tag.self, from: line) else {
-            return .failure(.malformed("not a line of awake's protocol"))
-        }
-        guard tag.awake == version else { return .failure(.version(tag.awake)) }
-        do {
-            return .success(try decoder.decode(AwakeReport.self, from: line))
-        } catch {
-            return .failure(.malformed("a protocol-1 line that does not decode: \(error)"))
-        }
+    static func decode(_ line: Data) -> Result<AwakeReport, Helper.ReplyError> {
+        Helper.decode(AwakeReport.self, from: line)
     }
 
-    /// Complete lines out of `buffer`, leaving any unfinished one in it.
+    /// Complete nonempty lines, retaining only the unfinished tail.
     static func takeLines(_ buffer: inout Data) -> [Data] {
-        var lines: [Data] = []
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = buffer[buffer.startIndex..<newline]
-            if !line.isEmpty { lines.append(Data(line)) }
-            buffer = Data(buffer[buffer.index(after: newline)...])
-        }
+        guard let last = buffer.lastIndex(of: 0x0A) else { return [] }
+        let lines = buffer[..<last].split(separator: 0x0A)
+        buffer.removeSubrange(...last)
         return lines
     }
 }

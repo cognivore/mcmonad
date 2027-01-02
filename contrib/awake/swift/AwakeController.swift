@@ -161,7 +161,7 @@ package final class AwakeController {
         session?.process.terminate()
     }
 
-    private func received(_ decoded: Result<AwakeReport, AwakeDecodeError>, from s: Session) {
+    private func received(_ decoded: Result<AwakeReport, Helper.ReplyError>, from s: Session) {
         guard s === session else { return }
         switch decoded {
         case .success(let r) where r.phase == .running:
@@ -244,8 +244,7 @@ package final class AwakeController {
         } catch {
             return .unreadable("awake check failed: \(error.localizedDescription)")
         }
-        var buffer = exit.stdout + Data([0x0A])
-        guard let line = AwakeProtocol.takeLines(&buffer).first else {
+        guard let line = exit.stdout.split(separator: 0x0A, maxSplits: 1).first else {
             return .unreadable("awake check said nothing. The command \(exit.status).")
         }
         switch AwakeProtocol.decode(line) {

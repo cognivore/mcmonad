@@ -145,7 +145,7 @@ package final class LaterController: NSObject, NSMenuDelegate {
             return await inbox.save(LaterSaveRequest(words: words, source: source, screenshot: taken.screenshot,
                                                      text: taken.text, missing: taken.missing))
         }) { _, saved in
-            Self.logger.info("later: saved \(saved.id.raw, privacy: .public)")
+            Self.logger.info("later: saved \(saved.id.rawValue, privacy: .private)")
         }
     }
 

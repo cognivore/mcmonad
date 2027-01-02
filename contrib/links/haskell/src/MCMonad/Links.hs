@@ -15,10 +15,13 @@ module MCMonad.Links
     ) where
 
 import Control.Applicative ((<|>))
+import Data.Foldable (asum, minimumBy)
 import Data.Int (Int32)
 import Data.List (elemIndex, find, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, listToMaybe)
+import Data.List.NonEmpty (nonEmpty)
+import Data.Maybe (isJust)
+import Data.Ord (comparing)
 import qualified Data.Text as T
 import qualified XMonad.StackSet as W
 
@@ -48,21 +51,17 @@ linkOrigin [] _ = Untraced
 linkOrigin pids ws =
     case senderWorkspace pids ws of
         Nothing  -> Watched (W.currentTag ws)
-        Just tag | tag `elem` shownTags ws -> Watched tag
-                 | otherwise               -> Unwatched tag
+        Just tag | any ((== tag) . W.tag . W.workspace) (W.screens ws) -> Watched tag
+                 | otherwise -> Unwatched tag
 
 -- | Only an observed window can supply the source on a notice. A link from
 -- a menu-bar app still uses the current workspace for routing (above).
 senderWorkspace :: [Int32] -> W.StackSet String l WindowRef sid sd -> Maybe String
-senderWorkspace pids ws =
-    listToMaybe [ tag | pid <- pids, Just tag <- [home pid] ]
+senderWorkspace pids ws = asum (map home pids)
   where
-    -- A process with windows on several workspaces is taken to be where
-    -- the user is with it: in focus, else on a screen, else anywhere.
-    home pid =
-        let mine w = wrPid w == pid
-        in  (if maybe False mine (W.peek ws) then Just (W.currentTag ws) else Nothing)
-            <|> (W.tag <$> find (any mine . W.integrate' . W.stack) (orderedWorkspaces ws))
+    -- W.workspaces already visits the current workspace first, then
+    -- the other screens, then the hidden workspaces.
+    home pid = W.tag <$> find (any ((== pid) . wrPid) . W.integrate' . W.stack) (W.workspaces ws)
 
 -- | Choose the window. From a workspace the user can see: the browser on
 -- that workspace, else on any screen (the current one first, then by
@@ -91,32 +90,22 @@ planLink retarget rank roles lastUsed origin ws = case origin of
         let target = if retarget then choice else known
         in  QuietlyIn target (LinkNotice from (target >>= (`W.findTag` ws)))
 
-    isBrowser = isJust . rank
-
     -- The nearest workspace decides, whichever browser is on it. On one
     -- workspace the browser listed first wins, then its focused window.
-    on tag = find ((== tag) . W.tag) (orderedWorkspaces ws) >>= browserOf
+    on tag = find ((== tag) . W.tag) (W.workspaces ws) >>= browserOf
     browserOf wsp = do
-        stack <- W.stack wsp
-        listToMaybe (sortOn rank (filter isBrowser (W.focus stack : W.integrate stack)))
+        W.Stack focused up down <- W.stack wsp
+        choices <- nonEmpty [(i,w) | w <- focused : reverse up ++ down, Just i <- [rank w]]
+        pure (snd (minimumBy (comparing fst) choices))
 
-    onScreen = listToMaybe
-        [ w | scr <- W.current ws : sortOn (\s -> Map.lookup (W.screen s) roles) (W.visible ws)
-            , Just w <- [browserOf (W.workspace scr)] ]
+    onScreen = asum (map (browserOf . W.workspace) screens)
+    screens = W.current ws : sortOn (\s -> Map.lookup (W.screen s) roles) (W.visible ws)
     onSecondary = do
         sid <- screenForRole roles Secondary
         tag <- W.lookupWorkspace sid ws
         on tag
-    known = find (\w -> isBrowser w && W.member w ws) lastUsed
-    last' = known
-        <|> listToMaybe [ w | wsp <- orderedWorkspaces ws, Just w <- [browserOf wsp] ]
-
--- | Workspaces on a screen first, the current one before the others.
-orderedWorkspaces :: W.StackSet String l a sid sd -> [W.Workspace String l a]
-orderedWorkspaces ws = map W.workspace (W.current ws : W.visible ws) ++ W.hidden ws
-
-shownTags :: W.StackSet String l a sid sd -> [String]
-shownTags ws = map (W.tag . W.workspace) (W.current ws : W.visible ws)
+    known = find (\w -> isJust (rank w) && W.member w ws) lastUsed
+    last' = known <|> asum (map browserOf (W.workspaces ws))
 
 -- | Claim a link request exactly once. Raise a foreground target before
 -- handing its window number to the daemon. The URL stays in the daemon.

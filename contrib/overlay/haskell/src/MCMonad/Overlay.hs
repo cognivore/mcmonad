@@ -51,7 +51,7 @@ buildOverlaySnapshot = do
             { ohwTag     = W.tag wsp
             , ohwWindows = workspaceWindows ws meta rects focused wsp
             }
-        screens = map mkScreen (W.current ws : W.visible ws)
+        screens = map mkScreen (W.screens ws)
         hidden  = map mkHidden (W.hidden ws)
     ignored <- gets ignoredWindows
     return OverlaySnapshot

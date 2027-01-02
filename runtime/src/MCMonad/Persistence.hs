@@ -294,7 +294,7 @@ placePending
     -> Maybe (W.StackSet String l a sid sd)
 placePending w pw ws
     | W.member w ws = Just ws
-    | pwTag pw `notElem` map W.tag (W.workspaces ws) = Nothing
+    | not (W.tagMember (pwTag pw) ws) = Nothing
     | otherwise = Just (withFloat (W.mapWorkspace place ws))
   where
     place wsp

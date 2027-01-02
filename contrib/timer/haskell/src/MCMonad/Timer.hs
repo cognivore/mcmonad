@@ -41,7 +41,7 @@ timerEvent event = case event of
     TimerDismiss label workspace -> Just (journalDismissed label workspace)
     TimerJump label workspace -> Just $ do
         journalJumped label workspace
-        known <- gets (any ((== workspace) . W.tag) . W.workspaces . windowset)
+        known <- gets (W.tagMember workspace . windowset)
         when known $ revealing $ viewWorkspace workspace
     _ -> Nothing
 

@@ -13,7 +13,7 @@ menuEvent (MenuFocusWindow wid pid) = Just $ do
     known <- gets (W.member w . windowset)
     when known $ revealing $ focusWindowAnywhere w
 menuEvent (MenuViewWorkspace tag) = Just $ do
-    known <- gets (any ((== tag) . W.tag) . W.workspaces . windowset)
+    known <- gets (W.tagMember tag . windowset)
     when known $ revealing $ viewWorkspace tag
 menuEvent _ = Nothing
 

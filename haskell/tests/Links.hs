@@ -53,6 +53,19 @@ rules = do
         quiet what last' origin d want notice =
             check what (Just (plan last' origin (desk d))) (QuietlyIn want <$> notice)
 
+    -- The focus wins browser ties. If it is not a browser, retain
+    -- workspace order on both sides of the focus.
+    let atSecond = W.focusDown . desk . pure . (,) "a"
+        pick = plan Nothing (Watched "a")
+    check "a focused browser wins an equal rank"
+        (pick (atSecond [web 2, web 3])) (ShowIn (Just (web 3)))
+    check "workspace order survives moving focus below the browsers"
+        (pick (W.focusDown (atSecond [web 3, web 1, term 2, web 2])))
+        (ShowIn (Just (web 3)))
+    check "the current workspace wins even when a sibling has focus"
+        (linkOrigin [90] (desk [("c", [web 1]), ("a", [term 2, web 4])]))
+        (Watched "a")
+
     -- From something the user can see.
     shows' "same workspace first" (Just (web 9)) (Watched "b")
         [("a", [web 1]), ("b", [term 1, web 2]), ("h", [web 9])] (Just (web 2))

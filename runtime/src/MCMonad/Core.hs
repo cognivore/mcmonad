@@ -361,7 +361,7 @@ data MState = MState
       -- ^ Last known geometry of each scratchpad, saved on hide so it
       -- can be restored on the next show (preserves user resizes).
     , pendingScratchpad :: !(Maybe String)
-      -- ^ When set, the next window created is registered as this scratchpad.
+      -- ^ Only a fresh, managed arrival can claim this name.
     , windowRects      :: !(Map.Map WindowRef Rectangle)
       -- ^ Last known positions of all visible windows (from the most recent
       -- layout pass). Used for directional focus navigation.

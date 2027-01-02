@@ -134,7 +134,13 @@ manageWith arrival wi hook = do
             Initial -> modify $ \s -> s { windowset = placed }
             Live -> do
                 modify $ \s -> s { unmanagedOrigin = M.delete (wiPid wi) (unmanagedOrigin s) }
-                windows (const placed)
+                pending <- gets pendingScratchpad
+                case pending of
+                    Just name | present -> do
+                        modify $ \s -> s
+                            { scratchpads = M.insert name wr (scratchpads s), pendingScratchpad = Nothing }
+                        windows (const (W.float wr (W.RationalRect 0.1 0.05 0.8 0.6) placed))
+                    _ -> windows (const placed)
   where
     replacementOrigin ws = case arrival of
         Initial -> pure Nothing

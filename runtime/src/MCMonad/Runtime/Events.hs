@@ -135,14 +135,7 @@ created :: MConfig Layout -> WindowInfo -> M ()
 created cfg info = do
     modify $ \s -> s { emptyWorkspaceGuardUntil = Nothing }
     restored <- restorePlacement info
-    unless restored $ do
-        manage info (manageHook cfg)
-        pending <- gets pendingScratchpad
-        forM_ pending $ \name -> do
-            let w = windowRef info
-            modify $ \s -> s
-                { scratchpads = Map.insert name w (scratchpads s), pendingScratchpad = Nothing }
-            windows (W.float w (W.RationalRect 0.1 0.05 0.8 0.6))
+    unless restored (manage info (manageHook cfg))
 
 destroyed :: Word32 -> M ()
 destroyed wid = do

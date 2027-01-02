@@ -18,7 +18,8 @@ import MCMonad
     , Departed(..), PendingWindow(..), Query(..), appName, debugOverlays
     , composeOne, composeAll, defaultConfig, doFloat, doFloatNative, doIgnore, doShift
     , gets, idHook, ignoredWindows, io, modify, (<+>)
-    , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata )
+    , reclaimOrigin, reclaimOriginCap, unmanagedOrigin, windowMetadata
+    , pendingScratchpad, scratchpads, showSpotlight )
 
 import Replay
 
@@ -28,7 +29,7 @@ main = replayWith config "manage hooks" replay
     config = defaultConfig
         { layoutHook = Layout Full
         , manageHook = hook
-        , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report)])
+        , mcKeys = const (Map.fromList [((0,0), fill), ((0,1), report), ((0,2), arm), ((0,3), inspect)])
         }
     hook = composeOne
         [ pure Nothing
@@ -45,6 +46,12 @@ main = replayWith config "manage hooks" replay
                 -- A failed transform must also roll back the query that supplied it.
                 Query $ modify (\s -> s { debugOverlays = True })
                 pure (Endo (\_ -> error "The user transform failed."))
+
+    arm = modify $ \s -> s { pendingScratchpad = Just "test" }
+    inspect = do
+        waiting <- gets pendingScratchpad
+        pad <- gets (Map.lookup "test" . scratchpads)
+        showSpotlight (show (waiting, pad))
 
     -- Start both placement histories at capacity before a real close.
     fill = do
@@ -111,6 +118,46 @@ replay brain = do
         routes = concat (mapMaybe (parseMaybe entries) routed) :: [(Word32, Text, Bool)]
     unless (filter (\(n,_,_) -> n == 5) routes == [(5,"2",True)]) $
         fail ("Expected right-to-left shifts to finish on workspace 2 with window 5 floating. Observed " ++ show routes)
+
+    let arm = event brain "hotkey-pressed" ["hotkeyId" .= (2 :: Int)]
+        inspect = do
+            event brain "hotkey-pressed" ["hotkeyId" .= (3 :: Int)]
+            through brain (\o -> parseMaybe (.: "cmd") o == Just ("show-spotlight" :: Text))
+        receipt :: [Object] -> [String]
+        receipt = mapMaybe (parseMaybe (.: "mode"))
+        snapshots = length . filter (\o -> parseMaybe (.: "cmd") o == Just ("set-overlay-state" :: Text))
+        placed = mapMaybe (parseMaybe (\o -> o .: "frames" >>= traverse
+            (\w -> (,) <$> w .: "windowId" <*> w .: "frame"))) :: [Object] -> [[(Word32, Rectangle)]]
+        pending = [show (Just "test" :: Maybe String, Nothing :: Maybe WindowRef)]
+        claimed = [show (Nothing :: Maybe String, Just (WindowRef 6 42))]
+    arm
+    -- The hook for this window fails after a state edit. Its fallback
+    -- still needs the scratchpad placement, without an intermediate tile.
+    event brain "window-created" (window 6 "broken")
+    first <- inspect
+    let reports = [frame | batch <- placed first, (6, frame) <- batch]
+    unless (receipt first == claimed && snapshots first == 1
+            && reports == [Rectangle 120 40 960 480]) $
+        fail ("Expected a single scratchpad placement, got " ++ show (receipt first, snapshots first, reports))
+    event brain "window-destroyed" ["windowId" .= (6 :: Int)]
+    _ <- inspect
+    arm
+    event brain "window-created" (window 1 "broken")
+    duplicate <- inspect
+    event brain "window-created" (window 7 "ignored")
+    ignored <- inspect
+    unless (receipt duplicate == pending && snapshots duplicate == 0
+            && receipt ignored == pending && snapshots ignored == 1) $
+        fail ("Only a new managed window may claim a scratchpad. Observed "
+            ++ show (receipt duplicate, snapshots duplicate, receipt ignored, snapshots ignored))
+    event brain "window-created" (window 6 "broken")
+    restored <- inspect
+    unless (receipt restored == pending && snapshots restored == 1) $
+        fail "An exact reclaim must use the recorded placement without taking the pending scratchpad."
+    event brain "window-created" (window 8 "broken")
+    next <- inspect
+    unless (receipt next == [show (Nothing :: Maybe String, Just (WindowRef 8 42))] && snapshots next == 1) $
+        fail "The next fresh arrival must consume the pending scratchpad exactly once."
   where
     whole = Rectangle 0 0 1200 800
 

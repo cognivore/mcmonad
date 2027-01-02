@@ -274,11 +274,11 @@
     "overlay": {
       "flake": false,
       "locked": {
-        "lastModified": 1798861455,
-        "narHash": "sha256-vshkWBMWcN1uCz1FuHSaeYilV7WiG9APOVIaLx3tbC8=",
+        "lastModified": 1798865283,
+        "narHash": "sha256-BL1QGDC/Bx0syCRCwKN1PmYGnrYzHIEvgnj6F2v0+qQ=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-overlay",
-        "rev": "3fe02d9572e94f61ae779531feb528797e440a15",
+        "rev": "2c5d72dedae321b2050d6c0b8b167b9de6c48934",
         "type": "github"
       },
       "original": {

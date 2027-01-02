@@ -24,11 +24,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798880239,
-        "narHash": "sha256-8LmeWtbr8igalri4T6uY8Y7Cz9TxhTLo4FT9mfE037k=",
+        "lastModified": 1798888060,
+        "narHash": "sha256-oYyBZ19s1FUGZ2cnLH8k00wGBjkzpGM+TetGNDr8DXA=",
         "owner": "cognivore",
         "repo": "mcmonad-contrib-awake",
-        "rev": "ffb28ec13560cfdbf52191c5a97f8c77479ffff2",
+        "rev": "6a41a75d590859a42dd4dcd7517a9c442171508a",
         "type": "github"
       },
       "original": {

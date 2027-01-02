@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The v1 wire vocabulary carried between the daemon, brain and client.
@@ -65,19 +66,13 @@ requestArgs request = "v1" : case request of
 
 -- No titles, app names, paths, OCR, browser data, or window geometry.
 data Workspace = Workspace { tag :: String, screen :: Maybe Int, windows :: [WindowRef] }
-    deriving (Eq, Show, Generic)
+    deriving (Eq, Show, Generic, ToJSON, FromJSON)
 data Snapshot = Snapshot { current :: String, focused :: Maybe WindowRef, workspaces :: [Workspace] }
-    deriving (Eq, Show, Generic)
-instance ToJSON Workspace
-instance FromJSON Workspace
-instance ToJSON Snapshot
-instance FromJSON Snapshot
+    deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 data Failure = InvalidRequest | UnsupportedVersion | Disabled | Expired | Busy | UnverifiedPeer
              | UnknownWorkspace | StaleWindow | StaleRevision | StickyWindow | Unconfirmed
-    deriving (Eq, Show, Generic)
-instance ToJSON Failure
-instance FromJSON Failure
+    deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 explain :: Failure -> String
 explain InvalidRequest = "Invalid workspace request. Nothing changed. Check the command and its arguments."

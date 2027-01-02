@@ -6,7 +6,7 @@ module MCMonad.IPC
       -- * Sending and receiving
     , sendCommand, sendToCore
     , EventReader, newEventReader
-    , readEvent, readEventBefore
+    , readEvent, readEventBefore, Lines.readSocketReply
     , awaitReady, awaitScreens, awaitWindows
     , decodeEvent
     , drainReadyEvents

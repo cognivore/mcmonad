@@ -14,14 +14,22 @@ library
     MCMonad.Control.Handler
   build-depends:
     base >= 4.16 && < 5,
-    mcmonad-runtime ^>= 0.1,
+    mcmonad-runtime ^>= 0.1.1,
     mcmonad-links ^>= 0.1,
     xmonad >= 0.18,
     aeson >= 2.0,
     bytestring,
     containers,
-    directory,
     filepath,
     network,
     time,
     unix
+
+test-suite client
+  type: exitcode-stdio-1.0
+  main-is: Client.hs
+  hs-source-dirs: tests
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat -threaded
+  build-depends:
+    base, mcmonad-query, bytestring, network, process, unix, directory, filepath

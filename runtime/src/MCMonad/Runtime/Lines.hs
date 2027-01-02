@@ -2,13 +2,15 @@
 
 -- | The sole reader of a binary socket. Preserve both a partial line and
 -- any bytes read ahead of the newline across all three ways of waiting.
-module MCMonad.Runtime.Lines (Reader, new, Wait(..), next, maxLineBytes, tooLong) where
+module MCMonad.Runtime.Lines (Reader, new, Wait(..), next, maxLineBytes, tooLong, readSocketReply) where
 
 import Control.Exception (catchJust)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import Network.Socket (Socket)
+import Network.Socket.ByteString (recv)
 import System.IO (Handle, hSetBinaryMode, hWaitForInput)
 import System.IO.Error (eofErrorType, isEOFError, mkIOError)
 
@@ -58,6 +60,19 @@ next (Reader h cursor) wait = go
                 if BS.null bytes then closed n else do
                     writeIORef cursor $! scan prefix bytes
                     go
+
+-- | Single-use connection. The caller's budget includes the LF and can
+-- narrow the core's limit. An unfinished line cannot confirm a request.
+-- Discard any read-ahead, since the connection ends with this reply.
+readSocketReply :: Int -> Socket -> IO (Maybe BS.ByteString)
+readSocketReply budget sock = go (Pending empty)
+  where
+    limit = min budget (maxLineBytes + 1)
+    go (Complete line _) = pure (Just line)
+    go (Pending prefix@(Prefix n _ _ _)) | n < limit = do
+        bytes <- recv sock (min chunkBytes (limit - n))
+        if BS.null bytes then pure Nothing else go (scan prefix bytes)
+    go _ = pure Nothing
 
 -- The incoming bytes may contain many events. Stop at the first LF and
 -- leave the remaining bytes together until this event has been consumed.

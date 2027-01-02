@@ -23,6 +23,7 @@ import System.Timeout (timeout)
 main :: IO ()
 main = do
     bounded "invalid input or missing displays stalled" admission
+    bounded "one-shot reply read past its limit" replies
     bounded "fragmented or coalesced input stalled" fragments
     bounded "timed focus stalled" deadline
     bounded "burst did not yield" bursts
@@ -223,6 +224,22 @@ expectReady :: EventReader -> IO ()
 expectReady reader = readEvent reader >>= \e -> case e of
     Ready -> pure ()
     _ -> fail "Expected a ready event"
+
+replies :: IO ()
+replies = do
+    let check budget send expected = bracket (socketPair AF_UNIX Stream defaultProtocol)
+            (\(client, peer) -> close client `finally` close peer) $ \(client, peer) -> do
+                result <- writing (send peer) (readSocketReply budget client)
+                unless (result == expected) $ fail ("Wrong reply with a budget of " ++ show budget)
+        write bytes peer = sendAll peer bytes
+    check 0 (const (pure ())) Nothing
+    check (-1) (const (pure ())) Nothing
+    check 1 (write "\n") (Just "")
+    check 2 (write "a\nb\n") (Just "a")
+    check 4 (write "abcd") Nothing  -- no EOF to rescue an off-by-one
+    check 4 (\s -> sendAll s "ab" >> shutdown s ShutdownSend) Nothing
+    check 20_001 (\s -> replicateM_ 20_000 (sendAll s "x") >> sendAll s "\n")
+        (Just (BS.replicate 20_000 120))
 
 fragments :: IO ()
 fragments = pair $ \peer reader -> do

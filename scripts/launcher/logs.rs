@@ -1,5 +1,5 @@
 //! Rotate open append-only files once per local calendar day.
-use super::{date, number, positive, private_file, regular, BRAIN_LOG, CORE_LOG, LAUNCHER_LOG};
+use super::{number, positive, private_file, regular, BRAIN_LOG, CORE_LOG, LAUNCHER_LOG};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;

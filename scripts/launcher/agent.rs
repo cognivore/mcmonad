@@ -1,12 +1,12 @@
 //! Install or remove the per-user launchd job. Finder opens never
 //! duplicate a copy already managed by Home Manager.
 use super::build_id::{marker, BuildId};
-use super::{append, darwin, date, private_file, reap, App, ShutdownFailures, AGENT, LAUNCHER_LOG};
+use super::{append, darwin, private_file, reap, require_success, App, ShutdownFailures, AGENT, LAUNCHER_LOG};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn xml(path: &Path) -> io::Result<String> {
@@ -54,35 +54,22 @@ fn matches(file: &Path, text: &str) -> io::Result<bool> {
     if bytes == text.as_bytes() {
         return Ok(true);
     }
-    let Some((head, tail)) = text.split_once(WATCHER) else {
-        return Ok(false);
-    };
-    let receipt = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|s| s.strip_prefix(head))
-        .and_then(|s| s.strip_suffix(tail))
-        .and_then(|s| s.strip_prefix("<!-- Installed McMonad images: "))
-        .and_then(|s| s.strip_suffix(" -->"));
-    let Some((build, images)) = receipt.and_then(|s| s.split_once(' ')) else {
-        return Ok(false);
-    };
-    let Some((left, right)) = images.split_once(' ') else {
-        return Ok(false);
-    };
-    let image = |s: &str| {
-        s.split_once(':').is_some_and(|(dev, ino)| dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok())
-    };
-    Ok((build == "unversioned" || BuildId::parse(build.as_bytes()).is_ok())
-        && image(left)
-        && image(right))
-}
-
-fn check(action: &str, status: ExitStatus) -> io::Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("launchctl {action} returned {status}")))
-    }
+    let legacy = text.split_once(WATCHER).and_then(|(head, tail)| {
+        let receipt = std::str::from_utf8(&bytes)
+            .ok()?
+            .strip_prefix(head)?
+            .strip_suffix(tail)?
+            .strip_prefix("<!-- Installed McMonad images: ")?
+            .strip_suffix(" -->")?;
+        let (build, images) = receipt.split_once(' ')?;
+        let (left, right) = images.split_once(' ')?;
+        let image = |s: &str| {
+            s.split_once(':').is_some_and(|(dev, ino)| dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok())
+        };
+        let valid_build = build == "unversioned" || BuildId::parse(build.as_bytes()).is_ok();
+        Some(valid_build && image(left) && image(right))
+    });
+    Ok(legacy.unwrap_or(false))
 }
 
 impl App {
@@ -95,15 +82,14 @@ impl App {
         let target = format!("{domain}/{AGENT}");
         let loaded = |label: &str| -> io::Result<bool> {
             let status = Command::new(&self.launchctl)
-                .arg("print")
-                .arg(format!("{domain}/{label}"))
+                .args(["print", &format!("{domain}/{label}")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()?;
             // 113 (service absent) and ESRCH are expected on a first install.
             match status.code() {
                 Some(3 | 113) => Ok(false),
-                _ => check("print", status).map(|_| true),
+                _ => require_success("launchctl print", status).map(|_| true),
             }
         };
         let edit = || -> io::Result<fs::File> {
@@ -122,19 +108,13 @@ impl App {
                     ShutdownFailures(vec![("confirm launchctl bootout before replacing the agent", e)]),
                 )
             })?;
-            check("bootout", status)
+            require_success("launchctl bootout", status)
         };
         const MANAGED: &str = "org.nix-community.home.mcmonad";
         let finder = match mode.unwrap_or_default().to_str() {
             Some("--daemon") => {
                 fs::create_dir_all(&logs)?;
                 return self.daemon(&logs);
-            }
-            Some("--install") if loaded(MANAGED)? => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Home Manager already runs McMonad. Disable its service before installing a separate login agent.",
-                ));
             }
             Some("--install") => false,
             Some("--uninstall") => {
@@ -148,12 +128,7 @@ impl App {
                 log!("Removed launchd agent");
                 return Ok(());
             }
-            Some(s) if s.is_empty() || s.starts_with("-psn_") => {
-                if loaded(MANAGED)? {
-                    return Ok(());
-                }
-                true
-            }
+            Some(s) if s.is_empty() || s.starts_with("-psn_") => true,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -161,6 +136,15 @@ impl App {
                 ))
             }
         };
+        if loaded(MANAGED)? {
+            if finder {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Home Manager already runs McMonad. Disable its service before installing a separate login agent.",
+            ));
+        }
         let (_installed, _) = self.installed()?;
         let _owner = edit()?;
         fs::create_dir_all(&agents)?;
@@ -187,7 +171,7 @@ impl App {
             return Err(e);
         }
         let status = Command::new(&self.launchctl).arg("bootstrap").arg(domain).arg(file).status()?;
-        check("bootstrap", status)?;
+        require_success("launchctl bootstrap", status)?;
         log!("Installed and loaded launchd agent");
         Ok(())
     }

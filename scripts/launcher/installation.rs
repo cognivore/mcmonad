@@ -5,12 +5,12 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 #[derive(PartialEq)]
-struct Image {
+pub(super) struct Image {
     device: u64,
     inode: u64,
 }
 
-fn image(path: &Path) -> io::Result<Image> {
+pub(super) fn image(path: &Path) -> io::Result<Image> {
     let m = path.metadata()?;
     if !m.is_file() || m.mode() & 0o111 == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Both McMonad apps need executable programs"));

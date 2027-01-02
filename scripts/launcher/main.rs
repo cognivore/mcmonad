@@ -5,7 +5,7 @@
 use std::env;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::thread::sleep;
@@ -17,17 +17,23 @@ const CORE_EXE: &str = "Contents/MacOS/mcmonad-core";
 const BRAIN_LOG: &str = "mcmonad.log";
 const LAUNCHER_LOG: &str = "mcmonad-launcher.log";
 
+fn require_success(action: &str, status: ExitStatus) -> io::Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{action} returned {status}")))
+    }
+}
+
 fn date(format: &str) -> io::Result<String> {
     let out = Command::new("/bin/date").arg(format).output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!("Local clock query returned {}", out.status)));
-    }
+    require_success("Local clock query", out.status)?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
 
 macro_rules! log {
     ($($arg:tt)*) => {{
-        let time = date("+%H:%M:%S").unwrap_or_else(|e| format!("time unavailable ({e})"));
+        let time = crate::date("+%H:%M:%S").unwrap_or_else(|e| format!("time unavailable ({e})"));
         let _ = writeln!(io::stderr(), "[mcmonad-launcher] {time} {}", format_args!($($arg)*));
     }};
 }
@@ -43,10 +49,6 @@ use logs::rotate;
 
 fn path_var(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|p| !p.is_empty()).map(PathBuf::from)
-}
-
-fn executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 // Stamps and log generations use canonical positive decimals.
@@ -116,7 +118,7 @@ impl App {
         }
         let mut bin = path_var("MCMONAD_HASKELL_BIN").unwrap_or(bundled);
         let custom = self.home.join(format!(".config/mcmonad/mcmonad-{}-darwin", env::consts::ARCH));
-        if executable(&custom) {
+        if installation::image(&custom).is_ok() {
             match (number(&custom.with_extension("proto")), number(&resources.join("protocol-version"))) {
                 (Ok(a), Ok(b)) if a == b => {
                     log!("Using the custom binary for protocol {a}");
@@ -131,7 +133,7 @@ impl App {
         }
         let mut cmd = Command::new(bin);
         let compiler = self.contents.join("MacOS/mcmonad-ghc");
-        if path_var("MCMONAD_GHC").is_none() && executable(&compiler) {
+        if path_var("MCMONAD_GHC").is_none() && installation::image(&compiler).is_ok() {
             log!("Using the bundled GHC");
             cmd.env("MCMONAD_GHC", compiler);
         }
@@ -418,8 +420,8 @@ fn launch() -> io::Result<()> {
         return Err(io::Error::other("The launcher must run from the installed MCMonad.app"));
     }
     let contents = launcher
-        .parent()
-        .and_then(Path::parent)
+        .ancestors()
+        .nth(2)
         .ok_or_else(|| io::Error::other("Run the launcher inside MCMonad.app/Contents/MacOS"))?;
     App {
         home,

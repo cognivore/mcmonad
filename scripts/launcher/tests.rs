@@ -299,6 +299,24 @@ fn finder_migrates_legacy_jobs_without_restarting_the_watched_pair() {
         let old = format!("    <!-- Installed McMonad images: {} 1:2 3:4 -->", "b".repeat(64));
         write(&file, &watched.replace(comment, &old));
     }
+    for (receipt, compatible) in [
+        ("unversioned 1:2 3:4", true),
+        ("unversioned 1:2 3:4 5:6", false),
+        ("unversioned 1:2", false),
+        ("unversioned 1:2 3:four", false),
+        ("unversioned 1:2 18446744073709551616:4", false),
+        ("unknown 1:2 3:4", false),
+        ("unversioned  1:2 3:4", false),
+    ] {
+        let marker = format!("    <!-- Installed McMonad images: {receipt} -->");
+        let legacy = watched.replace(comment, &marker);
+        write(&file, &legacy);
+        write(&actions, "");
+        app.run(None).unwrap();
+        assert_eq!(read(&file), if compatible { &legacy } else { &watched }.as_str());
+        assert_eq!(read(&actions), if compatible { "" } else { &update }, "receipt {receipt}");
+    }
+    write(&actions, "");
     app.run(Some("--install".as_ref())).unwrap();
     assert_eq!(read(&actions), update, "an explicit reinstall must refresh the agent");
     write(&actions, "");

@@ -1,5 +1,7 @@
 import Foundation
 import MCAsk
+import MCAwake
+import MCLater
 import MCNotice
 import MCSearch
 import MCWindowModel
@@ -37,6 +39,8 @@ final class LauncherCatalog {
     }
 }
 
+package enum LauncherChange { case index, awake, summaries, later }
+
 /// A leading bang requests fresh evidence for a question or another window for an app.
 /// A recognised command precedes ordinary matches in every mode.
 @MainActor
@@ -47,12 +51,16 @@ struct LauncherQuery {
     let text: String
     let bang: Bool
     let builtin: LauncherRow?
+    let laterWords: String?
+    private let awakeLength: String?
 
     init(_ raw: String, summariesEnabled: Bool, input: Input = .field) {
         self.input = input
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         bang = trimmed.hasPrefix("!")
         text = bang ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces) : trimmed
+        laterWords = LaterVerb.words(in: text)
+        awakeLength = AwakeVerb.words(in: text)
         // The field's ! prefix still requests a new app window during dictation.
         // Only a typed question requests a new screen pass.
         let reindex = bang && input == .field
@@ -70,9 +78,24 @@ struct LauncherQuery {
         }
     }
 
-    func suggestions(in inbox: LauncherInbox?) -> [LauncherRow] {
-        if let builtin { return [builtin] }
-        return inbox?.commands(self) ?? []
+    /// One editor snapshot per update. Skip parsing on unrelated index ticks.
+    static func filter(_ search: LauncherPage.Search, after change: LauncherChange?,
+                       summariesEnabled: @autoclosure () -> Bool, selectionMoved: @autoclosure () -> Bool) -> Self? {
+        lazy var query = Self(search.query, summariesEnabled: summariesEnabled(), input: search.input)
+        let needed = switch change {
+        case nil: true
+        case .index: search.mode == .window && !selectionMoved() && !query.text.isEmpty
+        case .awake: query.awakeLength != nil
+        case .later: search.mode == .later || query.laterWords != nil || (search.mode == .command && !query.text.isEmpty)
+        case .summaries: false
+        }
+        return needed ? query : nil
+    }
+
+    func suggestions(in inbox: LauncherInbox?, awake: (String) -> [LauncherRow] = { _ in [] }) -> [LauncherRow] {
+        var rows = builtin.map { [$0] } ?? inbox?.commands(self) ?? []
+        if let awakeLength { rows += awake(awakeLength) }
+        return rows
     }
 
     func commands(in catalog: LauncherCatalog, saved: @autoclosure () -> [LauncherRow],

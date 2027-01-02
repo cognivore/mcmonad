@@ -12,7 +12,7 @@ struct LauncherInbox {
 
     @MainActor
     func commands(_ query: LauncherQuery) -> [LauncherRow] {
-        guard let words = LaterVerb.words(in: query.text) else { return [] }
+        guard let words = query.laterWords else { return [] }
         // Saying “later” alone browses the inbox even over a focused window.
         if words.isEmpty, query.input == .speech { return [.later(Later.browseRow(snapshot: snapshot))] }
         var rows: [LauncherRow] = [.later(Later.saveRow(words: words, source: source, snapshot: snapshot))]
@@ -48,7 +48,7 @@ struct LauncherInbox {
             return rows + [.later(Later.viewRow)] + items
         }
         // An explicit command already has its own save row above the list.
-        if LaterVerb.words(in: query.text) != nil { return rows }
+        if query.laterWords != nil { return rows }
         return rows + query.ranked(searchable, recent: recent)
             + [.later(Later.saveRow(words: query.text, source: source, snapshot: snap))]
     }

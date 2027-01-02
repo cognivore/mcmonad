@@ -228,7 +228,7 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
             askTicker = Timer.repeating(for: self) { $0.askTick() }
         } else {
             view.showResults()
-            applyFilter(preservingSelection: page == .summaries)
+            applyFilter()
         }
     }
 
@@ -251,32 +251,42 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
         return LauncherInbox(snapshot: later.snapshot, problem: later.problem, source: session?.origin?.source, now: Date())
     }
 
-    private func applyFilter(preservingSelection: Bool = false) {
-        let raw = searchField.stringValue
+    package func refresh(_ change: LauncherChange) {
+        guard interactive else { return }
+        applyFilter(after: change)
+    }
+
+    /// An edit or page transition always renders. Background updates apply only
+    /// to the current page and retain the editor's typed or spoken origin.
+    private func applyFilter(after change: LauncherChange? = nil) {
         let rows: [LauncherRow]
-        switch state {
-        case .timerPrompt:
-            rows = [.countdown(raw)]
-        case .progress, .answered:
+        switch (state, change) {
+        case (.timerPrompt, nil):
+            rows = [.countdown(searchField.stringValue)]
+        case (.progress(.indexing, _), .index):
+            let left = desktop.index.passRemaining
+            if left > 0 { view.appendTranscript("· \(left) windows left\n") }
             return
-        case .summaries:
+        case (.summaries, nil), (.summaries, .summaries):
             let report = desktop.summaries.report
             view.setBusy(report?.isRefreshing == true)
             rows = WorkspaceSummaries.results(report, lastPassEnded: desktop.index.lastPassEnded)
-        case .laterBead(let id, _):
+        case (.laterBead(let id, _), nil), (.laterBead(let id, _), .later):
             rows = inbox?.actions(id) { later.originAlive($0) } ?? [.hint(LauncherInbox.missingBeadHint)]
-        case .browsing:
-            guard let session else { return }
-            let query = LauncherQuery(raw, summariesEnabled: desktop.summaries.isEnabled, input: session.input)
+        case (.browsing, _):
+            guard let session, let search,
+                  let query = LauncherQuery.filter(search, after: change, summariesEnabled: desktop.summaries.isEnabled,
+                                                   selectionMoved: results.selectionMoved) else { return }
             rows = browsingRows(query, in: session.catalog)
+        default: return
         }
-        results.replace(rows, preservingSelection: preservingSelection)
+        let preserve = change.map { $0 != .index } ?? (state == .summaries)
+        results.replace(rows, preservingSelection: preserve)
     }
 
     private func browsingRows(_ query: LauncherQuery, in catalog: LauncherCatalog) -> [LauncherRow] {
         let inbox = self.inbox
-        var rows = query.suggestions(in: inbox)
-        rows += awakeItems(query.text)
+        var rows = query.suggestions(in: inbox, awake: awakeItems)
         switch mode {
         case .command:
             rows += query.commands(in: catalog, saved: inbox?.searchable ?? [], recent: recentUse)
@@ -294,50 +304,22 @@ package final class SpotlightController: NSObject, PanelInput, NSTextFieldDelega
     /// `awake …`: the running session and Stop, or awake's own answer for
     /// the length typed (asked in the background; the rows refresh when it
     /// comes). Only a length awake said it would run can be chosen.
-    private func awakeItems(_ q: String) -> [LauncherRow] {
-        guard let awake = desktop.awake, let length = AwakeVerb.words(in: q) else { return [] }
+    private func awakeItems(_ length: String) -> [LauncherRow] {
+        guard let awake = desktop.awake else { return [] }
         if awake.isRunning {
             return [LauncherRow(title: "Stop keeping awake — \(awake.report?.line ?? "starting…")",
                                 action: .stopAwake, haystack: AwakeVerb.verb)]
         }
-        let primary: LauncherRow
-        if length.isEmpty {
-            primary = .hint("Keep awake: type how long — awake 30, awake 2h, awake 1h30m")
-        } else {
-            switch awake.preview(length) {
-            case .answer(let r) where r.phase == .ready:
-                primary = LauncherRow(title: "Keep awake \(r.line) — locks the screen now",
-                                      action: .startAwake(length: length), haystack: AwakeVerb.verb)
-            case .asking:             primary = .hint("Keep awake \(length): asking awake…")
-            case .answer(let r):      primary = .hint("Keep awake \(length): \(r.line)")
-            case .unreadable(let why): primary = .hint("Keep awake \(length): \(why)")
-            }
+        let primary: LauncherRow = switch length.isEmpty ? nil : awake.preview(length) {
+        case nil: .hint("Keep awake: type how long — awake 30, awake 2h, awake 1h30m")
+        case .answer(let r) where r.phase == .ready:
+            LauncherRow(title: "Keep awake \(r.line) — locks the screen now",
+                        action: .startAwake(length: length), haystack: AwakeVerb.verb)
+        case .asking: .hint("Keep awake \(length): asking awake…")
+        case .answer(let r): .hint("Keep awake \(length): \(r.line)")
+        case .unreadable(let why): .hint("Keep awake \(length): \(why)")
         }
         return [primary] + (awake.outcome.map { [LauncherRow.hint("Last session: \($0)")] } ?? [])
-    }
-
-    package enum Change { case index, awake, summaries, later }
-
-    /// Background updates must preserve the input's origin. In particular,
-    /// refreshing a spoken “later” must not turn browsing into saving.
-    package func refresh(_ change: Change) {
-        guard interactive else { return }
-        let query = searchField.stringValue
-        switch (change, state) {
-        case (.index, .progress(.indexing, _)):
-            let left = desktop.index.passRemaining
-            if left > 0 { view.appendTranscript("· \(left) windows left\n") }
-            return
-        case (.index, .browsing):
-            guard mode == .window, !query.isEmpty, !results.selectionMoved else { return }
-        case (.awake, .browsing):
-            guard AwakeVerb.words(in: query) != nil else { return }
-        case (.later, .browsing):
-            guard mode == .later || LaterVerb.words(in: query) != nil || (mode == .command && !query.isEmpty) else { return }
-        case (.later, .laterBead), (.summaries, .summaries): break
-        default: return
-        }
-        applyFilter(preservingSelection: change != .index)
     }
 
     // MARK: - Activation

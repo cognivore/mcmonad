@@ -172,6 +172,58 @@ enum LauncherCatalogChecks {
         #expect(missing.ranked(rows, recent: recent, evidence: text).isEmpty)
     }
 
+    @Test static func awakeUpdatesUseTheCurrentParsedLength() {
+        for input in [LauncherQuery.Input.field, .speech] {
+            for mode in LauncherMode.allCases {
+                var requests: [String] = []
+                var ready: String?
+                func suggestions(_ text: String, after change: LauncherChange?) -> [LauncherRow]? {
+                    let query = LauncherQuery.filter(.init(mode, text, input: input), after: change,
+                                                     summariesEnabled: false, selectionMoved: true)
+                    return query?.suggestions(in: nil) { length in
+                        requests.append(length)
+                        guard ready == length else { return [.hint("Checking")] }
+                        return [LauncherRow(title: "Ready", action: .startAwake(length: length))]
+                    }
+                }
+                let text = "  !  Awake:  30  "
+                #expect(suggestions(text, after: nil)?.first?.activatable == false)
+                ready = "30"
+                guard case .startAwake("30")? = suggestions(text, after: .awake)?.first?.action else {
+                    Issue.record("The preview reply should replace the pending hint in every mode")
+                    return
+                }
+                #expect(suggestions("! awake 2h", after: .awake)?.first?.activatable == false)
+                #expect(suggestions("! Notes", after: .awake) == nil)
+                #expect(requests == ["30", "30", "2h"])
+            }
+        }
+    }
+
+    @Test static func backgroundChangesSkipUnrelatedSearches() {
+        var parses = 0
+        func summaries() -> Bool {
+            parses += 1
+            return false
+        }
+        func updates(_ text: String, in mode: LauncherMode, after change: LauncherChange,
+                     moved: Bool = false) -> Bool {
+            LauncherQuery.filter(.init(mode, text), after: change, summariesEnabled: summaries(), selectionMoved: moved) != nil
+        }
+        #expect(!updates("! Draft", in: .window, after: .index, moved: true))
+        #expect(!updates("! Draft", in: .command, after: .index))
+        #expect(!updates("! Draft", in: .window, after: .summaries))
+        #expect(parses == 0)
+        for raw in ["", "  ", "!", "  !  "] {
+            #expect(!updates(raw, in: .window, after: .index))
+            #expect(!updates(raw, in: .command, after: .later))
+            #expect(updates(raw, in: .later, after: .later))
+        }
+        #expect(updates("! Draft", in: .window, after: .index))
+        #expect(!updates("! Draft", in: .window, after: .later))
+        #expect(updates("! Draft", in: .command, after: .later, moved: true))
+    }
+
     @Test static func selectionSkipsHints() {
         let row = LauncherRow.timer(.prompt)
         let selection = LauncherSelection(rows: [.hint("header"), row, .hint("divider"), row, .hint("footer")])

@@ -506,6 +506,28 @@ enum LauncherInteractionChecks {
         #expect(timer.minutes == 5)
         #expect(speech("timer").builtin?.recentKey == nil)
 
+        // A refreshed inbox should update a window-mode browse without turning
+        // spoken input into permission to save the focused window.
+        let empty = LauncherInbox(snapshot: nil, problem: nil, source: window, now: inbox.now)
+        func refresh(_ text: String, input: LauncherQuery.Input) throws -> LauncherQuery {
+            try #require(LauncherQuery.filter(.init(.window, text, input: input), after: .later,
+                                              summariesEnabled: false, selectionMoved: true))
+        }
+        let browse = try refresh(" !  To do, ", input: .speech)
+        let save = try refresh(" ! later", input: .field)
+        guard case .later(.browse, _)? = browse.suggestions(in: overWindow).first?.action,
+              case .later(.save(""), _)? = save.suggestions(in: overWindow).first?.action else {
+            Issue.record("A prefixed inbox refresh must preserve the original input authority")
+            return
+        }
+        #expect(browse.suggestions(in: empty).first?.title != browse.suggestions(in: overWindow).first?.title)
+        let note = try refresh(" ! later  Save Draft", input: .speech)
+        #expect(overWindow.list(note, recent: recent).isEmpty)
+        guard case .later(.save("Save Draft"), _)? = note.suggestions(in: overWindow).first?.action else {
+            Issue.record("The note should appear once with its original case")
+            return
+        }
+
         // The new-window shortcut modifies the text but does not type it for us.
         let spokenLater = LauncherPage.Search(.command, "later", input: .speech)
         let next = try #require(LauncherPage.browsing.toggle("new-window", current: spokenLater))
@@ -595,7 +617,8 @@ enum LauncherInteractionChecks {
                 let restored = try #require(details.parent(.init(.later)))
                 let fallback = restored.resolved(in: LauncherMode.available(laterEnabled: false))
                 for search in [prefixed, restored, fallback] {
-                    let query = LauncherQuery(search.query, summariesEnabled: true, input: search.input)
+                    let query = try #require(LauncherQuery.filter(search, after: .later, summariesEnabled: true,
+                                                                   selectionMoved: true))
                     guard let action = query.builtin?.action else {
                         Issue.record("The original question should still be selectable")
                         return
